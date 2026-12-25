@@ -1,0 +1,5 @@
+node_modules/
+*.tgz
+.env*
+pirten-turn-limits.json
+pirten-turn-limits.json.*.tmp

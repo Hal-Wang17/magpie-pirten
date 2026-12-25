@@ -1,0 +1,42 @@
+{
+  "name": "magpie-pirten",
+  "version": "0.1.0",
+  "description": "Pirten 开发者计划的 Magpie 供应商插件，支持 GPT-6.3 Astra、Responses 和长会话历史封装。",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/Hal-Wang17/magpie-pirten.git"
+  },
+  "homepage": "https://github.com/Hal-Wang17/magpie-pirten#readme",
+  "bugs": {
+    "url": "https://github.com/Hal-Wang17/magpie-pirten/issues"
+  },
+  "type": "module",
+  "main": "./index.mjs",
+  "exports": "./index.mjs",
+  "engines": {
+    "node": ">=22"
+  },
+  "scripts": {
+    "test": "node --test"
+  },
+  "files": [
+    "index.mjs",
+    "history.mjs",
+    "turn-limits.mjs",
+    "stream-limits.mjs",
+    "README.md",
+    "LICENSE"
+  ],
+  "license": "MIT",
+  "keywords": ["magpie", "magpie-plugin", "opencode-plugin", "provider", "pirten"],
+  "magpie": {
+    "name": "Pirten 开发者计划",
+    "icon": "https://free.pirten.com/logo.svg",
+    "summary": {
+      "zh": "用 Pirten API Key 接入 GPT-6.3 Astra，支持原生 Responses、工具调用和长会话历史封装。",
+      "en": "Pirten Developer Program for GPT-6.3 Astra with API key login, native Responses, tools and history packing."
+    },
+    "maxConcurrency": 2,
+    "options": { "history_packing": true }
+  }
+}
