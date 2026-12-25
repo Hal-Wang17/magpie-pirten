@@ -17,7 +17,7 @@ function modelCatalog(baseUrl) {
       name: "GPT-6.3 Astra",
       api: { id: MODEL, url: baseUrl, npm: SDK },
       provider: { npm: SDK, api: baseUrl },
-      limit: { context: 1050000, output: 128000 },
+      limit: { context: 250000, output: 128000 },
       reasoning: true,
       tool_call: true,
       modalities: { input: ["text"], output: ["text"] },

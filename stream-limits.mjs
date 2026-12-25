@@ -1,5 +1,8 @@
 import { turnFeedback } from "./turn-limits.mjs"
 
+const CR = 13
+const LF = 10
+
 export function hasOutput(value) {
   return Boolean(value?.output?.length || value?.output_text || value?.delta ||
     value?.response?.output?.length || value?.response?.output_text || value?.response?.delta)
@@ -10,7 +13,6 @@ export async function inspectStream(response, remember, { peek = true, timeoutMs
   const reader = response.body.getReader()
   const decoder = new TextDecoder()
   const chunks = []
-  let text = ""
   let started = false
   let ended = false
   let feedback
@@ -18,33 +20,63 @@ export async function inspectStream(response, remember, { peek = true, timeoutMs
   let pending
   let complete = false
   let bytes = 0
+
+  const parseEvent = block => {
+    const lines = block.split(/\r\n|\r|\n/)
+    const event = lines.find(line => line.startsWith("event:"))?.slice(6).trim()
+    const data = lines.filter(line => line.startsWith("data:")).map(line => line.slice(5).trimStart()).join("\n")
+    if (!data) return
+    if (data === "[DONE]") { ended = true; return }
+    let value
+    try { value = JSON.parse(data) } catch { started = true; return }
+    const type = value?.type ?? event
+    if (hasOutput(value)) started = true
+    if (type === "response.failed" || type === "error" || value?.error || value?.response?.error || value?.code || type === "session_turn_limit_exceeded") {
+      feedback = turnFeedback(value)
+      ended = true
+      return
+    }
+    if (["response.completed", "response.incomplete"].includes(type)) ended = true
+    if (!["response.created", "response.in_progress", "ping"].includes(type)) started = true
+  }
+
+  // The last line ending (at most CRLF) only counts toward the event if another line follows.
+  const buffer = new Uint8Array(maxBytes + 2)
+  let size = 0
+  let emptyLine = true
+  let afterCR = false
+  let oversized = false
+  const finishEvent = () => {
+    if (size && !oversized) parseEvent(decoder.decode(buffer.subarray(0, size)))
+    size = 0
+    oversized = false
+  }
   const scan = (chunk, done = false) => {
-    text += decoder.decode(chunk, { stream: !done }) + (done ? "\n\n" : "")
-    for (;;) {
-      const boundary = /\r?\n\r?\n/.exec(text)
-      if (!boundary) break
-      const block = text.slice(0, boundary.index)
-      text = text.slice(boundary.index + boundary[0].length)
-      if (ended) continue
-      if (block.length > maxBytes) { started = true; continue }
-      const lines = block.split(/\r?\n/)
-      const event = lines.find(line => line.startsWith("event:"))?.slice(6).trim()
-      const data = lines.filter(line => line.startsWith("data:")).map(line => line.slice(5).trimStart()).join("\n")
-      if (!data) continue
-      if (data === "[DONE]") { ended = true; continue }
-      let value
-      try { value = JSON.parse(data) } catch { started = true; continue }
-      const type = value?.type ?? event
-      if (hasOutput(value)) started = true
-      if (type === "response.failed" || type === "error" || value?.error || value?.response?.error || value?.code || type === "session_turn_limit_exceeded") {
-        feedback = turnFeedback(value)
-        ended = true
+    if (done) return finishEvent()
+    for (const byte of chunk) {
+      // CR ends the line immediately, even when its optional LF is in the next chunk.
+      if (afterCR && byte === LF) {
+        afterCR = false
+        if (size && !oversized) buffer[size++] = byte
         continue
       }
-      if (["response.completed", "response.incomplete"].includes(type)) ended = true
-      if (!["response.created", "response.in_progress", "ping"].includes(type)) started = true
+      afterCR = byte === CR
+      const newline = afterCR || byte === LF
+      if (newline && emptyLine) {
+        finishEvent()
+        if (ended) return
+        continue
+      }
+      emptyLine = newline
+      if (oversized) continue
+      if (!newline && size >= maxBytes) {
+        // Ignore the rest of this event through its blank line, including across chunks.
+        oversized = true
+        started = true
+        continue
+      }
+      buffer[size++] = byte
     }
-    if (text.length > maxBytes) text = ""
   }
   const observe = async () => {
     if (!feedback || recorded) return
@@ -73,7 +105,8 @@ export async function inspectStream(response, remember, { peek = true, timeoutMs
     reader.releaseLock()
     throw error
   }
-  const initial = peek && !started ? { feedback } : {}
+  // At EOF, a final JSON payload can inform the cache but lacks the SSE dispatch boundary.
+  const initial = peek && !started && !complete ? { feedback } : {}
   let queued = 0
   const stream = new ReadableStream({
     async pull(controller) {

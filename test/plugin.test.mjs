@@ -48,6 +48,7 @@ test("Magpie 注册单模型、默认并发与登录选项", async () => {
   assert.deepEqual(Object.keys(provider.models), [model])
   assert.deepEqual(provider.models, await hooks.provider.models())
   assert.deepEqual(provider.models[model].api, { id: model, url: base, npm: "@ai-sdk/openai" })
+  assert.equal(provider.models[model].limit.context, 250000)
   assert.equal(hooks.provider.id, "pirten")
   assert.equal(hooks.provider.localModels, true)
   assert.equal(hooks.auth.provider, "pirten")
@@ -108,9 +109,29 @@ test("仅在反馈类别的条数能实际减少时重试，包括总数组长�
   assert.equal(other.calls.length, 1)
 })
 
+test("流式请求收到 Pirten 的压缩拒绝时，保留 HTTP 400、响应头和正文，后续请求保持原文", async () => {
+  const message = "Pirten开发者计划: 本站不支持上下文压缩，请直接新开一个会话继续（此前已完成的轮次会自动保留计入通过率）"
+  const raw = JSON.stringify({ error: { code: null, message, param: null, type: "invalid_request_error" } }) + "\n"
+  const rejection = new Response(raw, {
+    status: 400, statusText: "Bad Request", headers: { "content-type": "application/json", "x-request-id": "example" },
+  })
+  const { fetch, calls, send } = await fixture(n => n === 1 ? rejection : ok())
+  const streamed = JSON.stringify({ model, input, stream: true })
+  const result = await fetch(api, { method: "POST", body: streamed })
+  assert.equal(result.status, 400)
+  assert.equal(result.statusText, "Bad Request")
+  assert.equal(result.headers.get("x-request-id"), "example")
+  assert.equal(await result.text(), raw)
+  assert.ok((await send()).ok)
+  assert.deepEqual(calls.map(call => call.raw), [streamed, body])
+})
+
 test("累计调用、普通限流与客户端错误直接透传，后续请求保持原文", async () => {
   for (const fields of [
     { max_turns: 10, message: "单会话累计上限 100 次调用，请新开会话继续。" },
+    { max_model_turns: 10, unit: "requests" },
+    { max_turns: 10, metric: "calls" },
+    { max_turns: 10, message: "本站不支持上下文压缩（/compact），请直接新开一个会话继续。" },
     { limit: 20, message: "Please start a new session" },
     { limit: 10, code: "rate_limit_exceeded" },
     { limit: 10, code: "client_not_allowed" },

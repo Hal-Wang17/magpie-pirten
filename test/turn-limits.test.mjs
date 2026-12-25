@@ -53,11 +53,13 @@ test("拒绝矛盾反馈、非正整数、缺少明确依据的错误", () => {
 
 test("单会话累计次数上限优先于通用轮数提示", () => {
   for (const fields of [
+    { calls: 100 }, { requests: 100 }, { total_requests: 100 }, { cumulative_requests: 100 },
     { max_session_calls: 100 }, { session_request_limit: 100 }, { metric: "requests" },
-    { limit_type: "session_calls" }, { unit: "cumulative_requests" },
+    { limit_type: "session_calls" }, { unit: "cumulative_requests" }, { metric: "model", unit: "calls" },
     { message: "当前会话已累计 100 次调用。" }, { message: "已达到会话请求次数上限。" },
     { message: "100 API calls per session" }, { message: "Maximum of 100 requests reached" },
     { message: "请新建会话" }, { message: "Start a new conversation." },
+    { message: "本站不启用上下文压缩（/compact），请直接新开一个会话继续。" },
   ]) assert.equal(turnFeedback({ code, max_turns: 100, ...fields }), undefined, JSON.stringify(fields))
 })
 

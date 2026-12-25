@@ -14,11 +14,16 @@ export function limitScope(baseUrl, key, model, metric) {
 
 // Pirten also has a per-session call counter. Packing the request cannot change it.
 function requiresNewSession(error, text) {
-  const fields = ["max_calls", "max_requests", "max_session_calls", "max_session_requests", "session_call_limit", "session_request_limit", "cumulative_calls", "total_calls"]
+  const fields = [
+    "calls", "requests", "max_calls", "max_requests", "max_session_calls", "max_session_requests",
+    "session_call_limit", "session_request_limit", "cumulative_calls", "cumulative_requests", "total_calls", "total_requests",
+  ]
   if (fields.some(field => error[field] != null)) return true
-  const unit = error.metric ?? error.unit ?? error.limit_type
-  if (/^(?:(?:session|total|cumulative)_)?(?:calls?|requests?)$/i.test(unit)) return true
+  const callUnit = /^(?:(?:session|total|cumulative)_)?(?:calls?|requests?)$/i
+  if ([error.metric, error.unit, error.limit_type].some(unit => callUnit.test(unit))) return true
   if (/累计|累积|次\s*(?:API\s*)?(?:调用|请求)|(?:调用|请求)次数|\b(?:calls?|requests?|cumulative)\b/i.test(text)) return true
+  // A refusal can name /compact without offering it as an alternative to /new.
+  if (/(?:不支持|不启用|未启用|禁用)\s*(?:上下文|历史)?(?:自动)?压缩/.test(text)) return true
   const restart = /新[开建](?:一个|新的?)?(?:会话|对话)|开[启始]新(?:会话|对话)|\bnew (?:session|conversation|chat)\b|\/new\b/i.test(text)
   return restart && !/\/compact\b|压缩(?:历史|上下文)|compact (?:the )?(?:context|history)/i.test(text)
 }
