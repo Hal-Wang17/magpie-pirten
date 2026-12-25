@@ -1,4 +1,4 @@
-# Pirten 开发者计划 · Magpie 插件
+# Pirten开发者计划 · Magpie 插件
 
 在 Magpie 中使用 **GPT-6.3 Astra**。插件通过 Pirten 的 `https://free.pirten.com/v1/responses` 接口发送请求，支持流式响应和工具调用，每个账号默认并发 2。
 
@@ -12,7 +12,7 @@
    magpie plugin login pirten
    ```
 
-3. 在 Magpie 中选择 **Pirten 开发者计划 → GPT-6.3 Astra**。完整模型 ID 为 `pirten/gpt-6.3-astra`。登录只检查密钥格式，首次调用时由 Pirten 验证权限。
+3. 在 Magpie 中选择 **Pirten开发者计划 → GPT-6.3 Astra**。完整模型 ID 为 `pirten/gpt-6.3-astra`。登录只检查密钥格式，首次调用时由 Pirten 验证权限。
 
 也可以在 Magpie 的「插件」页面添加 `github:Hal-Wang17/magpie-pirten`，再在供应商页面登录。
 

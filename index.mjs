@@ -3,7 +3,7 @@ import { createLimitStore, limitScope, turnFeedback } from "./turn-limits.mjs"
 import { hasOutput, inspectStream } from "./stream-limits.mjs"
 
 export const PROVIDER = "pirten"
-export const DISPLAY_NAME = "Pirten 开发者计划"
+export const DISPLAY_NAME = "Pirten开发者计划"
 const MODEL = "gpt-6.3-astra"
 const SDK = "@ai-sdk/openai"
 const WEBSITE = "https://free.pirten.com/"
@@ -109,7 +109,7 @@ export const PirtenPlugin = async (input = {}, options = {}) => {
         const url = new URL(request?.url ?? String(target), baseUrl + "/")
         if (url.origin !== origin) throw new Error("Pirten API Key 只能用于指定的 API 站点")
         const key = keyOf(await getAuth())
-        if (!key) throw new Error("请重新登录 Pirten 开发者计划")
+        if (!key) throw new Error("请重新登录 Pirten开发者计划")
         const headers = new Headers(init.headers ?? request?.headers)
         for (const name of ["x-api-key", "x-goog-api-key", "cookie", "new-api-user", "content-length"]) headers.delete(name)
         headers.set("authorization", "Bearer " + key)

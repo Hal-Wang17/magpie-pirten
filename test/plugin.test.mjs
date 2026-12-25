@@ -44,7 +44,7 @@ test("Magpie 注册单模型、默认并发与登录选项", async () => {
   assert.equal(provider.api, base)
   assert.equal(provider.website, "https://free.pirten.com/")
   assert.equal(provider.keysUrl, "https://free.pirten.com/contribute")
-  assert.equal(provider.name, "Pirten 开发者计划")
+  assert.equal(provider.name, "Pirten开发者计划")
   assert.deepEqual(Object.keys(provider.models), [model])
   assert.deepEqual(provider.models, await hooks.provider.models())
   assert.deepEqual(provider.models[model].api, { id: model, url: base, npm: "@ai-sdk/openai" })

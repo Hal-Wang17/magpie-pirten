@@ -1,6 +1,6 @@
 {
   "name": "magpie-pirten",
-  "version": "0.1.0",
+  "version": "0.1.1",
   "description": "Pirten 开发者计划的 Magpie 供应商插件，支持 GPT-6.3 Astra、Responses 和长会话历史封装。",
   "repository": {
     "type": "git",
@@ -30,7 +30,7 @@
   "license": "MIT",
   "keywords": ["magpie", "magpie-plugin", "opencode-plugin", "provider", "pirten"],
   "magpie": {
-    "name": "Pirten 开发者计划",
+    "name": "Pirten开发者计划",
     "icon": "https://free.pirten.com/logo.svg",
     "summary": {
       "zh": "用 Pirten API Key 接入 GPT-6.3 Astra，支持原生 Responses、工具调用和长会话历史封装。",
