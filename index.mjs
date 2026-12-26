@@ -1,7 +1,3 @@
-import { modelRecordCount, packHistory, TURN_MARGIN } from "./history.mjs"
-import { createLimitStore, limitScope, turnFeedback } from "./turn-limits.mjs"
-import { hasOutput, inspectStream } from "./stream-limits.mjs"
-
 export const PROVIDER = "pirten"
 export const DISPLAY_NAME = "Pirten开发者计划"
 const MODEL = "gpt-6.3-astra"
@@ -34,70 +30,11 @@ function keyOf(auth) {
   return typeof key === "string" ? key.trim() : ""
 }
 
-function parseBody(source) {
-  if (source instanceof ArrayBuffer || ArrayBuffer.isView(source)) source = new TextDecoder().decode(source)
-  if (typeof source !== "string") return
-  try { return JSON.parse(source) } catch { return undefined }
-}
-
-function count(input, metric) {
-  return metric === "model" ? modelRecordCount(input) : input.filter(item => item?.role === "user").length
-}
-
-async function inspectResponse(upstream, remember, peek) {
-  const contentType = upstream.headers.get("content-type") ?? ""
-  if (/^text\/event-stream\b/i.test(contentType)) return inspectStream(upstream, remember, { peek })
-  if (upstream.ok && !/json/i.test(contentType)) return { response: upstream }
-  const data = await upstream.clone().json().catch(() => undefined)
-  const feedback = turnFeedback(data)
-  if (feedback) await remember(feedback)
-  return { response: upstream, feedback: hasOutput(data) ? undefined : feedback }
-}
-
-async function sendResponses(original, source, send, cache, url, key, signal) {
-  const scopes = {
-    user: limitScope(url, key, original.model ?? MODEL, "user"),
-    model: limitScope(url, key, original.model ?? MODEL, "model"),
-  }
-  const packed = async () => {
-    const [user, model] = await Promise.all([cache.get(scopes.user), cache.get(scopes.model)])
-    return packHistory(original.input, { user, model })
-  }
-  let input = await packed()
-  for (let attempt = 0; ; attempt++) {
-    signal?.throwIfAborted()
-    const sent = input
-    const remember = async feedback => {
-      if (feedback.metric === "user") return cache.remember(scopes.user, "user", feedback.limit)
-      let ceiling = feedback.limit
-      if (ceiling === undefined) {
-        const sentModels = modelRecordCount(sent)
-        if (!sentModels) return
-        ceiling = Math.floor(Math.min(feedback.rejectedAt, sentModels) / 2)
-      }
-      await cache.remember(scopes.model, "model", Math.max(0, ceiling - TURN_MARGIN))
-    }
-    const body = sent === original.input ? source : JSON.stringify({ ...original, input: sent })
-    const upstream = await send(body)
-    const { response, feedback } = await inspectResponse(upstream, remember, attempt === 0)
-    if (attempt || !feedback || signal?.aborted) return response
-    input = await packed()
-    if (count(input, feedback.metric) >= count(sent, feedback.metric)) return response
-    await response.body?.cancel().catch(() => {})
-  }
-}
-
 export const PirtenPlugin = async (input = {}, options = {}) => {
   const fetchImpl = options.fetch ?? input.fetch ?? globalThis.fetch
   const baseUrl = new URL(options.baseUrl ?? API).href.replace(/\/+$/, "")
   const origin = new URL(baseUrl).origin
-  const cache = createLimitStore(input.directory)
   const models = async () => modelCatalog(baseUrl)
-  const packingEnabled = () => {
-    const flag = options.history_packing ?? options.historyPacking ??
-      input.magpie?.options?.(PROVIDER)?.history_packing ?? input.magpie?.option?.(PROVIDER, "history_packing")
-    return flag !== false
-  }
 
   async function loader(getAuth) {
     const apiKey = keyOf(await getAuth())
@@ -115,18 +52,13 @@ export const PirtenPlugin = async (input = {}, options = {}) => {
         headers.set("authorization", "Bearer " + key)
         const signal = init.signal ?? request?.signal
         const method = init.method ?? request?.method ?? (init.body == null ? "GET" : "POST")
-        const settings = { ...init, method, signal, headers, redirect: "manual" }
-        if (method.toUpperCase() !== "POST" || !/\/responses\/?$/.test(url.pathname) ||
-            !packingEnabled() || /multipart/i.test(headers.get("content-type"))) {
-          return fetchImpl(request ?? url, settings)
-        }
         signal?.throwIfAborted()
-        const source = init.body ?? (request?.body ? await request.clone().arrayBuffer() : undefined)
-        const original = parseBody(source)
-        if (!Array.isArray(original?.input)) return fetchImpl(request ?? url, settings)
-        if (!headers.has("content-type")) headers.set("content-type", "application/json")
-        const send = body => fetchImpl(url, { ...settings, body })
-        return sendResponses(original, source, send, cache, url, key, signal)
+        if (method.toUpperCase() === "POST" && /\/responses\/?$/.test(url.pathname) &&
+            !headers.has("content-type") && (init.body != null || request?.body) &&
+            !(init.body instanceof FormData) && !(init.body instanceof URLSearchParams)) {
+          headers.set("content-type", "application/json")
+        }
+        return fetchImpl(request ?? url, { ...init, method, signal, headers, redirect: "manual" })
       },
     }
   }
@@ -147,13 +79,6 @@ export const PirtenPlugin = async (input = {}, options = {}) => {
     auth: {
       provider: PROVIDER,
       maxConcurrency: 2,
-      options: [{
-        key: "history_packing",
-        label: "长会话历史封装",
-        description: "遇到输入轮数限制时，合并早期记录并在输出前重试一次。累计调用达上限时请新开会话。",
-        default: true,
-        placement: "top",
-      }],
       loader,
       methods: [{
         type: "api",

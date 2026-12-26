@@ -1,7 +1,7 @@
 {
   "name": "magpie-pirten",
-  "version": "0.1.2",
-  "description": "Pirten 开发者计划的 Magpie 供应商插件，支持 GPT-6.3 Astra、Responses 和长会话历史封装。",
+  "version": "0.2.0",
+  "description": "Pirten 开发者计划的 Magpie 供应商插件，支持 GPT-6.3 Astra、Responses 和 Codex 自动会话交接。",
   "repository": {
     "type": "git",
     "url": "git+https://github.com/Hal-Wang17/magpie-pirten.git"
@@ -13,6 +13,9 @@
   "type": "module",
   "main": "./index.mjs",
   "exports": "./index.mjs",
+  "bin": {
+    "pirten-codex": "./pirten-codex.mjs"
+  },
   "engines": {
     "node": ">=22"
   },
@@ -21,9 +24,9 @@
   },
   "files": [
     "index.mjs",
-    "history.mjs",
-    "turn-limits.mjs",
-    "stream-limits.mjs",
+    "pirten-codex.mjs",
+    "app-server.mjs",
+    "handoff.mjs",
     "README.md",
     "LICENSE"
   ],
@@ -33,10 +36,9 @@
     "name": "Pirten开发者计划",
     "icon": "https://free.pirten.com/logo.svg",
     "summary": {
-      "zh": "用 Pirten API Key 接入 GPT-6.3 Astra，支持原生 Responses、工具调用和长会话历史封装。",
-      "en": "Pirten Developer Program for GPT-6.3 Astra with API key login, native Responses, tools and history packing."
+      "zh": "用 Pirten API Key 接入 GPT-6.3 Astra，支持原生 Responses、工具调用，附带 Codex 自动交接启动器。",
+      "en": "Pirten Developer Program for GPT-6.3 Astra with native Responses, tools and a Codex session handoff launcher."
     },
-    "maxConcurrency": 2,
-    "options": { "history_packing": true }
+    "maxConcurrency": 2
   }
 }
