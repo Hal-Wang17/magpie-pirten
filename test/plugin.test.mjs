@@ -53,7 +53,9 @@ test("Magpie 注册单模型、默认并发与登录选项", async () => {
   assert.equal(hooks.provider.localModels, true)
   assert.equal(hooks.auth.provider, "pirten")
   assert.equal(hooks.auth.maxConcurrency, 2)
-  assert.equal(hooks.auth.options, undefined)
+  assert.deepEqual(hooks.auth.options.map(o => [o.key, o.default, o.placement]), [
+    ["auto_handoff", true, "top"], ["auto_continue", false, "top"],
+  ])
   assert.deepEqual(await hooks.auth.loader(async () => undefined), {})
   const [method] = hooks.auth.methods
   assert.equal(method.type, "api")
@@ -104,6 +106,19 @@ test("交接指令按 user 角色直达 Responses，保留 Codex 钩子来源、
     await fetch(api, { method: "POST", body: bytes })
     assert.deepEqual(calls.at(-1).data, actual)
   }
+})
+
+test("Magpie 自动交接开关即时控制交接消息的角色转换，独立保留压缩保护", async () => {
+  let enabled = false
+  const magpie = { options: id => ({ auto_handoff: id === "pirten" && enabled }) }
+  const { fetch, calls } = await fixture(ok, {}, { magpie })
+  const input = [{ role: "developer", content: resumeMessage("abcde012-345") }]
+  const body = JSON.stringify({ model, input, context_management: [{ type: "compaction" }] })
+  await fetch(api, { method: "POST", body })
+  assert.deepEqual(calls.at(-1).data, { model, input })
+  enabled = true
+  await fetch(api, { method: "POST", body })
+  assert.equal(calls.at(-1).data.input[0].role, "user")
 })
 
 test("普通开发者消息、引文、混合内容与其他角色按原文转发", async () => {

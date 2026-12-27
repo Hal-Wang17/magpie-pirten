@@ -23,7 +23,21 @@ async function readRegularFile(path, maxBytes) {
   }
 }
 
-async function autoContinueEnabled(cwd) {
+// The desktop hooks run outside Magpie. Read only its saved provider options,
+// including an explicit false even when a project used to opt in locally.
+async function providerOptions(path) {
+  if (!path) return {}
+  try {
+    const raw = await readFile(path, "utf8")
+    const options = JSON.parse(raw.replace(/^\uFEFF/, ""))?.pluginOptions?.pirten
+    return options ?? {}
+  } catch (error) {
+    return error.code === "ENOENT" ? {} : { auto_handoff: false }
+  }
+}
+
+async function autoContinueEnabled(cwd, options) {
+  if (options.auto_continue !== undefined) return options.auto_continue === true
   try {
     const directory = join(cwd, ".codex")
     if (!(await lstat(directory)).isDirectory()) return false
@@ -72,7 +86,7 @@ async function finalReview(state, event, cwd) {
   }
 }
 
-async function advance(state, event, cwd) {
+async function advance(state, event, cwd, options) {
   const name = event.hook_event_name
   if (name === "PostModelRequest") {
     const next = recordDesktopUsage(state, event)
@@ -103,7 +117,7 @@ async function advance(state, event, cwd) {
       resume: { id: state.notice, digest: state.digest },
     }
     const resume = context(name, resumeMessage(state.notice))
-    if (state.autoContinue && await autoContinueEnabled(cwd)) return { next, output: resume }
+    if (state.autoContinue && await autoContinueEnabled(cwd, options)) return { next, output: resume }
     // In interactive mode Codex keeps the reminder for the next turn.
     const pause = stop("已切换本地上下文并保留 HANDOFF.md。请在原聊天发送下一条任务要求或验收反馈。")
     return { next, output: { ...resume, ...pause } }
@@ -111,7 +125,7 @@ async function advance(state, event, cwd) {
   const claim = claimDesktopHandoff(state, event)
   if (!claim.notify) return name === "Stop" ? finalReview(state, event, cwd) : {}
   const next = {
-    ...claim.state, notice: randomUUID().slice(0, 12), autoContinue: await autoContinueEnabled(cwd),
+    ...claim.state, notice: randomUUID().slice(0, 12), autoContinue: await autoContinueEnabled(cwd, options),
     workTurn: event.turnId, reviewTurn: state.reviewTurn === event.turnId ? event.turnId : undefined,
   }
   const reason = handoffMessage(next)
@@ -138,7 +152,7 @@ function identifier(value) {
   return typeof value === "string" && value.trim() ? hash(value) : undefined
 }
 
-export async function handleHook(event, directory) {
+export async function handleHook(event, directory, settingsPath) {
   if (!isPirtenRoot(event) || event.tool_target_is_remote) return
   const name = event.hook_event_name
   if (name === "PreToolUse" && event.tool_name !== "new_context") return
@@ -159,6 +173,19 @@ export async function handleHook(event, directory) {
     } catch (error) {
       if (error.code !== "ENOENT") throw error
     }
+    const options = await providerOptions(settingsPath)
+    if (options.auto_handoff === false) {
+      if (previous?.notified && name === "PreToolUse") {
+        return { hookSpecificOutput: {
+          hookEventName: name, permissionDecision: "deny",
+          permissionDecisionReason: "Pirten 自动交接已关闭，请结束当前交接并等待用户。",
+        } }
+      }
+      if (previous?.notified && (name === "PostModelRequest" || name === "PostToolUse")) return
+      if (previous) await unlink(file)
+      if (previous?.notified && name === "SessionStart") return stop("Pirten 自动交接已关闭，请在原聊天确认下一步。")
+      return
+    }
     const answer = typeof event.last_assistant_message === "string" ? event.last_assistant_message.trim() : ""
     const sanitized = {
       hook_event_name: name, model: event.model, session_id: sessionId,
@@ -168,7 +195,7 @@ export async function handleHook(event, directory) {
       turnId: identifier(event.turn_id),
       hasAnswer: Boolean(answer) && !/[?？]$/.test(answer),
     }
-    const { next, output } = await advance(previous, sanitized, cwd)
+    const { next, output } = await advance(previous, sanitized, cwd, options)
     if (next && next !== previous) {
       const temp = file + "." + randomUUID() + ".tmp"
       try {

@@ -12,7 +12,9 @@ async function fixture(t) {
   const store = join(cwd, "state")
   const report = join(cwd, "HANDOFF.md")
   const base = { model: "pirten/gpt-6.3-astra", session_id: "fixture-thread", cwd }
-  const hook = (hook_event_name, extra) => handleHook({ ...base, hook_event_name, ...extra }, store)
+  const settings = join(cwd, "settings.json")
+  const saveOptions = pirten => writeFile(settings, JSON.stringify({ pluginOptions: { pirten } }))
+  const hook = (hook_event_name, extra) => handleHook({ ...base, hook_event_name, ...extra }, store, settings)
   const generate = (response_id, input_tokens, extra) => hook("PostModelRequest", {
     thread_id: base.session_id, kind: "sampling", status: "completed", response_id,
     token_usage: { input_tokens }, ...extra,
@@ -22,7 +24,7 @@ async function fixture(t) {
     assert.equal(files.length, 1)
     return JSON.parse(await readFile(join(store, files[0]), "utf8"))
   }
-  return { cwd, report, store, hook, generate, state }
+  return { cwd, report, store, hook, generate, state, settings, saveOptions }
 }
 
 function document(prompt) {
@@ -88,7 +90,64 @@ test("桌面第 80 次生成换窗后默认等下一条用户消息并保留续�
   assert.notEqual(document(second.reason), markdown)
 })
 
-test("只有当前项目在交接前后均明确启用时才自动发起新窗口请求", async t => {
+test("Magpie 自动交接关闭时清除原状态，开启后重新计数，损坏设置不会开启交接", async t => {
+  const { saveOptions, settings, hook, generate, store, state } = await fixture(t)
+  await generate("initial", 200000)
+  await saveOptions({ auto_handoff: false, auto_continue: true })
+  assert.equal(await hook("Stop"), undefined)
+  await generate("disabled", 200000)
+  assert.deepEqual(await readdir(store), [])
+  await writeFile(settings, "{")
+  await generate("invalid", 200000)
+  assert.equal(await hook("PostToolUse"), undefined)
+  await saveOptions({ auto_handoff: true })
+  await generate("first", 100)
+  assert.equal((await state()).count, 1)
+})
+
+test("Magpie 续接开关优先于项目配置，切换前后均开启才自动继续", async t => {
+  const { cwd, generate, report, hook, saveOptions } = await fixture(t)
+  await mkdir(join(cwd, ".codex"))
+  let index = 0
+  for (const [before, after] of [[true, true], [true, false], [false, true], [false, false]]) {
+    await writeFile(join(cwd, ".codex", "pirten-handoff.json"), JSON.stringify({ auto_continue: !before }))
+    await saveOptions({ auto_continue: before })
+    await generate(String(++index), 200000)
+    const { reason } = await hook("Stop")
+    await writeFile(report, document(reason))
+    await hook("PreToolUse", { tool_name: "new_context" })
+    await saveOptions({ auto_continue: after })
+    const resume = await hook("SessionStart", { source: "compact" })
+    assert.equal(resume.continue, before && after ? undefined : false)
+  }
+})
+
+test("Magpie 关闭已准备的交接时停止自动续接", async t => {
+  const { generate, report, hook, saveOptions } = await fixture(t)
+  await saveOptions({ auto_continue: true })
+  await generate("first", 200000)
+  await writeFile(report, document((await hook("Stop")).reason))
+  await hook("PreToolUse", { tool_name: "new_context" })
+  await saveOptions({ auto_handoff: false })
+  await generate("late", 250)
+  const resume = await hook("SessionStart", { source: "compact" })
+  assert.equal(resume.continue, false)
+  assert.equal(resume.hookSpecificOutput, undefined)
+})
+
+test("收到交接指令后关闭总开关，拦截已安排的自动换窗并结束交接", async t => {
+  const { generate, hook, saveOptions, store } = await fixture(t)
+  await generate("first", 200000)
+  assert.ok(await hook("Stop"))
+  await saveOptions({ auto_handoff: false })
+  await generate("last", 500)
+  const denied = await hook("PreToolUse", { tool_name: "new_context" })
+  assert.equal(denied.hookSpecificOutput.permissionDecision, "deny")
+  assert.equal(await hook("Stop"), undefined)
+  assert.deepEqual(await readdir(store), [])
+})
+
+test("未配置 Magpie 续接开关时沿用旧项目配置", async t => {
   const { cwd, generate, report, hook } = await fixture(t)
   const directory = join(cwd, ".codex")
   await mkdir(directory)

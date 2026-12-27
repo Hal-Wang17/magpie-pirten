@@ -1,6 +1,6 @@
 {
   "name": "magpie-pirten",
-  "version": "0.5.0",
+  "version": "0.6.0",
   "description": "Pirten 开发者计划的 Magpie 供应商插件，支持 GPT-6.3 Astra、Responses 和 Codex 自动会话交接。",
   "repository": {
     "type": "git",
@@ -19,11 +19,16 @@
   "engines": {
     "node": ">=22"
   },
+  "dependencies": {
+    "playwright-core": "1.66.1"
+  },
   "scripts": {
     "test": "node --test"
   },
   "files": [
     "index.mjs",
+    "browser.mjs",
+    "account.mjs",
     "pirten-codex.mjs",
     "app-server.mjs",
     "handoff.mjs",
@@ -38,8 +43,8 @@
     "name": "Pirten开发者计划",
     "icon": "https://free.pirten.com/logo.svg",
     "summary": {
-      "zh": "用 Pirten API Key 接入 GPT-6.3 Astra，支持原生 Responses、工具调用，附带 Codex 自动交接启动器。",
-      "en": "Pirten Developer Program for GPT-6.3 Astra with native Responses, tools and a Codex session handoff launcher."
+      "zh": "通过浏览器或 API Key 登录 Pirten，查看质量、并发与用量，在供应商选项管理 Codex 自动交接。",
+      "en": "Pirten GPT-6.3 Astra with browser or API key sign-in, account statistics and Codex handoff controls."
     },
     "maxConcurrency": 2
   }

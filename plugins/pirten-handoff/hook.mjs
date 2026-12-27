@@ -8,7 +8,8 @@ async function main() {
   if (process.env.PIRTEN_CODEX_LAUNCHER === "1") return
   const event = JSON.parse(Buffer.concat(chunks).toString("utf8"))
   const homeDir = process.env.CODEX_HOME || join(homedir(), ".codex")
-  const result = await handleHook(event, join(homeDir, "pirten-handoff"))
+  const config = process.env.XDG_CONFIG_HOME || join(homedir(), ".config")
+  const result = await handleHook(event, join(homeDir, "pirten-handoff"), join(config, "magpie", "settings.json"))
   if (result) console.log(JSON.stringify(result))
 }
 

@@ -1,4 +1,5 @@
 import { isDesktopMessage } from "./plugins/pirten-handoff/messages.mjs"
+import { webAccount } from "./account.mjs"
 
 export const PROVIDER = "pirten"
 export const CONTEXT_WINDOW = 250_000
@@ -70,7 +71,7 @@ function setHandoffRoles(input) {
   return changed
 }
 
-async function prepareResponses(request, init, headers, signal) {
+async function prepareResponses(request, init, headers, signal, handoffEnabled) {
   if (isCompaction(headers.get("x-codex-turn-metadata")) ||
       ["compact", "compaction"].includes(headers.get("x-openai-subagent"))) return unsupportedCompaction()
   const mediaType = headers.get("content-type")?.split(";", 1)[0].trim().toLowerCase()
@@ -95,7 +96,7 @@ async function prepareResponses(request, init, headers, signal) {
   // Codex supplies SessionStart and PostToolUse context as developer messages.
   // Stop feedback already has the user role and carries a native hook envelope.
   const target = data?.model === MODEL || data?.model === PROVIDER + "/" + MODEL
-  const changed = target && setHandoffRoles(data.input)
+  const changed = target && handoffEnabled && setHandoffRoles(data.input)
   const management = data?.context_management
   if (Array.isArray(management) && management.some(item => item?.type === "compaction")) {
     const other = management.filter(item => item?.type !== "compaction")
@@ -110,6 +111,13 @@ export const PirtenPlugin = async (input = {}, options = {}) => {
   const baseUrl = new URL(options.baseUrl ?? API).href.replace(/\/+$/, "")
   const origin = new URL(baseUrl).origin
   const models = async () => modelCatalog(baseUrl)
+  const web = webAccount()
+
+  function handoffEnabled() {
+    const setting = options.auto_handoff ?? input.magpie?.options?.(PROVIDER)?.auto_handoff
+      ?? input.magpie?.option?.(PROVIDER, "auto_handoff")
+    return setting !== false
+  }
 
   async function loader(getAuth) {
     const apiKey = keyOf(await getAuth())
@@ -135,7 +143,7 @@ export const PirtenPlugin = async (input = {}, options = {}) => {
               !(init.body instanceof FormData) && !(init.body instanceof URLSearchParams)) {
             headers.set("content-type", "application/json")
           }
-          const prepared = await prepareResponses(request, init, headers, signal)
+          const prepared = await prepareResponses(request, init, headers, signal, handoffEnabled())
           signal?.throwIfAborted()
           if (prepared instanceof Response) return prepared
           init = prepared
@@ -161,6 +169,18 @@ export const PirtenPlugin = async (input = {}, options = {}) => {
     auth: {
       provider: PROVIDER,
       maxConcurrency: 2,
+      same: web.same,
+      usage: web.usage,
+      options: [
+        {
+          key: "auto_handoff", label: "Codex 自动交接", default: true, placement: "top",
+          description: "需启用 Pirten 会话交接插件。达到 80 次成功生成或最近输入 200K tokens 时准备交接，支持换窗和最终验收。",
+        },
+        {
+          key: "auto_continue", label: "换窗后自动继续", default: false, placement: "top",
+          description: "自动交接开启时生效。关闭后等待你在原聊天输入下一条消息。自动继续可能产生单独判卷的短会话。",
+        },
+      ],
       loader,
       methods: [{
         type: "api",
@@ -176,7 +196,7 @@ export const PirtenPlugin = async (input = {}, options = {}) => {
           if (!/^[!-~]+$/.test(key)) return { type: "failed", error: "请填写有效的 Pirten API Key" }
           return { type: "success", key, access: key }
         },
-      }],
+      }, web.method],
     },
     provider: { id: PROVIDER, localModels: true, models },
   }

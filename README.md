@@ -6,7 +6,7 @@
 
 在 Pirten 开发者计划完成注册、成年核验与签约，生成 API Key。计划面向个人非敏感编程，脱敏后的对话可按签约授权用于训练、评测及商业许可。[申请 API Key](https://free.pirten.com/contribute)
 
-首次接入时，在终端安装插件并按登录提示输入 API Key。最后一条命令将 Codex 的模型设为 `pirten/gpt-6.3-astra`。已经接入该模型的用户可以直接安装下方的桌面插件。
+在 Magpie 中添加供应商插件，然后选择登录方式。使用 Codex 时，最后一条命令可将模型设为 `pirten/gpt-6.3-astra`。其他接入 Magpie 且支持 Responses 的客户端也可以使用该模型。
 
 ```sh
 magpie plugin add github:Hal-Wang17/magpie-pirten
@@ -14,20 +14,38 @@ magpie plugin login pirten
 magpie codex pirten/gpt-6.3-astra
 ```
 
-登录时插件校验密钥格式，Pirten 在实际请求中验证权限。Magpie 中的供应商名为 **Pirten开发者计划**，账号默认并发为 2。插件向 `https://free.pirten.com/v1/responses` 转发请求。桌面自动指令的角色处理和 Pirten 压缩保护详见下文。
+供应商名为 **Pirten开发者计划**，模型端点为 `https://free.pirten.com/v1/responses`。两个登录入口都使用官网已签约账号的 API Key 发起模型请求。
+
+### 登录与账号卡片
+
+- **浏览器网页登录**。选择该方式后，插件打开独立的 Chrome 或 Edge 窗口。请在五分钟内登录 Pirten 并进入控制台。插件会从官网用量页的密钥列表匹配现有可用密钥。只有一把可用密钥时可以留空名称。有多把时，请填写官网的密钥名称。重新登录可复用该账号已匹配的密钥。
+- **API Key 登录**。直接输入已有密钥，插件按格式校验。Pirten 在实际请求时验证权限。需要账号统计时，在 Magpie 中用浏览器方式重新登录。
+
+在 Magpie 供应商账号卡片上查看下列数据，也可执行 `magpie quota pirten --json`。[Pirten 控制台](https://free.pirten.com/dashboard)
+
+| 卡片字段 | 数据口径 |
+| --- | --- |
+| 通过率、合格 / 已判会话 | 使用官网质量统计，尚无通过率时显示“统计中” |
+| 并发上限 | 官网当前账号上限 / 计划最高上限。Magpie 本地默认并发为 2，路由设置由用户控制 |
+| 请求、消费、Token | 今日和累计值，消费以美元显示实际扣费 |
+| 平均响应 | 控制台给出的平均耗时，单位为毫秒 |
+
+Magpie 请求刷新时，插件在后台用同一浏览器配置打开控制台并核对账号。自动刷新可复用 60 秒内的完整读数。手动刷新会重新查询。网站登录过期时卡片提示重新登录，模型请求使用单独的 API Key。浏览器安装在其他位置时，可设置 `PIRTEN_BROWSER` 指向程序的绝对路径。
+
+每次网页登录都会创建专用浏览器配置，保存于 Magpie 配置目录下的 `pirten-browser/<随机目录>`。Magpie 账号保存所选 API Key、浏览器目录标识和账号 ID 摘要。移除 Magpie 账号后专用浏览器配置可能仍在本机。若要清除所有网页登录资料，退出 Magpie 后可删除 `pirten-browser`，之后各账号都需要重新网页登录才能加载统计。
 
 ## 在 Codex 桌面端交接
 
-使用桌面交接时，请同时安装或更新 **Magpie 的 `magpie-pirten` 和 Codex 的 `pirten-handoff` 至 v0.5.0**。选择 `pirten/gpt-6.3-astra` 开始聊天。达到 **80 次成功生成** 或 **最近一次输入 200,000 tokens** 时，先满足的条件触发交接。
+使用桌面交接时，请同时安装或更新 **Magpie 的 `magpie-pirten` 和 Codex 的 `pirten-handoff` 至 v0.6.0**。选择 `pirten/gpt-6.3-astra` 开始聊天。达到 **80 次成功生成** 或 **最近一次输入 200,000 tokens** 时，先满足的条件触发交接。
 
 准备 Node.js 22 或更高版本，以及支持 `PostModelRequest` 的 Codex 版本。原聊天换窗还需要内置的 `new_context` 工具。在与桌面端共用配置目录的终端运行以下命令。
 
 ```sh
-codex plugin marketplace add Hal-Wang17/magpie-pirten --ref v0.5.0
+codex plugin marketplace add Hal-Wang17/magpie-pirten --ref v0.6.0
 codex plugin add pirten-handoff@pirten-tools
 ```
 
-从固定的 v0.4.x 升级时，先在 Magpie 更新 Pirten 供应商插件。然后依次执行 `codex plugin remove pirten-handoff@pirten-tools` 和 `codex plugin marketplace remove pirten-tools`，再运行上面的两条命令。
+从固定的 旧版本 升级时，先在 Magpie 更新 Pirten 供应商插件。然后依次执行 `codex plugin remove pirten-handoff@pirten-tools` 和 `codex plugin marketplace remove pirten-tools`，再运行上面的两条命令。
 
 在 Codex CLI 中输入 `/hooks`，检查并信任 `pirten-handoff` 的五个命令钩子。重启桌面端，在受信任的项目里新建聊天。计数从插件开始接收事件时算起。
 
@@ -44,13 +62,18 @@ token_budget = true
 async_compaction = false
 ```
 
-**默认等候用户反馈。** 换窗完成后，插件会暂停当前任务，保留原聊天和续接提示。直接在原聊天发送新的任务要求、测试反馈或验收意见即可，Codex 会同时收到交接提示。已完成的工作无须开启下一段。
+### 在 Magpie 控制自动交接
 
-**可选的全自动续接。** 如果希望换窗后立即继续工作，在项目根目录创建 `.codex/pirten-handoff.json`，写入以下内容。换窗前后都读取到布尔值 `true` 才会自动续接。删除该文件或改成 `false` 可恢复默认行为。
+打开 **供应商 → Pirten开发者计划 → 插件选项**，设置后保存。开关对使用同一 Magpie 配置目录的 Codex 桌面插件生效。终端启动器 `pirten-codex` 单独管理自己启动的任务。
 
-```json
-{ "auto_continue": true }
-```
+| 开关 | 默认 | 作用 |
+| --- | --- | --- |
+| Codex 自动交接 | 开 | 启用 80 次成功生成或 200K 输入触发的交接、续接与最终验收。关闭后停止自动交接，重新开启后从新收到的事件计数 |
+| 换窗后自动继续 | 关 | 开启后，原聊天换窗并校验交接文件成功时立即续接。关闭时等待你在原聊天发送下一条任务要求或验收反馈 |
+
+自动继续要求交接开始和换窗完成时都已开启。全自动续接可能产生单独判卷的短会话。首次配置直接使用 Magpie 开关即可。旧项目仍可沿用 `.codex/pirten-handoff.json` 的 `auto_continue`，Magpie 已保存的同名开关优先，包括手动关闭。
+
+Codex 钩子读取 Magpie 的 `settings.json` 中的 `pluginOptions.pirten`。默认目录为 `~/.config/magpie`。使用自定义 `XDG_CONFIG_HOME` 时，请让两个应用指向同一目录。
 
 ### 自动指令与任务轮次
 
@@ -85,7 +108,7 @@ Pirten 建议每段至少有 2 轮真实用户交流和 15 轮助手操作，包
 准备 Node.js 22 或更高版本和可从终端调用的 `codex`。在目标项目的根目录运行下列命令，将引号中的任务替换成自己的编程任务。
 
 ```sh
-npx --yes --package="https://github.com/Hal-Wang17/magpie-pirten/releases/download/v0.5.0/magpie-pirten-0.5.0.tgz" pirten-codex "修复当前项目中失败的测试，运行测试并汇报结果"
+npx --yes --package="https://github.com/Hal-Wang17/magpie-pirten/releases/download/v0.6.0/magpie-pirten-0.6.0.tgz" pirten-codex "修复当前项目中失败的测试，运行测试并汇报结果"
 ```
 
 `npx` 从 GitHub Release 获取指定版本的启动器。升级时请同时更新 Magpie 中的 Pirten 插件和上述命令的版本。启动器管理从这条命令开始的任务。
@@ -127,9 +150,11 @@ Pirten 曾对压缩请求返回 HTTP 400，提示“本站不支持上下文压�
 
 ## 开发与验证
 
-在源码目录运行 `npm test`。测试覆盖请求转发、压缩请求识别、供应商隔离、计数边界、文件校验、并发回调、自动续接与验收去重。
+在源码目录运行 `npm test`。测试覆盖账号登录、统计格式、账号隔离、开关优先级、请求转发、压缩请求识别、计数边界、文件校验、并发回调、自动续接与验收去重。
 
-Windows 上的 Codex 桌面端自带 app-server `0.180.0-alpha.5.1` 配合本机模拟 Responses 服务及 Magpie 供应商插件代码，验证了第 80 次生成、200,000 输入 tokens 两个触发点。测试程序按钩子给出的标记和五节要求生成交接文件，检查了两次连续换窗、默认暂停、全自动续接、待确认问题、临界点完成和验收中使用工具的请求序列。真实 Pirten 测试来自此前临时 20,000 tokens 换窗实验。v0.5.0 自动指令的线上判卷结果尚未验证。
+浏览器功能通过真实 Chrome 配合模拟官网响应，在 Node.js 和 Magpie 的 Bun 环境验证。隔离的 Magpie 已验证网页登录入口、七项用量读数和供应商开关。线上核对范围为官网登录入口和控制台统计字段，真实账号的登录与密钥匹配仍待实际使用验证。
+
+Windows 上的 Codex 桌面端自带 app-server `0.180.0-alpha.5.1` 配合本机模拟 Responses 服务及 Magpie 供应商插件代码，验证了第 80 次生成、200,000 输入 tokens 两个触发点。测试程序按钩子给出的标记和五节要求生成交接文件，检查了两次连续换窗、默认暂停、全自动续接、待确认问题、临界点完成和验收中使用工具的请求序列。真实 Pirten 测试来自此前临时 20,000 tokens 换窗实验。桌面插件自动指令的线上判卷结果尚未验证。
 
 启动器使用 Codex app-server 实验性事件。在同版本 CLI 模拟 226,000 tokens 输入时，默认会话触发压缩，启动器会话能继续收尾。模拟 238,000 tokens 时，插件在本地拦截了强制压缩请求。
 
