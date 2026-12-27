@@ -111,7 +111,7 @@ export const PirtenPlugin = async (input = {}, options = {}) => {
   const baseUrl = new URL(options.baseUrl ?? API).href.replace(/\/+$/, "")
   const origin = new URL(baseUrl).origin
   const models = async () => modelCatalog(baseUrl)
-  const web = webAccount()
+  const web = webAccount({ fetchImpl })
 
   function handoffEnabled() {
     const setting = options.auto_handoff ?? input.magpie?.options?.(PROVIDER)?.auto_handoff
@@ -171,6 +171,7 @@ export const PirtenPlugin = async (input = {}, options = {}) => {
       maxConcurrency: 2,
       same: web.same,
       usage: web.usage,
+      action: web.action,
       options: [
         {
           key: "auto_handoff", label: "Codex 自动交接", default: true, placement: "top",
@@ -196,7 +197,7 @@ export const PirtenPlugin = async (input = {}, options = {}) => {
           if (!/^[!-~]+$/.test(key)) return { type: "failed", error: "请填写有效的 Pirten API Key" }
           return { type: "success", key, access: key }
         },
-      }, web.method],
+      }, web.method, web.systemMethod],
     },
     provider: { id: PROVIDER, localModels: true, models },
   }

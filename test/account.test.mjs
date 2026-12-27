@@ -3,6 +3,7 @@ import { randomUUID } from "node:crypto"
 import test from "node:test"
 import { usageCard, webAccount } from "../account.mjs"
 import { collectDashboard, selectKey, WebError } from "../browser.mjs"
+import { startSystemLogin } from "../system-login.mjs"
 import plugin from "../index.mjs"
 
 const quality = { pass_rate_pct: 66.6667, passed: 4, judged: 6, concurrency: 2, concurrency_max: 32 }
@@ -38,12 +39,151 @@ test("未判卷、零值、缺字段和部分加载失败可以区分", () => {
 
 test("仅 API Key 可直接使用模型，统计入口说明如何授权", async () => {
   const { auth } = await plugin()
-  assert.deepEqual(auth.methods.map(m => m.type), ["api", "oauth"])
+  assert.deepEqual(auth.methods.map(m => m.type), ["api", "oauth", "oauth"])
   assert.match(auth.methods[1].label, /浏览器/)
   assert.ok((await auth.usage(() => null)).error)
   const result = await auth.usage(() => ({ key: randomUUID() }))
   assert.match(result.windows[0].display, /浏览器网页登录/)
   assert.equal(result.error, undefined)
+})
+
+function submit(start, apiKey, origin = new URL(start.url).origin) {
+  return fetch(start.url, {
+    method: "POST", headers: { origin }, body: new URLSearchParams({ apiKey }),
+  })
+}
+
+test("Magpie 打开系统浏览器本机页，密钥通过表单交回插件并结束监听", async t => {
+  const key = randomUUID()
+  const calls = []
+  const { auth } = await plugin({}, { fetch: async (url, init) => {
+    calls.push(String(url))
+    assert.equal(init.headers.get("authorization"), "Bearer " + key)
+    assert.equal(init.headers.has("cookie"), false)
+    return new Response("ok")
+  } })
+  const method = auth.methods[2]
+  assert.match(method.label, /系统默认浏览器/)
+  const start = await method.authorize(undefined, { signal: t.signal })
+  const loginPage = new URL(start.url)
+  assert.equal(loginPage.hostname, "127.0.0.1")
+  assert.equal(loginPage.search, "")
+  assert.equal(start.method, "auto")
+  assert.notEqual(start.opened, true)
+  assert.match(start.instructions, /本机连接页/)
+  const response = await fetch(start.url)
+  assert.equal(response.headers.get("cache-control"), "no-store")
+  assert.match(response.headers.get("content-security-policy"), /form-action 'self'/)
+  const form = await response.text()
+  assert.ok(form.includes('href="https://free.pirten.com/keys"'))
+  assert.ok(form.includes('type="password"'))
+  assert.ok(form.includes('rel="noopener noreferrer"'))
+  assert.doesNotMatch(form, /<script/i)
+  const waiting = start.callback()
+  const reply = await submit(start, "  " + key + "\n")
+  assert.equal(reply.status, 200)
+  assert.ok(!(await reply.text()).includes(key))
+  const saved = await waiting
+  await assert.rejects(fetch(start.url))
+  assert.equal(saved.type, "success")
+  assert.equal(saved.key, key)
+  assert.deepEqual(saved.metadata, { pirtenLogin: "system-browser" })
+  const loader = await auth.loader(() => saved)
+  assert.equal(calls.length, 0)
+  const url = "https://free.pirten.com/v1/responses"
+  assert.ok((await loader.fetch(url, { method: "POST", body: "{}" })).ok)
+  assert.deepEqual(calls, [url])
+})
+
+test("系统浏览器登录拒绝其他来源、错误路径和非密钥内容，允许重新提交", async t => {
+  const start = await startSystemLogin(t.signal)
+  const key = randomUUID()
+  assert.equal((await fetch(start.url + "-other")).status, 404)
+  assert.equal((await submit(start, key, "https://example.org")).status, 403)
+  assert.equal((await submit(start, key, "null")).status, 403)
+  assert.equal((await submit(start, "x".repeat(4097))).status, 400)
+  for (const input of ["", "123456", "https://free.pirten.com/keys", "hidden***" + key, "Bearer " + key, key + "=" + key]) {
+    const reply = await submit(start, input)
+    assert.equal(reply.status, 400)
+    assert.ok(!(await reply.text()).includes(key))
+  }
+  await submit(start, key)
+  assert.equal((await start.callback()).key, key)
+})
+
+test("登录取消和等待超时清理监听，两个并行登录互不影响", async t => {
+  const { systemMethod } = webAccount()
+  const cancelled = { signal: AbortSignal.abort() }
+  assert.equal((await systemMethod.authorize({}, cancelled)).type, "failed")
+  const controller = new AbortController()
+  const first = await startSystemLogin(controller.signal)
+  const second = await startSystemLogin(t.signal)
+  assert.notEqual(first.url, second.url)
+  controller.abort()
+  assert.equal((await first.callback()).type, "failed")
+  await assert.rejects(fetch(first.url))
+  const secondResult = await second.callback(undefined, cancelled)
+  assert.equal(secondResult.type, "failed")
+  await assert.rejects(fetch(second.url))
+  const third = await startSystemLogin(t.signal, 30)
+  assert.match((await third.callback()).error, /过期/)
+  await assert.rejects(fetch(third.url))
+})
+
+test("默认浏览器登录按密钥读取网关用量，质量和控制台按钮仅打开官网固定页面", async t => {
+  const keys = [randomUUID(), randomUUID()]
+  const reads = []
+  const { auth } = await plugin({}, { fetch: async (url, init) => {
+    const headers = new Headers(init.headers)
+    reads.push([url, init.method, init.redirect, init.credentials, headers.get("authorization"), headers.has("cookie")])
+    return Response.json({ usage: {
+      today: { requests: reads.length, actual_cost: 0, cost: 80, total_tokens: 1532 },
+      total: { requests: 7, actual_cost: 0.12345, total_tokens: 5027 },
+      average_duration_ms: 415,
+    } })
+  } })
+  for (const [i, key] of keys.entries()) {
+    const login = await auth.methods[2].authorize(undefined, { signal: t.signal })
+    await submit(login, key)
+    const saved = await login.callback()
+    const get = () => ({ type: "api", key: saved.key, metadata: saved.metadata })
+    const result = await auth.usage(get)
+    assert.deepEqual(fields(result), {
+      "请求": "今日 " + (i + 1) + " · 累计 7", "消费": "今日 $0.0000 · 累计 $0.1235",
+      "Token": "今日 1,532 · 累计 5,027", "平均响应": "415 ms",
+    })
+    assert.deepEqual(reads[i], ["https://free.pirten.com/v1/usage", "GET", "manual", "omit", "Bearer " + key, false])
+    assert.deepEqual(result.actions.map(item => item.id), ["quality", "dashboard"])
+    for (const { id } of result.actions) {
+      assert.deepEqual(await auth.action(get, null, { id }), { url: "https://free.pirten.com/" + id })
+    }
+    await assert.rejects(auth.action(get, null, { id: "../login" }), /不支持/)
+    await assert.rejects(auth.action(() => ({ key }), null, { id: "quality" }), /不支持/)
+  }
+  assert.equal(reads.length, 2)
+})
+
+test("默认浏览器的网关用量缺失、重定向或离线时保留官网入口，避免误报零用量", async () => {
+  const key = randomUUID()
+  const get = () => ({ key, metadata: { pirtenLogin: "system-browser" } })
+  for (const fetchImpl of [
+    async () => Response.redirect("https://example.org"),
+    async () => new Response("<html></html>"),
+    async () => Response.json({ usage: {} }),
+    async () => new Response(key, { status: 403 }),
+    async () => { throw new Error(key) },
+  ]) {
+    const web = webAccount({ fetchImpl })
+    const card = await web.usage(get)
+    assert.equal(card.error, undefined)
+    assert.equal(card.windows.length, 1)
+    assert.match(card.windows[0].display, /控制台/)
+    assert.equal(card.actions.length, 2)
+    assert.ok(!JSON.stringify(card).includes(key))
+  }
+  const partial = webAccount({ fetchImpl: async () => Response.json({ data: { usage: { total: { requests: 0 } } } }) })
+  assert.equal(fields(await partial.usage(get)).请求, "今日 — · 累计 0")
+  await assert.rejects(partial.usage(get, null, { signal: AbortSignal.abort() }), { name: "AbortError" })
 })
 
 test("网页登录只保留所选模型凭据和账号引用，支持 API Key 账号重新登录", async () => {

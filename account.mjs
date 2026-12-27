@@ -1,9 +1,27 @@
 import { openLogin, readDashboard, WebError } from "./browser.mjs"
+import { startSystemLogin, systemLogin } from "./system-login.mjs"
+
+const site = "https://free.pirten.com"
+const dashboardActions = [
+  { id: "quality", label: "查看会话质量" },
+  { id: "dashboard", label: "打开控制台" },
+]
 
 const count = n => Number.isSafeInteger(n) && n >= 0 ? n.toLocaleString("en-US") : "—"
 const nonnegative = n => Number.isFinite(n) && n >= 0
 const cost = n => nonnegative(n) ? "$" + n.toFixed(4) : "—"
 const row = (name, display) => ({ name, display, aside: true })
+
+function usageRows(stats) {
+  const pair = (today, total) => "今日 " + today + " · 累计 " + total
+  const duration = stats.average_duration_ms
+  return [
+    row("请求", pair(count(stats.today_requests), count(stats.total_requests))),
+    row("消费", pair(cost(stats.today_actual_cost), cost(stats.total_actual_cost))),
+    row("Token", pair(count(stats.today_tokens), count(stats.total_tokens))),
+    row("平均响应", nonnegative(duration) ? count(Math.round(duration)) + " ms" : "—"),
+  ]
+}
 
 export function usageCard({ quality, stats }) {
   const windows = []
@@ -18,14 +36,7 @@ export function usageCard({ quality, stats }) {
     windows.push(row("会话质量", "暂时无法获取，请刷新"))
   }
   if (stats) {
-    const pair = (today, total) => "今日 " + today + " · 累计 " + total
-    const duration = stats.average_duration_ms
-    windows.push(
-      row("请求", pair(count(stats.today_requests), count(stats.total_requests))),
-      row("消费", pair(cost(stats.today_actual_cost), cost(stats.total_actual_cost))),
-      row("Token", pair(count(stats.today_tokens), count(stats.total_tokens))),
-      row("平均响应", nonnegative(duration) ? count(Math.round(duration)) + " ms" : "—"),
-    )
+    windows.push(...usageRows(stats))
   } else {
     windows.push(row("用量", "暂时无法获取，请刷新"))
   }
@@ -39,7 +50,45 @@ function message(error) {
   return "无法读取 Pirten 控制台，请检查浏览器和网络后重试"
 }
 
-export function webAccount({ login = openLogin, dashboard = readDashboard } = {}) {
+const systemMethod = {
+  type: "oauth",
+  label: "系统默认浏览器登录（官网验证后粘贴 API Key）",
+  authorize(_values, { signal } = {}) {
+    return startSystemLogin(signal)
+  },
+}
+
+async function systemUsage(fetchImpl, key, signal) {
+  const card = { plan: "Pirten · 当前 API Key", actions: dashboardActions }
+  const unavailable = { ...card, windows: [row("用量", "暂时无法获取，请打开控制台查看")] }
+  const timeout = AbortSignal.timeout(8_000)
+  try {
+    const response = await fetchImpl(site + "/v1/usage", {
+      method: "GET", redirect: "manual", credentials: "omit",
+      headers: { authorization: "Bearer " + key, accept: "application/json" },
+      signal: signal ? AbortSignal.any([signal, timeout]) : timeout,
+    })
+    if (!response.ok) {
+      await response.body?.cancel()
+      return unavailable
+    }
+    const body = await response.json()
+    const usage = body?.usage ?? body?.data?.usage
+    const stats = {
+      today_requests: usage?.today?.requests, total_requests: usage?.total?.requests,
+      today_actual_cost: usage?.today?.actual_cost, total_actual_cost: usage?.total?.actual_cost,
+      today_tokens: usage?.today?.total_tokens, total_tokens: usage?.total?.total_tokens,
+      average_duration_ms: usage?.average_duration_ms,
+    }
+    if (!Object.values(stats).some(nonnegative)) return unavailable
+    return { ...card, windows: usageRows(stats) }
+  } catch {
+    signal?.throwIfAborted()
+    return unavailable
+  }
+}
+
+export function webAccount({ login = openLogin, dashboard = readDashboard, fetchImpl = globalThis.fetch } = {}) {
   const readings = new Map()
   const pending = new Map()
 
@@ -90,11 +139,14 @@ export function webAccount({ login = openLogin, dashboard = readDashboard } = {}
   async function usage(getAuth, _provider, { signal, asked } = {}) {
     const auth = await getAuth()
     if (!(auth?.key || auth?.access)) return { error: "请先登录 Pirten", windows: [] }
+    signal?.throwIfAborted()
+    if (auth.metadata?.pirtenLogin === systemLogin) {
+      return systemUsage(fetchImpl, auth.key ?? auth.access, signal)
+    }
     const { pirtenProfile: profile, pirtenOwner: owner } = auth.metadata ?? {}
     if (!profile || !owner) {
       return { plan: "Pirten API Key", windows: [row("质量与用量", "请使用浏览器网页登录查看")] }
     }
-    signal?.throwIfAborted()
     const cached = readings.get(profile)
     if (!asked && cached?.owner === owner && Date.now() - cached.time < 60_000) return cached.card
     const request = profile + ":" + owner
@@ -120,5 +172,13 @@ export function webAccount({ login = openLogin, dashboard = readDashboard } = {}
     return undefined
   }
 
-  return { method, usage, same }
+  async function action(getAuth, _provider, { id }) {
+    const auth = await getAuth()
+    if (auth?.metadata?.pirtenLogin !== systemLogin || !dashboardActions.some(item => item.id === id)) {
+      throw new WebError("当前账号不支持此操作")
+    }
+    return { url: site + "/" + id }
+  }
+
+  return { method, systemMethod, usage, same, action }
 }
