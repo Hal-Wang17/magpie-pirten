@@ -5,7 +5,8 @@ import { pathToFileURL } from "node:url"
 import { AppServer } from "./app-server.mjs"
 import { CONTEXT_WINDOW } from "./index.mjs"
 import {
-  HANDOFF_INPUT_TOKENS, REPORT, RESUME, STEER, SessionUsage, parseReport, reportSchema, saveReport, verifyReport, withProjectLock,
+  HANDOFF_INPUT_TOKENS, HANDOFF_RESPONSES, REPORT, RESUME, STEER, SessionUsage,
+  parseReport, reportSchema, saveReport, verifyReport, withProjectLock,
 } from "./handoff.mjs"
 
 const model = "pirten/gpt-6.3-astra"
@@ -94,8 +95,8 @@ async function runTurn(server, session, text, options = {}) {
     }
     if (!usage.reached) return
     if (cleanupLimit === undefined) {
-      // Leave the 80th generation for the report. Earlier triggers can wait for pending tools.
-      cleanupLimit = Math.min(79, count + 3)
+      // Allow one cleanup response after the count trigger, then a separate report.
+      cleanupLimit = Math.min(HANDOFF_RESPONSES + 1, count + 3)
       log("达到交接点，已生成 " + count + " 次，最近输入 " + usage.inputTokens + " tokens。")
       // Replay the entire turn/start backlog before deciding whether the turn is still active.
       queueMicrotask(steer)
@@ -223,7 +224,8 @@ export async function runTask(server, cwd, task, log = console.log) {
 async function main(args) {
   const task = args.join(" ").trim()
   if (!task || task === "--help" || task === "-h") {
-    console.log('用法   pirten-codex "编程任务"\n在当前项目启动 Codex。成功生成 78 次或最近输入达到 ' + HANDOFF_INPUT_TOKENS + ' tokens 时自动写入 HANDOFF.md 并交接未完成的任务。')
+    console.log(`用法   pirten-codex "编程任务"
+在当前项目启动 Codex。成功生成 ${HANDOFF_RESPONSES} 次或最近输入达到 ${HANDOFF_INPUT_TOKENS} tokens 时自动写入 HANDOFF.md 并交接未完成的任务。`)
     if (!task) process.exitCode = 1
     return
   }

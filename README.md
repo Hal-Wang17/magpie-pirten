@@ -21,7 +21,7 @@ magpie codex pirten/gpt-6.3-astra
 准备 Node.js 22 或更高版本和可从终端调用的 `codex`。在目标项目的根目录运行下列命令，将引号中的任务替换成自己的编程任务。
 
 ```sh
-npx --yes --package="https://github.com/Hal-Wang17/magpie-pirten/releases/download/v0.3.0/magpie-pirten-0.3.0.tgz" pirten-codex "修复当前项目中失败的测试，运行测试并汇报结果"
+npx --yes --package="https://github.com/Hal-Wang17/magpie-pirten/releases/download/v0.3.1/magpie-pirten-0.3.1.tgz" pirten-codex "修复当前项目中失败的测试，运行测试并汇报结果"
 ```
 
 `npx` 从 GitHub Release 获取指定版本的启动器。升级时请同时更新 Magpie 中的 Pirten 插件和上述命令的版本。自动交接只作用于 `pirten-codex` 启动的任务。普通 Codex 桌面聊天和 CLI 会话由各自的客户端控制压缩时机。
@@ -32,10 +32,10 @@ npx --yes --package="https://github.com/Hal-Wang17/magpie-pirten/releases/downlo
 
 | 触发条件 | 计数方式 |
 | --- | --- |
-| 成功生成 **78 次** | 按 `rawResponse/completed` 的 `responseId` 去重。一次生成可同时调用多个工具。 |
+| 成功生成 **80 次** | 按 `rawResponse/completed` 的 `responseId` 去重。一次生成可同时调用多个工具。 |
 | 最近一次输入达到 **200,000 tokens** | 读取响应的 `usage.inputTokens` 或 `thread/tokenUsage/updated` 的 `tokenUsage.last.inputTokens`。 |
 
-1. 启动器指示 Codex 停止新增工作，核对已发出的工具结果并收尾当前改动。收尾最多再用 3 次生成，最晚到第 79 次，另留 1 次生成交接报告。
+1. 启动器指示 Codex 停止新增工作，核对已发出的工具结果并收尾当前改动。第 80 次生成触发交接时，最多再用 1 次生成收尾、1 次生成报告，合计最多 82 次。输入量提前触发时，收尾最多再用 3 次生成，最晚到第 81 次。
 2. 启动器在只读轮次收集结构化报告，校验必填内容后，在项目根目录创建或原子替换 `HANDOFF.md`，再回读核对。文件包含总目标与验收标准、已完成改动、实际验证结果、下一步 1～3 条指令、关键约束与已排查结论。
 3. 还有可自主完成的工作时，启动器结束对旧线程的订阅，建立独立线程，附上最新交接记录并自动发送 `阅读 HANDOFF.md 继续执行`。新线程先核对关键源码，再继续任务。后续达到阈值时重复此流程。
 
@@ -53,7 +53,7 @@ Pirten 公布的单会话上限为累计 100 次调用、输入 250,000 tokens�
 
 ### Pirten 的压缩处理
 
-Pirten 曾对压缩请求返回 HTTP 400，提示“本站不支持上下文压缩，请直接新开一个会话继续”。v0.3.0 把自动交接点从 180,000 提高到 **200,000 输入 tokens**，仍按最近一次输入计数。
+Pirten 曾对压缩请求返回 HTTP 400，提示“本站不支持上下文压缩，请直接新开一个会话继续”。启动器按最近一次输入判断上下文用量，达到 **200,000 输入 tokens** 时开始交接。
 
 - `pirten-codex` 在专用的 Codex app-server 进程关闭异步压缩，为每个 Pirten 线程关闭轮末压缩，使用 `body_after_prefix` 计数范围并把增长阈值设为 250,000。参数只传给启动器创建的会话，其他供应商继续使用自己的配置。[Codex 配置参考](https://developers.openai.com/codex/config-reference/)
 - Magpie 插件只处理发往 Pirten 的请求。普通 Responses 请求中内嵌的 `context_management` 压缩选项会被移除。针对 `/responses/compact`、`compaction_trigger` 或 Codex 元数据明确标注的压缩请求，插件直接返回本地 HTTP 400（`pirten_compaction_unsupported`）。手动压缩也适用。

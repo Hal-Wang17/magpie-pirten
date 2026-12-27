@@ -2,6 +2,7 @@ import { randomUUID } from "node:crypto"
 import { lstat, open, readFile, rename, unlink } from "node:fs/promises"
 import { join } from "node:path"
 
+export const HANDOFF_RESPONSES = 80
 export const HANDOFF_INPUT_TOKENS = 200_000
 export const RESUME = "阅读 HANDOFF.md 继续执行"
 export const STEER = [
@@ -53,7 +54,7 @@ export class SessionUsage {
       input = params.tokenUsage?.last?.inputTokens
     }
     if (Number.isSafeInteger(input) && input >= 0) this.inputTokens = input
-    this.reached ||= this.responses.size >= 78 || this.inputTokens >= HANDOFF_INPUT_TOKENS
+    this.reached ||= this.responses.size >= HANDOFF_RESPONSES || this.inputTokens >= HANDOFF_INPUT_TOKENS
   }
 }
 

@@ -86,13 +86,13 @@ function answer(data) {
   }
 }
 
-test("两个阈值先后接力，新线程只带最新报告，按线程重置计数", async t => {
+test("第 80 次响应触发交接，第 81 次收尾，第 82 次写报告，新线程重置计数后由输入量触发", async t => {
   function manyResponses({ send, response, finish }) {
     send("rawResponse/completed", { threadId: "other", responseId: "other", usage: { inputTokens: 200000 } })
-    for (let i = 1; i <= 77; i++) response(100, i)
+    for (let i = 1; i <= 79; i++) response(100, i)
     response(200000, 1)
-    response(100, 78)
-    response(100, 79)
+    response(100, 80)
+    response(100, 81)
     setImmediate(() => finish("收尾完成"))
   }
   function tokenUpdate({ send, response, finish }) {
@@ -143,19 +143,19 @@ test("两个阈值先后接力，新线程只带最新报告，按线程重置�
     assert.deepEqual(progress, { kind: "untrusted", name: "handoff_md", value: parseReport(JSON.stringify(data)).markdown })
   }
   assert.equal(await readFile(file, "utf8"), server.turns[4].additionalContext.progress.value)
-  assert.ok(logs.some(line => line.includes("78 次")))
+  assert.ok(logs.some(line => line.includes("已生成 80 次")))
   assert.ok(logs.some(line => line.includes("最近输入 200000")))
   assert.ok(!logs.join("").includes(report.goal))
   assert.equal(logs.at(-1), "任务已完成")
   assert.equal(server.listenerCount("notice"), 0)
 })
 
-test("低于阈值正常结束，即使累计输入很大也不创建交接文件", async t => {
+test("79 次响应且最近输入 199999 时正常结束，即使累计输入很大也不创建交接文件", async t => {
   const { run, server, cwd } = await fixture(t, ({ send, response, finish }) => {
     setImmediate(() => {
       send("thread/tokenUsage/updated", { tokenUsage: { total: { inputTokens: 999999 }, last: { inputTokens: 4500 } } })
-      response(180000)
-      response(199999, 2)
+      for (let i = 1; i < 79; i++) response(180000, i)
+      response(199999, 79)
       finish("本次任务完成")
     })
   })
@@ -164,13 +164,13 @@ test("低于阈值正常结束，即使累计输入很大也不创建交接文�
   assert.deepEqual(await readdir(cwd), [])
 })
 
-test("完成通知先于第 78 次响应或最后输入用量，仍然交接且跳过已结束轮次的收尾指令", async t => {
+test("完成通知先于第 80 次响应或最后输入用量，仍然交接且跳过已结束轮次的收尾指令", async t => {
   const completed = answer({ ...report, status: "completed" })
   for (const step of [
     ({ response, finish }) => {
-      for (let i = 1; i <= 77; i++) response(500, i)
+      for (let i = 1; i <= 79; i++) response(500, i)
       finish("完成最后一次生成")
-      setImmediate(() => response(500, 78))
+      setImmediate(() => response(500, 80))
     },
     ({ send, response, finish }) => {
       response(199999)
@@ -275,7 +275,7 @@ test("最终响应与交接指令相撞，完成或需要用户输入时保存�
   }
 })
 
-test("收尾时允许等待异步结果，持续生成或报告阶段调工具会停止", async t => {
+test("收尾最多追加 3 次响应且须在第 81 次内结束，报告只能响应一次且禁止调用工具", async t => {
   function cleanup({ response, finish }) {
     response(200000)
     for (let i = 2; i <= 4; i++) response(200000, i)
@@ -285,11 +285,13 @@ test("收尾时允许等待异步结果，持续生成或报告阶段调工具�
   assert.equal(await valid.run(), "completed")
   assert.equal(valid.server.steers.length, 1)
   for (const [reason, ...steps] of [
-    [/持续生成/, ({ response }) => {
-      for (let i = 1; i <= 80; i++) response(100, i)
+    [/持续生成/, ({ response, finish }) => {
+      for (let i = 1; i <= 82; i++) response(100, i)
+      finish("超过收尾次数上限")
     }],
-    [/持续生成/, ({ response }) => {
+    [/持续生成/, ({ response, finish }) => {
       for (let i = 1; i <= 5; i++) response(200000, i)
+      finish("提前触发后又生成了 4 次")
     }],
     [/超过一次响应/, threshold, ({ response }) => { response(); response(100, 2) }],
     [/调用工具/, threshold, ({ send }) => send("rawResponseItem/completed", { item: { type: "custom_tool_call" } })],

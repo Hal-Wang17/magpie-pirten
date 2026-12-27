@@ -11,17 +11,17 @@ async function project(t) {
   return cwd
 }
 
-test("第 78 个不同的响应触发交接，重复响应不更新用量", () => {
+test("第 80 个不同的响应触发交接，重复响应不更新用量", () => {
   const usage = new SessionUsage()
   const record = (responseId, inputTokens) =>
     usage.record("rawResponse/completed", { responseId, usage: { inputTokens } })
-  for (let i = 1; i <= 77; i++) record(String(i), 5000)
+  for (let i = 1; i <= 79; i++) record(String(i), 5000)
   record("1", 200000)
-  assert.equal(usage.responses.size, 77)
+  assert.equal(usage.responses.size, 79)
   assert.equal(usage.inputTokens, 5000)
   assert.equal(usage.reached, false)
-  record("78", 10)
-  assert.equal(usage.responses.size, 78)
+  record("80", 10)
+  assert.equal(usage.responses.size, 80)
   assert.equal(usage.reached, true)
   assert.throws(() => record(undefined, 10), /响应 ID/)
 })
