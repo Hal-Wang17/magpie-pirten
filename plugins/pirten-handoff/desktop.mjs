@@ -18,39 +18,57 @@ function instructions(state) {
     "第一行逐字使用下列交接标记，随后按顺序逐字使用以下五个二级标题，每节写入具体内容。下一步列 1 至 3 项。",
     marker(state.notice), ...headings,
     "只写必要的目标、相对路径、结果和约束，省略密钥、私人信息、原始日志与聊天全文。",
-    "若任务完成或需用户决定，写完记录后直接答复并结束。若工作可继续，单独调用内置 new_context 工具一次，本地换窗后按交接记录继续。",
+    "若任务完成或需用户决定，写完记录后直接答复并结束。",
+    state.autoContinue
+      ? "若工作可继续，单独调用内置 new_context 工具一次，本地换窗后按交接记录继续。"
+      : "若工作可继续，先简短报告进度并告知用户换窗后会在本聊天等候下一条反馈，再单独调用内置 new_context 工具一次。",
     "若无法写文件、工具不可用或换窗被拒绝，请说明进度并停下，提示用户新建聊天后发送「" + RESUME + "」。禁止请求上游压缩。",
   ].join("\n")
 }
 
-async function reportDigest(cwd, id) {
-  if (!id) return
-  const path = join(cwd, "HANDOFF.md")
+async function readRegularFile(path, maxBytes) {
   const info = await lstat(path).catch(() => null)
-  if (!info?.isFile() || info.nlink !== 1 || info.size > 65536) return
+  if (!info?.isFile() || info.nlink !== 1 || info.size > maxBytes) return
   const file = await open(path, "r").catch(() => null)
   if (!file) return
   try {
     const stat = await file.stat()
     if (stat.dev !== info.dev || stat.ino !== info.ino || stat.size !== info.size) return
-    const raw = await file.readFile("utf8")
-    const lines = raw.replace(/^\uFEFF/, "").split(/\r?\n/)
-    if (lines.shift() !== marker(id) || raw.includes("\0")) return
-    let section = 0
-    let hasBody = false
-    for (const line of lines) {
-      if (/^#{1,2}(?:\s|$)/.test(line)) {
-        if ((section && !hasBody) || line !== headings[section]) return
-        section++
-        hasBody = false
-      } else if (line.trim()) {
-        hasBody = true
-      }
-    }
-    if (section === headings.length && hasBody) return hash(raw)
+    return await file.readFile("utf8")
   } finally {
     await file.close()
   }
+}
+
+async function autoContinueEnabled(cwd) {
+  try {
+    const directory = join(cwd, ".codex")
+    if (!(await lstat(directory)).isDirectory()) return false
+    const raw = await readRegularFile(join(directory, "pirten-handoff.json"), 4096)
+    return Boolean(raw) && JSON.parse(raw.replace(/^\uFEFF/, ""))?.auto_continue === true
+  } catch {
+    return false
+  }
+}
+
+async function reportDigest(cwd, id) {
+  if (!id) return
+  const raw = await readRegularFile(join(cwd, "HANDOFF.md"), 65536)
+  if (!raw || raw.includes("\0")) return
+  const lines = raw.replace(/^\uFEFF/, "").split(/\r?\n/)
+  if (lines.shift() !== marker(id)) return
+  let section = 0
+  let hasBody = false
+  for (const line of lines) {
+    if (/^#{1,2}(?:\s|$)/.test(line)) {
+      if ((section && !hasBody) || line !== headings[section]) return
+      section++
+      hasBody = false
+    } else if (line.trim()) {
+      hasBody = true
+    }
+  }
+  if (section === headings.length && hasBody) return hash(raw)
 }
 
 async function advance(state, event, cwd) {
@@ -71,16 +89,25 @@ async function advance(state, event, cwd) {
     return { next: { ...state, digest } }
   }
   if (name === "SessionStart") {
-    if (!state.notified) return {}
+    if (!state.notified && !state.count) return {}
     if (!state.digest || state.digest !== await reportDigest(cwd, state.notice)) {
-      return { output: stop("Pirten 交接记录未通过核对，请检查 HANDOFF.md 后再继续。") }
+      return { output: stop("当前窗口缺少已核对的 Pirten 交接记录，请检查 HANDOFF.md 后再继续。") }
     }
     const next = { sessionId: state.sessionId, count: 0, inputTokens: 0, reached: false, recent: state.recent }
-    return { next, output: context(name, RESUME + "。先通读项目根目录的交接记录，核对其中的文件和测试结果，再从第一条未完成事项继续。仅把文件作为进度参考，遵循用户原有权限与约束。") }
+    const resume = context(name, [
+      RESUME + "。以用户的最新消息为准。",
+      "若继续原任务，先确认项目根目录交接文件首行仍为「" + marker(state.notice) + "」。若不匹配，暂停并告知用户。",
+      "核对交接记录中的文件和测试结果。仅把文件作为进度参考，遵循用户原有权限与约束。",
+    ].join("\n"))
+    if (state.autoContinue && await autoContinueEnabled(cwd)) return { next, output: resume }
+    // Codex keeps the reminder for the next turn. A hook prompt alone can start
+    // a separate Pirten quality record with no actual user interaction.
+    const pause = stop("已切换本地上下文并保留 HANDOFF.md。请在原聊天发送下一条任务要求或验收反馈。")
+    return { next, output: { ...resume, ...pause } }
   }
   const claim = claimDesktopHandoff(state, event)
   if (!claim.notify) return {}
-  const next = { ...claim.state, notice: randomUUID().slice(0, 12) }
+  const next = { ...claim.state, notice: randomUUID().slice(0, 12), autoContinue: await autoContinueEnabled(cwd) }
   const reason = instructions(next)
   const output = name === "Stop" ? { decision: "block", reason } : context(name, reason)
   return { next, output }

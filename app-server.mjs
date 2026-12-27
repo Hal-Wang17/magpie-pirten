@@ -3,6 +3,7 @@ import { EventEmitter } from "node:events"
 import { existsSync } from "node:fs"
 import { delimiter, isAbsolute, join, relative } from "node:path"
 import { createInterface } from "node:readline"
+import packageInfo from "./package.json" with { type: "json" }
 
 const events = new Set([
   "turn/started", "turn/completed", "item/started", "item/completed",
@@ -128,7 +129,7 @@ export class AppServer extends EventEmitter {
 
   async initialize() {
     await this.request("initialize", {
-      clientInfo: { name: "pirten_codex", title: "Pirten Codex", version: "0.3.1" },
+      clientInfo: { name: "pirten_codex", title: "Pirten Codex", version: packageInfo.version },
       capabilities: { experimentalApi: true, requestAttestation: false },
     })
     this.#send({ method: "initialized", params: {} })

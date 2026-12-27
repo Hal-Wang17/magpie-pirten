@@ -56,21 +56,26 @@ test("并发生成去重，200K 触发后工具与结束回调竞争，只有一
   assert.equal(await hook("PostToolUse"), undefined)
 })
 
-test("桌面第 80 次生成后用五节交接记录在同一聊天续接，晚到的旧响应不能重复累加", async t => {
+test("桌面第 80 次生成换窗后默认等下一条用户消息并保留续接提示，晚到的响应不能重复累加", async t => {
   const { generate, report, hook, state } = await fixture(t)
   for (let n = 1; n <= 79; n++) await generate(String(n), 8500)
   assert.equal(await hook("Stop"), undefined)
   await generate("80", 12000)
   const request = await hook("PostToolUse")
   assert.equal(request.hookSpecificOutput.hookEventName, "PostToolUse")
+  assert.match(request.hookSpecificOutput.additionalContext, /等候下一条反馈/)
   const markdown = document(request.hookSpecificOutput.additionalContext)
   await writeFile(report, markdown.replaceAll("\n", "\r\n"))
   await generate("81", 12500)
   assert.equal(await hook("PreToolUse", { tool_name: "new_context" }), undefined)
   await generate("82", 13000)
   const resume = await hook("SessionStart", { source: "compact" })
+  assert.equal(resume.continue, false)
+  assert.match(resume.stopReason, /原聊天/)
+  assert.equal((await state()).count, 0)
   assert.equal(resume.hookSpecificOutput.hookEventName, "SessionStart")
   assert.ok(resume.hookSpecificOutput.additionalContext.startsWith(RESUME))
+  assert.ok(resume.hookSpecificOutput.additionalContext.includes(markdown.split("\n")[0]))
   assert.equal(await hook("SessionStart", { source: "compact" }), undefined)
   await generate("82", 200000)
   await generate("83", 750)
@@ -80,6 +85,39 @@ test("桌面第 80 次生成后用五节交接记录在同一聊天续接，晚�
   const second = await hook("Stop")
   assert.equal(second.decision, "block")
   assert.notEqual(document(second.reason), markdown)
+})
+
+test("只有当前项目在交接前后均明确启用时才自动发起新窗口请求", async t => {
+  const { cwd, generate, report, hook } = await fixture(t)
+  const directory = join(cwd, ".codex")
+  await mkdir(directory)
+  const config = join(directory, "pirten-handoff.json")
+  const on = '\uFEFF{"auto_continue":true}'
+  const off = '{"auto_continue":false}'
+  let index = 0
+  for (const [start, finish, automatic] of [
+    [on, on, true], [off, on, false], [on, off, false],
+    ['{"auto_continue":"true"}', on, false], [on, "{", false], [on, on + " ".repeat(4096), false],
+  ]) {
+    await writeFile(config, start)
+    await generate(String(++index), 200000)
+    const { reason } = await hook("Stop")
+    await writeFile(report, document(reason))
+    await hook("PreToolUse", { tool_name: "new_context" })
+    await writeFile(config, finish)
+    const result = await hook("SessionStart", { source: "compact" })
+    assert.ok(result.hookSpecificOutput.additionalContext.startsWith(RESUME))
+    assert.equal(result.continue, automatic ? undefined : false)
+  }
+})
+
+test("意外换窗缺少已核对的报告时暂停，保留原计数", async t => {
+  const { generate, hook, state } = await fixture(t)
+  await generate("pending", 2000)
+  const result = await hook("SessionStart", { source: "compact" })
+  assert.equal(result.continue, false)
+  assert.equal(result.hookSpecificOutput, undefined)
+  assert.equal((await state()).count, 1)
 })
 
 test("缺失、跨项目、过期、缺节、过大和换窗时被篡改的交接文件均不能续接", async t => {

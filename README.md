@@ -20,19 +20,21 @@ magpie codex pirten/gpt-6.3-astra
 
 桌面插件是可选组件。安装后，在项目里直接选择 `pirten/gpt-6.3-astra` 开始聊天。它通过 Codex 官方钩子统计用量，达到 **80 次成功生成** 或 **最近一次输入 200,000 tokens** 时，请 Codex 用项目编辑工具写入并回读五节 `HANDOFF.md`。先达到的条件生效。
 
-准备 Node.js 22 或更高版本，以及支持 `PostModelRequest` 的 Codex 版本。原聊天自动续接还需要内置的 `new_context` 工具。在与桌面端共用配置目录的终端运行以下命令。
+准备 Node.js 22 或更高版本，以及支持 `PostModelRequest` 的 Codex 版本。原聊天换窗还需要内置的 `new_context` 工具。在与桌面端共用配置目录的终端运行以下命令。
 
 ```sh
-codex plugin marketplace add Hal-Wang17/magpie-pirten --ref v0.4.0
+codex plugin marketplace add Hal-Wang17/magpie-pirten --ref v0.4.1
 codex plugin add pirten-handoff@pirten-tools
 ```
+
+从固定版本 v0.4.0 升级时，先执行 `codex plugin remove pirten-handoff@pirten-tools` 和 `codex plugin marketplace remove pirten-tools`，再执行上面的两条命令。
 
 在 Codex CLI 中输入 `/hooks`，检查并信任 `pirten-handoff` 的五个命令钩子。重启桌面端，在受信任的项目里新建聊天。计数从插件开始接收事件时算起。
 
 ### 选择续接方式
 
 - **共享项目**。保留 Codex 原有配置。缺少 `new_context` 工具时，交接指令要求模型写好文件后停下，提示你新建聊天并发送「阅读 HANDOFF.md 继续执行」。
-- **Pirten 专用项目，原聊天自动续接（实验性）**。把下面的设置合并到项目根目录的 `.codex/config.toml`。将 `model_post_turn_compact_threshold_percent` 放在首个表头前，已有 `[features]` 时合并对应项。换窗和压缩设置对整个项目生效，在这个项目切换到其他供应商时也会沿用。插件自身只处理 `pirten/gpt-6.3-astra` 的主线程事件。
+- **Pirten 专用项目，原聊天换窗（实验性）**。把下面的设置合并到项目根目录的 `.codex/config.toml`。将 `model_post_turn_compact_threshold_percent` 放在首个表头前，已有 `[features]` 时合并对应项。换窗和压缩设置对整个项目生效，在这个项目切换到其他供应商时也会沿用。插件自身只处理 `pirten/gpt-6.3-astra` 的主线程事件。
 
 ```toml
 model_post_turn_compact_threshold_percent = 0
@@ -42,16 +44,26 @@ token_budget = true
 async_compaction = false
 ```
 
+**默认等候用户反馈。** 换窗完成后，插件会暂停当前任务，保留原聊天和续接提示。直接在原聊天发送新的任务要求、测试反馈或验收意见即可，Codex 会同时收到交接提示。已完成的工作无须开启下一段。
+
+**可选的全自动续接。** 如果希望换窗后立即继续工作，在项目根目录创建 `.codex/pirten-handoff.json`，写入以下内容。换窗前后都读取到布尔值 `true` 才会自动续接。删除该文件或改成 `false` 可恢复默认行为。
+
+```json
+{ "auto_continue": true }
+```
+
+真实测试发现，自动续接可能产生零用户轮次的独立判卷记录。全自动模式和终端启动器都无法代替用户提供有效的验收反馈。
+
 ### 原聊天里发生的操作
 
 1. `PostModelRequest` 统计已完成的模型采样，用响应 ID 去重，缺失时用请求 ID。输入量取最后一次有效的 `token_usage.input_tokens`。一个模型响应可以发起多个工具调用。
 2. 达到阈值后，第一个可用的 `PostToolUse` 或 `Stop` 发出一次收尾指令。第 80 次是触发点，写文件、回读和换窗仍会产生请求。Codex 按当前项目权限写入目标与验收标准、改动、验证结果、待办及约束。任务已完成或需要你决定时，在写完记录后结束。
 3. 还有工作时，指令要求模型单独调用 `new_context`。`PreToolUse` 校验本次标记、五节标题和非空正文，拒绝缺失、超过 64 KiB 或格式错误的文件。Codex 在本地建立新的上下文窗口，原聊天的可见历史保留。
-4. `SessionStart` 在换窗后复核文件摘要。核对通过后重置本地窗口计数，注入「阅读 HANDOFF.md 继续执行」。文件内容变化时停止续接。模型遵循指令、工具可用及写入获准是自动交接的前提。
+4. `SessionStart` 在换窗后复核文件摘要。核对通过后重置本地窗口计数，保留「阅读 HANDOFF.md 继续执行」提示。默认等你发来下一条消息，开启全自动模式则立即继续。换窗时缺失已校验的交接文件或文件内容变化时，暂停执行。模型遵循指令、工具可用及写入获准是自动交接的前提。
 
-**本地换窗保留 Codex 的线程和根会话 ID。**一次真实测试中，Pirten 为换窗后的内容显示了新的判卷记录，用户轮数从零开始。换窗后又成功生成了 11 次，随后上游返回 HTTP 400「历史上下文引用无效」。尚未确认该错误的原因或 100 次服务端调用额度是否重置。遇到该错误时，请新建独立聊天，发送「阅读 HANDOFF.md 继续执行」。需要独立会话 ID 的长任务可使用下方启动器。
+**本地换窗保留 Codex 的线程和根会话 ID。** 一次真实编程测试中，换窗前的记录通过判卷。换窗后 Pirten 分别记录了两段短会话，均因有效提问和助手回复轮数不足而未通过。换窗后又成功生成了 11 次，随后上游返回 HTTP 400「历史上下文引用无效」。尚未确认该错误的原因或 100 次服务端调用额度是否重置。遇到该错误时，请新建独立聊天，发送「阅读 HANDOFF.md 继续执行」。需要独立会话 ID 的长任务可使用下方启动器。
 
-Pirten 建议每段至少有 2 轮真实用户交流和 15 轮助手操作，包含代码修改、工具使用与测试。钩子发出的续接指令不能代替本人的提问或验收反馈。换窗后的小段任务可能因轮数不足而影响判卷，最终以 Pirten 的会话记录为准。[Pirten 会话规则](https://free.pirten.com/handoff)
+Pirten 建议每段至少有 2 轮真实用户交流和 15 轮助手操作，包含代码修改、工具使用与测试。钩子发出的续接指令不能代替本人的提问或验收反馈。默认暂停可以避免仅由交接提示发起下一段请求，最终判定由 Pirten 根据每段实际交流给出。[Pirten 会话规则](https://free.pirten.com/handoff)
 
 钩子将计数、最近用量、标识符摘要和交接校验信息放在 Codex 配置目录的 `pirten-handoff` 子目录。项目根目录的 `HANDOFF.md` 由同一项目的聊天共用，里面只应记录可分享的进度。桌面插件与启动器同时安装时，启动器为自己启动的任务单独管理交接。
 
@@ -60,7 +72,7 @@ Pirten 建议每段至少有 2 轮真实用户交流和 15 轮助手操作，包
 准备 Node.js 22 或更高版本和可从终端调用的 `codex`。在目标项目的根目录运行下列命令，将引号中的任务替换成自己的编程任务。
 
 ```sh
-npx --yes --package="https://github.com/Hal-Wang17/magpie-pirten/releases/download/v0.4.0/magpie-pirten-0.4.0.tgz" pirten-codex "修复当前项目中失败的测试，运行测试并汇报结果"
+npx --yes --package="https://github.com/Hal-Wang17/magpie-pirten/releases/download/v0.4.1/magpie-pirten-0.4.1.tgz" pirten-codex "修复当前项目中失败的测试，运行测试并汇报结果"
 ```
 
 `npx` 从 GitHub Release 获取指定版本的启动器。升级时请同时更新 Magpie 中的 Pirten 插件和上述命令的版本。启动器管理从这条命令开始的任务。
@@ -102,7 +114,7 @@ Pirten 曾对压缩请求返回 HTTP 400，提示“本站不支持上下文压�
 
 ## 开发与验证
 
-在源码目录运行 `npm test`。测试覆盖请求转发、压缩请求识别、供应商隔离、计数边界、文件写入、事件乱序、进程退出和自动续接。启动器使用 Codex app-server 实验性事件。Windows 上的 Codex CLI `0.180.0-alpha.5.1` 配合本地模拟 Responses 服务完成了两次连续交接。模拟输入达到 226,000 tokens 时，默认会话触发压缩，启动器会话能继续收尾。模拟输入达到 238,000 tokens 时，插件在本地拦截了强制压缩请求。桌面端自带的同版本 Codex app-server 加载正式插件后，分别在模拟第 80 次生成和 200,000 输入 tokens 时写入文件并换窗续接。工具回调和回复结束两种触发路径均通过验证。禁用本地换窗时，用模拟响应验证了写文件并提示手动续接的流程。真实 Pirten 会话另用临时的 20,000 tokens 阈值观察换窗与判卷，生产阈值的完整流程由模拟上游验证。
+在源码目录运行 `npm test`。测试覆盖请求转发、压缩请求识别、供应商隔离、计数边界、文件写入、事件乱序、进程退出和自动续接。启动器使用 Codex app-server 实验性事件。Windows 上的 Codex CLI `0.180.0-alpha.5.1` 配合本地模拟 Responses 服务完成了两次连续交接。模拟输入达到 226,000 tokens 时，默认会话触发压缩，启动器会话能继续收尾。模拟输入达到 238,000 tokens 时，插件在本地拦截了强制压缩请求。桌面端自带的同版本 Codex app-server 加载正式插件后，分别在模拟第 80 次生成和 200,000 输入 tokens 时写入文件，原聊天换窗并暂停，收到下一条用户消息后携带交接提示继续。另验证了项目显式开启全自动续接的行为。工具回调和回复结束两种触发路径均通过验证。禁用本地换窗时，用模拟响应验证了写文件并提示手动续接的流程。真实 Pirten 会话另用临时的 20,000 tokens 阈值观察换窗与判卷，生产阈值的完整流程由模拟上游验证。
 
 ## 许可
 
