@@ -1,6 +1,7 @@
 import test from "node:test"
 import assert from "node:assert/strict"
 import plugin, { PirtenPlugin } from "../index.mjs"
+import { handoffMessage, resumeMessage, reviewMessage } from "../plugins/pirten-handoff/messages.mjs"
 
 const model = "gpt-6.3-astra"
 const base = "https://free.pirten.com/v1"
@@ -74,6 +75,55 @@ test("历史轮数错误和旧版开关均不会改写输入、重试或缓存",
     assert.ok((await send()).ok)
     assert.deepEqual(calls.map(call => call.raw), [body, body])
   }
+})
+
+test("交接指令按 user 角色直达 Responses，保留 Codex 钩子来源、工具顺序与压缩保护", async () => {
+  const { fetch, calls } = await fixture(ok)
+  const notice = "0123abcd-456"
+  const resume = resumeMessage(notice)
+  const verify = reviewMessage(notice)
+  const asDeveloper = text => ({ type: "message", role: "developer", content: [{ type: "input_text", text }] })
+  for (const autoContinue of [true, false]) {
+    const save = handoffMessage({ notice, count: 80, inputTokens: 1200, autoContinue })
+    const history = [
+      asDeveloper(resume),
+      { type: "function_call", name: "read_file", arguments: "{}", call_id: "one" },
+      { type: "function_call_output", call_id: "one", output: "test" },
+      { role: "developer", content: save },
+      { role: "user", content: "<hook_prompt>" + verify + "</hook_prompt>" },
+    ]
+    const request = { model, input: history, context_management: [{ type: "compaction" }] }
+    const data = JSON.stringify(request)
+    await fetch(new Request(api, { method: "POST", body: data }))
+    const actual = calls.at(-1).data
+    const expected = structuredClone(history)
+    expected[0].role = "user"
+    expected[3].role = "user"
+    assert.deepEqual(actual, { model, input: expected })
+    const bytes = new TextEncoder().encode(JSON.stringify(actual))
+    await fetch(api, { method: "POST", body: bytes })
+    assert.deepEqual(calls.at(-1).data, actual)
+  }
+})
+
+test("普通开发者消息、引文、混合内容与其他角色按原文转发", async () => {
+  const { fetch, calls } = await fixture(ok)
+  const resume = resumeMessage("abcdef01-234")
+  const source = { model, input: [
+    { role: "developer", content: "引用示例\n" + resume },
+    { role: "developer", content: resume + "\n另一条规则" },
+    { role: "developer", content: [{ type: "input_text", text: resume }, { type: "input_text", text: "其他" }] },
+    { role: "developer", content: [{ type: "output_text", text: resume }] },
+    { role: "developer", type: "item_reference", content: resume },
+    { role: "system", content: resume }, { role: "assistant", content: resume },
+    { role: "user", content: resume }, { type: "function_call_output", output: resume },
+  ] }
+  const data = JSON.stringify(source, null, 2)
+  await fetch(api, { method: "POST", body: data })
+  assert.equal(calls[0].raw, data)
+  const different = JSON.stringify({ model: "other-model", input: [{ role: "developer", content: resume }] })
+  await fetch(api, { method: "POST", body: different })
+  assert.equal(calls[1].raw, different)
 })
 
 test("只给 Pirten 注册压缩保护，其他供应商的模型和请求设置保持原样", async () => {

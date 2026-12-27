@@ -1,3 +1,5 @@
+import { isDesktopMessage } from "./plugins/pirten-handoff/messages.mjs"
+
 export const PROVIDER = "pirten"
 export const CONTEXT_WINDOW = 250_000
 export const DISPLAY_NAME = "Pirten开发者计划"
@@ -53,6 +55,21 @@ function unsupportedCompaction() {
   }, { status: 400 })
 }
 
+function setHandoffRoles(input) {
+  if (!Array.isArray(input)) return false
+  let changed = false
+  for (const item of input) {
+    if (item?.role !== "developer" || (item.type && item.type !== "message")) continue
+    const content = item.content
+    const part = Array.isArray(content) && content.length === 1 ? content[0] : undefined
+    const text = part?.type === "input_text" ? part.text : content
+    if (!isDesktopMessage(text)) continue
+    item.role = "user"
+    changed = true
+  }
+  return changed
+}
+
 async function prepareResponses(request, init, headers, signal) {
   if (isCompaction(headers.get("x-codex-turn-metadata")) ||
       ["compact", "compaction"].includes(headers.get("x-openai-subagent"))) return unsupportedCompaction()
@@ -69,18 +86,22 @@ async function prepareResponses(request, init, headers, signal) {
   }
   if (body instanceof Blob) body = await body.text()
   if (body instanceof ArrayBuffer || ArrayBuffer.isView(body)) body = new TextDecoder().decode(body)
-  if (typeof body !== "string" || !body.includes("compaction")) return init
+  if (typeof body !== "string" || (!body.includes("compaction") && !body.includes("pirten-handoff"))) return init
   const data = parseJson(body)
   if (isCompaction(data?.client_metadata?.["x-codex-turn-metadata"]) ||
       (Array.isArray(data?.input) && data.input.some(item => item?.type === "compaction_trigger"))) {
     return unsupportedCompaction()
   }
-  // A regular Responses request can opt into server-side compaction inline.
+  // Codex supplies SessionStart and PostToolUse context as developer messages.
+  // Stop feedback already has the user role and carries a native hook envelope.
+  const target = data?.model === MODEL || data?.model === PROVIDER + "/" + MODEL
+  const changed = target && setHandoffRoles(data.input)
   const management = data?.context_management
-  if (!Array.isArray(management) || !management.some(item => item?.type === "compaction")) return init
-  const other = management.filter(item => item?.type !== "compaction")
-  if (other.length) data.context_management = other
-  else delete data.context_management
+  if (Array.isArray(management) && management.some(item => item?.type === "compaction")) {
+    const other = management.filter(item => item?.type !== "compaction")
+    if (other.length) data.context_management = other
+    else delete data.context_management
+  } else if (!changed) return init
   return { ...init, body: JSON.stringify(data) }
 }
 

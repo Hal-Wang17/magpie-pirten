@@ -1,7 +1,7 @@
 {
   "name": "pirten-handoff",
-  "version": "0.4.1",
-  "description": "在 Codex 桌面端观察 Pirten 主会话用量，交接后在同一聊天的本地新上下文继续开发。",
+  "version": "0.5.0",
+  "description": "在 Codex 桌面端跟踪 Pirten 主会话用量，支持原聊天交接、续接与最终验收。",
   "license": "MIT",
   "hooks": "./hooks/hooks.json",
   "interface": {

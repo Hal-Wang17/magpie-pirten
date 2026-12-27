@@ -3,6 +3,7 @@ import { mkdtemp, mkdir, readdir, readFile, rm, writeFile } from "node:fs/promis
 import { join } from "node:path"
 import test from "node:test"
 import { handleHook } from "../plugins/pirten-handoff/desktop.mjs"
+import { completedMarker } from "../plugins/pirten-handoff/messages.mjs"
 import { fields, RESUME } from "../plugins/pirten-handoff/rules.mjs"
 
 async function fixture(t) {
@@ -109,6 +110,100 @@ test("只有当前项目在交接前后均明确启用时才自动发起新窗�
     assert.ok(result.hookSpecificOutput.additionalContext.startsWith(RESUME))
     assert.equal(result.continue, automatic ? undefined : false)
   }
+})
+
+test("同一任务连续两次换窗后只在终点验收一次，重入和并发 Stop 不能重复触发", async t => {
+  const { cwd, generate, hook, report, state } = await fixture(t)
+  await mkdir(join(cwd, ".codex"))
+  await writeFile(join(cwd, ".codex", "pirten-handoff.json"), JSON.stringify({ auto_continue: true }))
+  const turn = { turn_id: "one-long-task" }
+  const answer = { ...turn, last_assistant_message: "实际测试结果", stop_hook_active: true }
+  let latest
+  for (const id of ["start", "middle"]) {
+    await generate(id, 200000, turn)
+    const request = await hook("Stop", answer)
+    assert.equal(request.decision, "block")
+    assert.match(request.reason, /自动指令.*写入 HANDOFF/)
+    latest = document(request.reason)
+    await writeFile(report, latest)
+    assert.equal(await hook("PreToolUse", { ...turn, tool_name: "new_context" }), undefined)
+    const start = await hook("SessionStart", { source: "compact" })
+    assert.equal(start.continue, undefined)
+    assert.match(start.hookSpecificOutput.additionalContext, /阅读 HANDOFF.md 继续执行。.*自动指令/)
+    assert.equal(await hook("Stop", answer), undefined)
+  }
+  await generate("end", 2800, turn)
+  const checks = await Promise.all([hook("Stop", answer), hook("Stop", answer)])
+  const triggered = checks.filter(Boolean)
+  assert.equal(triggered.length, 1)
+  assert.equal(triggered[0].decision, "block")
+  assert.match(triggered[0].reason, /自动指令.*执行一次最终验收/)
+  assert.ok(triggered[0].reason.includes(latest.split("\n")[0]))
+  await generate("review", 2400, turn)
+  assert.equal(await hook("PostToolUse", turn), undefined)
+  assert.equal(await hook("Stop", answer), undefined)
+  assert.doesNotMatch(JSON.stringify(await state()), /one-long-task|实际测试结果/)
+})
+
+test("验收期间达到输入上限仍然交接，完成标记不会在同轮重复验收", async t => {
+  const { generate, hook, report } = await fixture(t)
+  const feedback = { turn_id: "work", last_assistant_message: "复核实现和检查结果。" }
+  await generate("start", 200000, feedback)
+  const first = await hook("Stop", feedback)
+  await writeFile(report, document(first.reason))
+  await hook("PreToolUse", { tool_name: "new_context" })
+  await hook("SessionStart", { source: "compact" })
+  await generate("end", 199999, feedback)
+  assert.match((await hook("Stop", feedback)).reason, /执行一次最终验收/)
+  await generate("review", 200000, feedback)
+  const save = await hook("Stop", feedback)
+  assert.match(save.reason, /请写入 HANDOFF.md/)
+  await writeFile(report, document(save.reason) + "\n" + completedMarker)
+  await generate("saved", 201000, feedback)
+  assert.equal(await hook("Stop", feedback), undefined)
+})
+
+test("交接点恰好完成时，校验五节文件后验收并结束", async t => {
+  const { generate, hook, report } = await fixture(t)
+  const turn = { turn_id: "completion", last_assistant_message: "改动已完成。" }
+  await generate("reached", 200000, turn)
+  const request = await hook("PostToolUse", turn)
+  const text = document(request.hookSpecificOutput.additionalContext)
+  await writeFile(report, text.replace(/已核对 .+$/, completedMarker))
+  assert.equal(await hook("Stop", turn), undefined)
+  await writeFile(report, text)
+  assert.equal(await hook("Stop", turn), undefined)
+  await writeFile(report, text + "\n\n" + completedMarker + "\n")
+  const denied = await hook("PreToolUse", { ...turn, tool_name: "new_context" })
+  assert.equal(denied.hookSpecificOutput.permissionDecision, "deny")
+  assert.match((await hook("Stop", turn)).reason, /最终验收/)
+  assert.equal(await hook("Stop", turn), undefined)
+})
+
+test("换窗前的普通回复、换窗后的空回复、待确认问题和过期交接均不触发验收", async t => {
+  const { generate, hook, report } = await fixture(t)
+  const initial = { turn_id: "initial", last_assistant_message: "当前修改已完成。" }
+  await generate("normal", 100, initial)
+  assert.equal(await hook("Stop", initial), undefined)
+  await generate("full", 200000, initial)
+  const request = await hook("Stop", initial)
+  const content = document(request.reason)
+  await writeFile(report, content)
+  await hook("PreToolUse", { tool_name: "new_context" })
+  assert.equal((await hook("SessionStart", { source: "compact" })).continue, false)
+  const next = { turn_id: "next", last_assistant_message: "实现已完成。" }
+  await generate("resumed", 720, next)
+  assert.equal(await hook("Stop", initial), undefined)
+  assert.equal(await hook("Stop", { ...next, last_assistant_message: null }), undefined)
+  assert.equal(await hook("Stop", { ...next, last_assistant_message: "请确认要采用哪个版本？" }), undefined)
+  await writeFile(report, content + "\n另一项任务")
+  assert.equal(await hook("Stop", next), undefined)
+  await writeFile(report, content)
+  const reply = { turn_id: "answer", last_assistant_message: "按确认的版本完成修复，测试通过。" }
+  await generate("follow-up", 960, reply)
+  assert.equal(await hook("Stop", next), undefined)
+  assert.match((await hook("Stop", reply)).reason, /执行一次最终验收/)
+  assert.equal(await hook("Stop", reply), undefined)
 })
 
 test("意外换窗缺少已核对的报告时暂停，保留原计数", async t => {

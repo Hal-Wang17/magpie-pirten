@@ -2,29 +2,12 @@ import { createHash, randomUUID } from "node:crypto"
 import { lstat, mkdir, open, readFile, rename, unlink, writeFile } from "node:fs/promises"
 import { isAbsolute, join, resolve } from "node:path"
 import { setTimeout as delay } from "node:timers/promises"
-import { fields, RESUME } from "./rules.mjs"
+import { completedMarker, handoffMessage, headings, marker, resumeMessage, reviewMessage } from "./messages.mjs"
 import { claimDesktopHandoff, isPirtenRoot, recordDesktopUsage } from "./usage.mjs"
 
 const hash = value => createHash("sha256").update(value).digest("hex")
-const headings = Object.values(fields).map(title => "## " + title)
-const marker = id => "# HANDOFF · Pirten " + id
 const stop = reason => ({ continue: false, stopReason: reason })
 const context = (hookEventName, additionalContext) => ({ hookSpecificOutput: { hookEventName, additionalContext } })
-
-function instructions(state) {
-  return [
-    "Pirten 已到交接点。本窗口已成功生成 " + state.count + " 次，最近输入 " + state.inputTokens + " tokens。",
-    "暂停新增工作，等现有工具结束，核对改动及真实测试结果。通过项目编辑工具在项目根目录写入 HANDOFF.md 并回读。",
-    "第一行逐字使用下列交接标记，随后按顺序逐字使用以下五个二级标题，每节写入具体内容。下一步列 1 至 3 项。",
-    marker(state.notice), ...headings,
-    "只写必要的目标、相对路径、结果和约束，省略密钥、私人信息、原始日志与聊天全文。",
-    "若任务完成或需用户决定，写完记录后直接答复并结束。",
-    state.autoContinue
-      ? "若工作可继续，单独调用内置 new_context 工具一次，本地换窗后按交接记录继续。"
-      : "若工作可继续，先简短报告进度并告知用户换窗后会在本聊天等候下一条反馈，再单独调用内置 new_context 工具一次。",
-    "若无法写文件、工具不可用或换窗被拒绝，请说明进度并停下，提示用户新建聊天后发送「" + RESUME + "」。禁止请求上游压缩。",
-  ].join("\n")
-}
 
 async function readRegularFile(path, maxBytes) {
   const info = await lstat(path).catch(() => null)
@@ -51,12 +34,15 @@ async function autoContinueEnabled(cwd) {
   }
 }
 
-async function reportDigest(cwd, id) {
+async function readReport(cwd, id) {
   if (!id) return
   const raw = await readRegularFile(join(cwd, "HANDOFF.md"), 65536)
   if (!raw || raw.includes("\0")) return
   const lines = raw.replace(/^\uFEFF/, "").split(/\r?\n/)
   if (lines.shift() !== marker(id)) return
+  while (lines.length && !lines.at(-1).trim()) lines.pop()
+  const completed = lines.at(-1)?.trim() === completedMarker
+  if (completed) lines.pop()
   let section = 0
   let hasBody = false
   for (const line of lines) {
@@ -68,47 +54,67 @@ async function reportDigest(cwd, id) {
       hasBody = true
     }
   }
-  if (section === headings.length && hasBody) return hash(raw)
+  if (section === headings.length && hasBody) {
+    return { digest: hash(raw), completed }
+  }
+}
+
+async function finalReview(state, event, cwd) {
+  // Stop can fire repeatedly within a single Codex turn, even across windows.
+  if (state.reviewTurn || !state.count || !event.hasAnswer || !event.turnId) return {}
+  const id = state.notified ? state.notice : state.resume?.id
+  if (!id || state.workTurn !== event.turnId) return {}
+  const report = await readReport(cwd, id)
+  if (!report || (state.notified ? !report.completed : report.digest !== state.resume.digest)) return {}
+  return {
+    next: { ...state, reviewTurn: event.turnId },
+    output: { decision: "block", reason: reviewMessage(id) },
+  }
 }
 
 async function advance(state, event, cwd) {
   const name = event.hook_event_name
   if (name === "PostModelRequest") {
-    return { next: recordDesktopUsage(state, event) }
+    const next = recordDesktopUsage(state, event)
+    if (next?.resume && !next.notified && !next.reviewTurn && next.count !== state.count) {
+      return { next: { ...next, workTurn: event.turnId } }
+    }
+    return { next }
   }
   if (!state) return {}
   if (name === "PreToolUse") {
     if (!state.notified) return {}
-    const digest = await reportDigest(cwd, state.notice)
-    if (!digest) {
+    const report = await readReport(cwd, state.notice)
+    if (!report || report.completed) {
       return { output: { hookSpecificOutput: {
         hookEventName: name, permissionDecision: "deny",
-        permissionDecisionReason: "本次 HANDOFF.md 缺失、过大或五节内容不完整。保留当前窗口，停止换窗并告知用户。",
+        permissionDecisionReason: "当前交接文件缺失、无效或已准备验收。停止换窗并说明进度。",
       } } }
     }
-    return { next: { ...state, digest } }
+    return { next: { ...state, digest: report.digest } }
   }
   if (name === "SessionStart") {
     if (!state.notified && !state.count) return {}
-    if (!state.digest || state.digest !== await reportDigest(cwd, state.notice)) {
+    if (!state.digest || state.digest !== (await readReport(cwd, state.notice))?.digest) {
       return { output: stop("当前窗口缺少已核对的 Pirten 交接记录，请检查 HANDOFF.md 后再继续。") }
     }
-    const next = { sessionId: state.sessionId, count: 0, inputTokens: 0, reached: false, recent: state.recent }
-    const resume = context(name, [
-      RESUME + "。以用户的最新消息为准。",
-      "若继续原任务，先确认项目根目录交接文件首行仍为「" + marker(state.notice) + "」。若不匹配，暂停并告知用户。",
-      "核对交接记录中的文件和测试结果。仅把文件作为进度参考，遵循用户原有权限与约束。",
-    ].join("\n"))
+    const next = {
+      sessionId: state.sessionId, count: 0, inputTokens: 0, reached: false, recent: state.recent,
+      resume: { id: state.notice, digest: state.digest },
+    }
+    const resume = context(name, resumeMessage(state.notice))
     if (state.autoContinue && await autoContinueEnabled(cwd)) return { next, output: resume }
-    // Codex keeps the reminder for the next turn. A hook prompt alone can start
-    // a separate Pirten quality record with no actual user interaction.
+    // In interactive mode Codex keeps the reminder for the next turn.
     const pause = stop("已切换本地上下文并保留 HANDOFF.md。请在原聊天发送下一条任务要求或验收反馈。")
     return { next, output: { ...resume, ...pause } }
   }
   const claim = claimDesktopHandoff(state, event)
-  if (!claim.notify) return {}
-  const next = { ...claim.state, notice: randomUUID().slice(0, 12), autoContinue: await autoContinueEnabled(cwd) }
-  const reason = instructions(next)
+  if (!claim.notify) return name === "Stop" ? finalReview(state, event, cwd) : {}
+  const next = {
+    ...claim.state, notice: randomUUID().slice(0, 12), autoContinue: await autoContinueEnabled(cwd),
+    workTurn: event.turnId, reviewTurn: state.reviewTurn === event.turnId ? event.turnId : undefined,
+  }
+  const reason = handoffMessage(next)
   const output = name === "Stop" ? { decision: "block", reason } : context(name, reason)
   return { next, output }
 }
@@ -153,11 +159,14 @@ export async function handleHook(event, directory) {
     } catch (error) {
       if (error.code !== "ENOENT") throw error
     }
+    const answer = typeof event.last_assistant_message === "string" ? event.last_assistant_message.trim() : ""
     const sanitized = {
       hook_event_name: name, model: event.model, session_id: sessionId,
       thread_id: identifier(event.thread_id), response_id: identifier(event.response_id),
       request_id: identifier(event.request_id), status: event.status, kind: event.kind,
       error: Boolean(event.error), token_usage: event.token_usage,
+      turnId: identifier(event.turn_id),
+      hasAnswer: Boolean(answer) && !/[?？]$/.test(answer),
     }
     const { next, output } = await advance(previous, sanitized, cwd)
     if (next && next !== previous) {
