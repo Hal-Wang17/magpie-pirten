@@ -1,0 +1,12 @@
+{
+  "name": "pirten-handoff",
+  "version": "0.4.0",
+  "description": "在 Codex 桌面端观察 Pirten 主会话用量，交接后在同一聊天的本地新上下文继续开发。",
+  "license": "MIT",
+  "hooks": "./hooks/hooks.json",
+  "interface": {
+    "displayName": "Pirten 会话交接",
+    "shortDescription": "按成功生成次数或最近输入量交接 Pirten 开发任务",
+    "category": "Developer Tools"
+  }
+}

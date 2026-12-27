@@ -112,6 +112,7 @@ test("第 80 次响应触发交接，第 81 次收尾，第 82 次写报告，�
     assert.equal(params.modelProvider, "magpie")
     assert.equal(params.model, "pirten/gpt-6.3-astra")
     assert.deepEqual(params.config, {
+      "features.token_budget": false,
       model_context_window: 250000,
       model_auto_compact_token_limit_scope: "body_after_prefix",
       model_auto_compact_token_limit: 250000,

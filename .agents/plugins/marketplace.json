@@ -1,0 +1,20 @@
+{
+  "name": "pirten-tools",
+  "interface": {
+    "displayName": "Pirten 开发者计划"
+  },
+  "plugins": [
+    {
+      "name": "pirten-handoff",
+      "source": {
+        "source": "local",
+        "path": "./plugins/pirten-handoff"
+      },
+      "policy": {
+        "installation": "AVAILABLE",
+        "authentication": "ON_INSTALL"
+      },
+      "category": "Developer Tools"
+    }
+  ]
+}

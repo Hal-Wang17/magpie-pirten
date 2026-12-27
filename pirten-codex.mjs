@@ -27,6 +27,7 @@ async function startThread(server, cwd, previous) {
     // In total mode Codex caps the threshold at 90% of the window. Count growth
     // after the prefix instead, while keeping the usable window as a hard limit.
     config: {
+      "features.token_budget": false,
       model_context_window: CONTEXT_WINDOW,
       model_auto_compact_token_limit_scope: "body_after_prefix",
       model_auto_compact_token_limit: CONTEXT_WINDOW,
@@ -231,6 +232,8 @@ async function main(args) {
   }
   const cwd = realpathSync(process.cwd())
   await withProjectLock(cwd, async () => {
+    // The launcher collects a structured report and starts a separate thread.
+    process.env.PIRTEN_CODEX_LAUNCHER = "1"
     const server = new AppServer(cwd)
     const interrupt = () => server.stop(new Error("已取消自动执行。"))
     process.on("SIGINT", interrupt)

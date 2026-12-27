@@ -1,10 +1,9 @@
 import { randomUUID } from "node:crypto"
 import { lstat, open, readFile, rename, unlink } from "node:fs/promises"
 import { join } from "node:path"
+import { HANDOFF_INPUT_TOKENS, HANDOFF_RESPONSES, RESUME, fields } from "./plugins/pirten-handoff/rules.mjs"
 
-export const HANDOFF_RESPONSES = 80
-export const HANDOFF_INPUT_TOKENS = 200_000
-export const RESUME = "阅读 HANDOFF.md 继续执行"
+export { HANDOFF_INPUT_TOKENS, HANDOFF_RESPONSES, RESUME }
 export const STEER = [
   "已到自动交接点。停止新增工作。等待已发出的命令和异步工具结束并核对结果，确保正在修改的文件已经落盘。",
   "只收尾当前最小改动。若工具均已结束，请在这次回复中简述进度并直接结束本轮。下一轮由启动器收集交接内容并写文件。",
@@ -17,13 +16,6 @@ export const REPORT = [
   "constraints 记录关键约束和已排查结论。没有相应内容时如实说明。禁止包含密钥、凭据、私人信息、原始会话或整段日志。",
 ].join("\n")
 
-const fields = {
-  goal: "当前总目标与验收标准",
-  changes: "已完成改动清单",
-  checks: "已运行验证与真实结果",
-  nextSteps: "未完成事项与下一步第一条指令",
-  constraints: "关键约束与已排雷结论",
-}
 const statuses = ["continue", "completed", "needs_input"]
 const string = { type: "string" }
 export const reportSchema = {

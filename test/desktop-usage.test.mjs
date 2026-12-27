@@ -1,0 +1,170 @@
+import assert from "node:assert/strict"
+import test from "node:test"
+import { claimDesktopHandoff, recordDesktopUsage } from "../plugins/pirten-handoff/usage.mjs"
+
+const desktopEvent = (responseId, inputTokens, overrides = {}) => ({
+  hook_event_name: "PostModelRequest",
+  model: "pirten/gpt-6.3-astra",
+  kind: "sampling",
+  status: "completed",
+  session_id: "s1",
+  thread_id: "s1",
+  response_id: responseId,
+  token_usage: { input_tokens: inputTokens },
+  ...overrides,
+})
+
+test("桌面端忽略非目标请求、子智能体和缺少有效标识的事件", () => {
+  const state = recordDesktopUsage(null, desktopEvent("r1", 10))
+  assert.equal(recordDesktopUsage(state, null), state)
+  for (const override of [
+    { hook_event_name: "PreModelRequest" },
+    { model: "other" },
+    { kind: "compaction" },
+    { status: "failed" },
+    { thread_id: "child" },
+    { agent_id: "child" },
+    { agent_type: "worker" },
+    { session_id: undefined, thread_id: undefined },
+    { session_id: " ", thread_id: " " },
+    { response_id: undefined },
+    { response_id: "", request_id: " " },
+    { response_id: 123 },
+  ]) {
+    assert.equal(recordDesktopUsage(state, desktopEvent("r2", 200000, override)), state)
+  }
+})
+
+test("桌面端优先按响应去重，缺失时按请求去重，支持 JSON 往返且不修改参数", () => {
+  const event = desktopEvent("r1", 10, { request_id: "q1" })
+  Object.freeze(event.token_usage)
+  const first = recordDesktopUsage(null, Object.freeze(event))
+  assert.deepEqual(first, {
+    sessionId: "s1", count: 1, inputTokens: 10, reached: false,
+    recent: [{ responseId: "r1", requestIds: ["q1"] }],
+  })
+  const state = JSON.parse(JSON.stringify(first))
+  Object.freeze(state.recent)
+  Object.freeze(state)
+  const duplicate = desktopEvent("r1", 200000, { request_id: "q2" })
+  const retry = recordDesktopUsage(state, duplicate)
+  assert.deepEqual(state, first)
+  assert.deepEqual(retry, { ...state, recent: [{ responseId: "r1", requestIds: ["q1", "q2"] }] })
+  assert.equal(recordDesktopUsage(retry, duplicate), retry)
+  const next = recordDesktopUsage(retry, desktopEvent("r2", 20, { request_id: "q1" }))
+  const fallback = recordDesktopUsage(next, desktopEvent(undefined, 30, { request_id: "q3" }))
+  assert.deepEqual(fallback.recent.map(entry => entry.responseId ?? entry.requestIds[0]), ["r1", "r2", "q3"])
+  assert.equal(fallback.count, 3)
+  assert.equal(fallback.inputTokens, 30)
+  assert.equal(recordDesktopUsage(fallback, desktopEvent(null, 200000, { request_id: "q3" })), fallback)
+})
+
+test("桌面端第 80 次生成触发交接，独立会话各自计数", () => {
+  let state
+  for (let i = 1; i <= 79; i++) state = recordDesktopUsage(state, desktopEvent(String(i), 5))
+  assert.equal(state.count, 79)
+  assert.equal(state.reached, false)
+  state = recordDesktopUsage(state, desktopEvent("80", 5))
+  assert.equal(state.count, 80)
+  assert.equal(state.reached, true)
+  const other = desktopEvent("80", 0, { session_id: "s2", thread_id: "s2" })
+  assert.equal(recordDesktopUsage(state, other), state)
+  assert.equal(recordDesktopUsage(undefined, other).count, 1)
+})
+
+test("桌面端只更新有效的最后输入，达到 200000 后回落不撤销交接", () => {
+  let state = recordDesktopUsage(null, desktopEvent("r1", 199999))
+  for (const input of [undefined, -1, 1.5, "200000", Number.MAX_SAFE_INTEGER + 1]) {
+    state = recordDesktopUsage(state, desktopEvent(String(input), input))
+    assert.equal(state.inputTokens, 199999)
+    assert.equal(state.reached, false)
+  }
+  assert.equal(state.count, 6)
+  state = recordDesktopUsage(state, desktopEvent("r2", 200000))
+  assert.equal(state.inputTokens, 200000)
+  assert.equal(state.reached, true)
+  state = recordDesktopUsage(state, desktopEvent("r3", 0))
+  assert.equal(state.inputTokens, 0)
+  assert.equal(state.reached, true)
+})
+
+const persist = (state, event) => JSON.parse(JSON.stringify(recordDesktopUsage(state, event)))
+
+test("桌面端交错收到其他线程的通知时不替换当前会话", () => {
+  const first = persist(null, desktopEvent("r1", 42))
+  const child = desktopEvent("r2", 200000, { thread_id: "child" })
+  const other = desktopEvent("r2", 200000, { session_id: "s2", thread_id: "s2" })
+  assert.equal(recordDesktopUsage(first, child), first)
+  assert.equal(recordDesktopUsage(first, other), first)
+  const next = persist(first, desktopEvent("r2", 50))
+  assert.equal(next.count, 2)
+  assert.equal(next.inputTokens, 50)
+  assert.equal(next.reached, false)
+})
+
+test("桌面端重试使用新请求 ID，此后任一请求缺少响应 ID 也不重复计数", () => {
+  let state = persist(null, desktopEvent("r1", 42, { request_id: "q1" }))
+  state = persist(state, desktopEvent("r1", 200000, { request_id: "q2" }))
+  for (const request_id of ["q2", "q1"]) {
+    state = persist(state, desktopEvent(undefined, 200000, { request_id }))
+    assert.equal(state.count, 1)
+    assert.equal(state.inputTokens, 42)
+    assert.equal(state.reached, false)
+  }
+})
+
+test("桌面端先按请求计数，再补齐响应 ID，之后只凭响应也能去重", () => {
+  let state = persist(null, desktopEvent(null, 42, { request_id: "q1" }))
+  state = persist(state, desktopEvent("r1", 200000, { request_id: "q1" }))
+  assert.equal(state.count, 1)
+  assert.equal(state.inputTokens, 42)
+  assert.equal(state.reached, false)
+  assert.equal(recordDesktopUsage(state, desktopEvent("r1", 100)), state)
+})
+
+test("桌面端失败不消耗标识，成功但用量缺失时保留上一笔有效输入", () => {
+  let state = persist(null, desktopEvent("r1", 42))
+  for (const error of [{ status: "failed" }, { error: { message: "failed" } }]) {
+    assert.equal(recordDesktopUsage(state, desktopEvent("r2", 200000, error)), state)
+  }
+  for (const token_usage of [undefined, null, {}, { input_tokens: null, total_tokens: 200000 }]) {
+    state = persist(state, desktopEvent(`r${state.count + 1}`, 0, { token_usage }))
+    assert.equal(state.inputTokens, 42)
+    assert.equal(state.reached, false)
+  }
+  assert.equal(state.count, 5)
+})
+
+test("桌面端交接后继续生成与重试，保留最近去重记录且持久化大小有界", () => {
+  let state = persist(null, desktopEvent("r0", 200000))
+  let size
+  for (let i = 100; i < 400; i++) {
+    const event = desktopEvent(`r${i}`, i, { request_id: `q${i}` })
+    state = persist(state, event)
+    state = persist(state, { ...event, request_id: `retry${i}` })
+    assert.equal(recordDesktopUsage(state, event), state)
+    if (i === 249) size = JSON.stringify(state).length
+  }
+  assert.ok(JSON.stringify(state).length <= size)
+  assert.equal(state.count, 301)
+  assert.equal(state.inputTokens, 399)
+  assert.equal(state.reached, true)
+  assert.equal(recordDesktopUsage(state, desktopEvent(null, 0, { request_id: "retry399" })), state)
+})
+
+test("桌面端工具和结束回调都可能先到且不带 thread_id，交接提示只领取一次", () => {
+  const before = persist(null, desktopEvent("first", 199999))
+  const pending = persist(before, desktopEvent("target", 200000))
+  for (const hook_event_name of ["Stop", "PostToolUse"]) {
+    const event = { hook_event_name, session_id: "s1", model: "pirten/gpt-6.3-astra" }
+    assert.equal(claimDesktopHandoff(before, event).notify, false)
+    for (const mismatch of [{ agent_id: "a" }, { model: "other" }, { session_id: "s2" }, { thread_id: "child" }]) {
+      assert.equal(claimDesktopHandoff(pending, { ...event, ...mismatch }).notify, false)
+    }
+    const claim = claimDesktopHandoff(Object.freeze(pending), event)
+    assert.equal(claim.notify, true)
+    const saved = persist(claim.state, desktopEvent("finish", 25))
+    assert.equal(claimDesktopHandoff(saved, { ...event, hook_event_name: "Stop" }).notify, false)
+    assert.equal(claimDesktopHandoff(saved, { ...event, hook_event_name: "PostToolUse" }).notify, false)
+  }
+})
