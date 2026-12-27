@@ -16,25 +16,30 @@ test("第 78 个不同的响应触发交接，重复响应不更新用量", () =
   const record = (responseId, inputTokens) =>
     usage.record("rawResponse/completed", { responseId, usage: { inputTokens } })
   for (let i = 1; i <= 77; i++) record(String(i), 5000)
-  record("1", 180000)
+  record("1", 200000)
   assert.equal(usage.responses.size, 77)
   assert.equal(usage.inputTokens, 5000)
   assert.equal(usage.reached, false)
   record("78", 10)
+  assert.equal(usage.responses.size, 78)
   assert.equal(usage.reached, true)
   assert.throws(() => record(undefined, 10), /响应 ID/)
 })
 
-test("最近输入先到 180000 即触发交接，随后用量回落仍保持触发", () => {
+test("最近输入先到 200000 即触发交接，随后用量回落仍保持触发", () => {
   const usage = new SessionUsage()
   const update = inputTokens => usage.record("thread/tokenUsage/updated", {
     tokenUsage: { last: { inputTokens }, total: { inputTokens: 900000 } },
   })
-  update(179999)
+  update(180000)
+  assert.equal(usage.reached, false)
   update(25)
   assert.equal(usage.inputTokens, 25)
   assert.equal(usage.reached, false)
-  update(180000)
+  update(199999)
+  assert.equal(usage.reached, false)
+  update(200000)
+  assert.equal(usage.inputTokens, 200000)
   assert.equal(usage.responses.size, 0)
   assert.equal(usage.reached, true)
   update(0)

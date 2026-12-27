@@ -75,7 +75,7 @@ async function fixture(t, ...steps) {
 }
 
 function threshold({ response, finish }) {
-  response(180000)
+  response(200000)
   finish("已收尾")
 }
 
@@ -88,17 +88,17 @@ function answer(data) {
 
 test("两个阈值先后接力，新线程只带最新报告，按线程重置计数", async t => {
   function manyResponses({ send, response, finish }) {
-    send("rawResponse/completed", { threadId: "other", responseId: "other", usage: { inputTokens: 180000 } })
+    send("rawResponse/completed", { threadId: "other", responseId: "other", usage: { inputTokens: 200000 } })
     for (let i = 1; i <= 77; i++) response(100, i)
-    response(180000, 1)
+    response(200000, 1)
     response(100, 78)
     response(100, 79)
     setImmediate(() => finish("收尾完成"))
   }
   function tokenUpdate({ send, response, finish }) {
-    response(179999)
-    send("thread/tokenUsage/updated", { tokenUsage: { last: { inputTokens: 180000 } } })
-    response(180100, 2)
+    response(199999)
+    send("thread/tokenUsage/updated", { tokenUsage: { last: { inputTokens: 200000 } } })
+    response(200100, 2)
     setImmediate(() => finish("再次收尾"))
   }
   const updated = { ...report, changes: "已修正 test.mjs" }
@@ -111,6 +111,12 @@ test("两个阈值先后接力，新线程只带最新报告，按线程重置�
     assert.deepEqual(params.runtimeWorkspaceRoots, [cwd])
     assert.equal(params.modelProvider, "magpie")
     assert.equal(params.model, "pirten/gpt-6.3-astra")
+    assert.deepEqual(params.config, {
+      model_context_window: 250000,
+      model_auto_compact_token_limit_scope: "body_after_prefix",
+      model_auto_compact_token_limit: 250000,
+      model_post_turn_compact_threshold_percent: 0,
+    })
     assert.equal(params.allowProviderModelFallback, false)
     assert.equal(params.experimentalRawEvents, true)
     assert.equal(params.sandbox, "workspace-write")
@@ -138,7 +144,7 @@ test("两个阈值先后接力，新线程只带最新报告，按线程重置�
   }
   assert.equal(await readFile(file, "utf8"), server.turns[4].additionalContext.progress.value)
   assert.ok(logs.some(line => line.includes("78 次")))
-  assert.ok(logs.some(line => line.includes("最近输入 180000")))
+  assert.ok(logs.some(line => line.includes("最近输入 200000")))
   assert.ok(!logs.join("").includes(report.goal))
   assert.equal(logs.at(-1), "任务已完成")
   assert.equal(server.listenerCount("notice"), 0)
@@ -148,7 +154,8 @@ test("低于阈值正常结束，即使累计输入很大也不创建交接文�
   const { run, server, cwd } = await fixture(t, ({ send, response, finish }) => {
     setImmediate(() => {
       send("thread/tokenUsage/updated", { tokenUsage: { total: { inputTokens: 999999 }, last: { inputTokens: 4500 } } })
-      response(179999)
+      response(180000)
+      response(199999, 2)
       finish("本次任务完成")
     })
   })
@@ -166,9 +173,9 @@ test("完成通知先于第 78 次响应或最后输入用量，仍然交接且�
       setImmediate(() => response(500, 78))
     },
     ({ send, response, finish }) => {
-      response(179999)
+      response(199999)
       finish("等待用量")
-      setImmediate(() => send("thread/tokenUsage/updated", { tokenUsage: { last: { inputTokens: 180000 } } }))
+      setImmediate(() => send("thread/tokenUsage/updated", { tokenUsage: { last: { inputTokens: 200000 } } }))
     },
     threshold,
   ]) {
@@ -184,7 +191,7 @@ test("完成通知先于第 78 次响应或最后输入用量，仍然交接且�
 test("turn/start 直接返回终态，从 items 补取最终回答与交接记录，避免重复打印", async t => {
   const final = { ...report, status: "completed" }
   const { run, server, file, logs } = await fixture(t, ({ turn, response, send }) => {
-    response(180000)
+    response(200000)
     const item = { type: "agentMessage", text: "最后的回复" }
     send("item/completed", { item })
     turn.status = "completed"
@@ -209,7 +216,7 @@ test("只有中间消息的结束快照不能覆盖迟到的最终回复或交�
   const final = { ...report, status: "completed" }
   function lateMessage(text, phase) {
     return ({ response, send, turn }) => {
-      response(180000)
+      response(200000)
       const partial = { type: "agentMessage", text: "旧进度", phase: "commentary" }
       send("turn/completed", { turn: { id: turn.id, status: "completed", items: [partial] } })
       setImmediate(() => send("item/completed", { item: { type: "agentMessage", text, phase } }))
@@ -256,7 +263,7 @@ test("最终响应与交接指令相撞，完成或需要用户输入时保存�
   for (const status of ["completed", "needs_input"]) {
     const data = { ...report, status, nextSteps: [status === "completed" ? "无需继续" : "请选择目标版本"] }
     const { server, run, file, logs } = await fixture(t, ({ response, finish }) => {
-      response(180000)
+      response(200000)
       setImmediate(() => finish("已结束本轮"))
     }, answer(data))
     server.onSteer = () => { throw Object.assign(new Error("turn completed"), { turnEnded: true }) }
@@ -270,8 +277,8 @@ test("最终响应与交接指令相撞，完成或需要用户输入时保存�
 
 test("收尾时允许等待异步结果，持续生成或报告阶段调工具会停止", async t => {
   function cleanup({ response, finish }) {
-    response(180000)
-    for (let i = 2; i <= 4; i++) response(180000, i)
+    response(200000)
+    for (let i = 2; i <= 4; i++) response(200000, i)
     setImmediate(() => finish("已确认工具结果"))
   }
   const valid = await fixture(t, cleanup, answer({ ...report, status: "completed" }))
@@ -282,7 +289,7 @@ test("收尾时允许等待异步结果，持续生成或报告阶段调工具�
       for (let i = 1; i <= 80; i++) response(100, i)
     }],
     [/持续生成/, ({ response }) => {
-      for (let i = 1; i <= 5; i++) response(180000, i)
+      for (let i = 1; i <= 5; i++) response(200000, i)
     }],
     [/超过一次响应/, threshold, ({ response }) => { response(); response(100, 2) }],
     [/调用工具/, threshold, ({ send }) => send("rawResponseItem/completed", { item: { type: "custom_tool_call" } })],
@@ -373,7 +380,7 @@ test("缺少计数、压缩、模型切换、失败和用户中断均停止，�
   const cancelled = await fixture(t, () => setImmediate(() => cancelled.server.stop(new Error("用户取消"))))
   await assert.rejects(cancelled.run(), /用户取消/)
   assert.equal(cancelled.server.listenerCount("notice"), 0)
-  const denied = await fixture(t, ({ response }) => response(180000))
+  const denied = await fixture(t, ({ response }) => response(200000))
   denied.server.onSteer = () => { throw new Error("指令被拒绝") }
   await assert.rejects(denied.run(), /指令被拒绝/)
 })

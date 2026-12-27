@@ -2,6 +2,7 @@ import { randomUUID } from "node:crypto"
 import { lstat, open, readFile, rename, unlink } from "node:fs/promises"
 import { join } from "node:path"
 
+export const HANDOFF_INPUT_TOKENS = 200_000
 export const RESUME = "阅读 HANDOFF.md 继续执行"
 export const STEER = [
   "已到自动交接点。停止新增工作。等待已发出的命令和异步工具结束并核对结果，确保正在修改的文件已经落盘。",
@@ -52,7 +53,7 @@ export class SessionUsage {
       input = params.tokenUsage?.last?.inputTokens
     }
     if (Number.isSafeInteger(input) && input >= 0) this.inputTokens = input
-    this.reached ||= this.responses.size >= 78 || this.inputTokens >= 180000
+    this.reached ||= this.responses.size >= 78 || this.inputTokens >= HANDOFF_INPUT_TOKENS
   }
 }
 

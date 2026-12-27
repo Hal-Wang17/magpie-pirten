@@ -3,8 +3,9 @@ import { realpathSync } from "node:fs"
 import { relative } from "node:path"
 import { pathToFileURL } from "node:url"
 import { AppServer } from "./app-server.mjs"
+import { CONTEXT_WINDOW } from "./index.mjs"
 import {
-  REPORT, RESUME, STEER, SessionUsage, parseReport, reportSchema, saveReport, verifyReport, withProjectLock,
+  HANDOFF_INPUT_TOKENS, REPORT, RESUME, STEER, SessionUsage, parseReport, reportSchema, saveReport, verifyReport, withProjectLock,
 } from "./handoff.mjs"
 
 const model = "pirten/gpt-6.3-astra"
@@ -22,6 +23,14 @@ const projectInstructions = [
 async function startThread(server, cwd, previous) {
   const info = await server.request("thread/start", {
     model, modelProvider: provider, allowProviderModelFallback: false,
+    // In total mode Codex caps the threshold at 90% of the window. Count growth
+    // after the prefix instead, while keeping the usable window as a hard limit.
+    config: {
+      model_context_window: CONTEXT_WINDOW,
+      model_auto_compact_token_limit_scope: "body_after_prefix",
+      model_auto_compact_token_limit: CONTEXT_WINDOW,
+      model_post_turn_compact_threshold_percent: 0,
+    },
     cwd, runtimeWorkspaceRoots: [cwd], experimentalRawEvents: true,
     sandbox: "workspace-write", approvalPolicy: "never",
   })
@@ -214,7 +223,7 @@ export async function runTask(server, cwd, task, log = console.log) {
 async function main(args) {
   const task = args.join(" ").trim()
   if (!task || task === "--help" || task === "-h") {
-    console.log('用法   pirten-codex "编程任务"\n在当前项目启动 Codex。成功生成 78 次或最近输入达到 180000 tokens 时自动写入 HANDOFF.md 并交接未完成的任务。')
+    console.log('用法   pirten-codex "编程任务"\n在当前项目启动 Codex。成功生成 78 次或最近输入达到 ' + HANDOFF_INPUT_TOKENS + ' tokens 时自动写入 HANDOFF.md 并交接未完成的任务。')
     if (!task) process.exitCode = 1
     return
   }

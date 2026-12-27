@@ -128,7 +128,7 @@ export class AppServer extends EventEmitter {
 
   async initialize() {
     await this.request("initialize", {
-      clientInfo: { name: "pirten_codex", title: "Pirten Codex", version: "0.2.0" },
+      clientInfo: { name: "pirten_codex", title: "Pirten Codex", version: "0.3.0" },
       capabilities: { experimentalApi: true, requestAttestation: false },
     })
     this.#send({ method: "initialized", params: {} })

@@ -76,6 +76,84 @@ test("历史轮数错误和旧版开关均不会改写输入、重试或缓存",
   }
 })
 
+test("只给 Pirten 注册压缩保护，其他供应商的模型和请求设置保持原样", async () => {
+  const other = { models: { [model]: { limit: { context: 999999 }, auto_compact_token_limit: 800000 } } }
+  const settings = { provider: { other }, compaction: { auto: true } }
+  const expected = structuredClone(settings)
+  const hooks = await plugin()
+  await hooks.config(settings)
+  assert.equal(settings.provider.other, other)
+  assert.deepEqual(other, expected.provider.other)
+  assert.deepEqual(settings.compaction, expected.compaction)
+  assert.deepEqual(Object.keys(settings.provider).sort(), ["other", "pirten"])
+})
+
+test("Codex 压缩元数据、专用路径和触发项只返回本地错误，后续正常请求可继续", async () => {
+  const { fetch, calls, send } = await fixture(ok)
+  const metadata = JSON.stringify({ request_kind: "compaction", compaction: { trigger: "auto" } })
+  const tagged = JSON.stringify({ model, input, client_metadata: { "x-codex-turn-metadata": metadata } })
+  const trigger = JSON.stringify({ model, input: [...input, { type: "compaction_trigger" }] })
+  const compact = { method: "POST", body }
+  for (const [target, init] of [
+    [api + "/compact/?from=codex", compact],
+    [api, { ...compact, headers: { "X-Codex-Turn-Metadata": metadata } }],
+    [api, { ...compact, headers: { "x-openai-subagent": "compact" } }],
+    [api, { ...compact, body: tagged }],
+    [new Request(api, { method: "POST", body: tagged })],
+    [api, { ...compact, body: new TextEncoder().encode(trigger) }],
+    [api, { ...compact, body: new Blob([tagged]) }],
+    [api, { ...compact, body: new Response(trigger).body }],
+  ]) {
+    const result = await fetch(target, init)
+    assert.equal(result.status, 400)
+    assert.equal((await result.json()).error.code, "pirten_compaction_unsupported")
+  }
+  assert.equal(calls.length, 0)
+  assert.ok((await send()).ok)
+  assert.equal(calls.length, 1)
+  assert.equal(calls[0].raw, body)
+})
+
+test("检查请求流时允许取消，正常请求流逐字节转发", { timeout: 3000 }, async () => {
+  const { fetch, calls } = await fixture(ok)
+  const controller = new AbortController()
+  const pending = fetch(api, { method: "POST", body: new ReadableStream(), signal: controller.signal })
+  await new Promise(resolve => setImmediate(resolve))
+  controller.abort()
+  await assert.rejects(pending, { name: "AbortError" })
+  assert.equal(calls.length, 0)
+  await fetch(api, { method: "POST", body: new Response(body).body })
+  assert.equal(calls[0].raw, body)
+})
+
+test("仅移除内嵌的自动压缩选项，保留其他上下文设置和工具历史", async () => {
+  const { fetch, calls } = await fixture(ok)
+  const automatic = { type: "compaction", compact_threshold: 123456 }
+  const other = { type: "other" }
+  const original = { ...JSON.parse(body), stream: true }
+  const request = new Request(api, { method: "POST", body: JSON.stringify({ ...original, context_management: [automatic] }) })
+  await fetch(request)
+  assert.equal(request.bodyUsed, false)
+  assert.deepEqual(calls[0].data, original)
+  const mixed = { ...original, context_management: [automatic, other] }
+  await fetch(api, { method: "POST", body: new TextEncoder().encode(JSON.stringify(mixed)) })
+  assert.deepEqual(calls[1].data, { ...original, context_management: [other] })
+})
+
+test("正文提及压缩、已有摘要和工具返回的触发项均按原文发送", async () => {
+  const { fetch, calls } = await fixture(ok)
+  const raw = JSON.stringify({
+    model, client_metadata: { "x-codex-turn-metadata": JSON.stringify({ request_kind: "turn" }) },
+    input: [
+      { type: "compaction", encrypted_content: "history" },
+      { role: "user", content: "请说明 compaction_trigger、/compact 和自动压缩" },
+      { type: "function_call_output", call_id: "1", output: JSON.stringify({ type: "compaction_trigger" }) },
+    ],
+  }, null, 2)
+  await fetch(api, { method: "POST", body: raw, headers: { "x-codex-turn-metadata": "invalid-json" } })
+  assert.equal(calls[0].raw, raw)
+})
+
 test("流式请求收到 Pirten 的压缩拒绝时，保留 HTTP 400、响应头和正文，后续请求保持原文", async () => {
   const message = "Pirten开发者计划: 本站不支持上下文压缩，请直接新开一个会话继续（此前已完成的轮次会自动保留计入通过率）"
   const raw = JSON.stringify({ error: { code: null, message, param: null, type: "invalid_request_error" } }) + "\n"

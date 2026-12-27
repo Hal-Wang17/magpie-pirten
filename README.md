@@ -14,17 +14,17 @@ magpie plugin login pirten
 magpie codex pirten/gpt-6.3-astra
 ```
 
-登录时插件校验密钥格式，Pirten 在实际请求中验证权限。Magpie 中的供应商名为 **Pirten开发者计划**，账号默认并发为 2。插件向 `https://free.pirten.com/v1/responses` 转发原始请求正文，直接返回上游响应。v0.2.0 已移除历史封装、轮数缓存、超限重试和 `history_packing` 选项。
+登录时插件校验密钥格式，Pirten 在实际请求中验证权限。Magpie 中的供应商名为 **Pirten开发者计划**，账号默认并发为 2。插件向 `https://free.pirten.com/v1/responses` 转发请求，保留原始历史并直接返回上游响应。
 
 ## 自动交接长任务
 
 准备 Node.js 22 或更高版本和可从终端调用的 `codex`。在目标项目的根目录运行下列命令，将引号中的任务替换成自己的编程任务。
 
 ```sh
-npx --yes --package="https://github.com/Hal-Wang17/magpie-pirten/releases/download/v0.2.0/magpie-pirten-0.2.0.tgz" pirten-codex "修复当前项目中失败的测试，运行测试并汇报结果"
+npx --yes --package="https://github.com/Hal-Wang17/magpie-pirten/releases/download/v0.3.0/magpie-pirten-0.3.0.tgz" pirten-codex "修复当前项目中失败的测试，运行测试并汇报结果"
 ```
 
-`npx` 从 GitHub Release 获取指定版本的启动器。自动交接只作用于这条命令通过 Codex app-server 启动的任务。已经打开的 Codex 桌面聊天和普通 CLI 会话由各自的客户端管理。
+`npx` 从 GitHub Release 获取指定版本的启动器。升级时请同时更新 Magpie 中的 Pirten 插件和上述命令的版本。自动交接只作用于 `pirten-codex` 启动的任务。普通 Codex 桌面聊天和 CLI 会话由各自的客户端控制压缩时机。
 
 ### 何时交接
 
@@ -33,7 +33,7 @@ npx --yes --package="https://github.com/Hal-Wang17/magpie-pirten/releases/downlo
 | 触发条件 | 计数方式 |
 | --- | --- |
 | 成功生成 **78 次** | 按 `rawResponse/completed` 的 `responseId` 去重。一次生成可同时调用多个工具。 |
-| 最近一次输入达到 **180,000 tokens** | 读取响应的 `usage.inputTokens` 或 `thread/tokenUsage/updated` 的 `tokenUsage.last.inputTokens`。 |
+| 最近一次输入达到 **200,000 tokens** | 读取响应的 `usage.inputTokens` 或 `thread/tokenUsage/updated` 的 `tokenUsage.last.inputTokens`。 |
 
 1. 启动器指示 Codex 停止新增工作，核对已发出的工具结果并收尾当前改动。收尾最多再用 3 次生成，最晚到第 79 次，另留 1 次生成交接报告。
 2. 启动器在只读轮次收集结构化报告，校验必填内容后，在项目根目录创建或原子替换 `HANDOFF.md`，再回读核对。文件包含总目标与验收标准、已完成改动、实际验证结果、下一步 1～3 条指令、关键约束与已排查结论。
@@ -51,11 +51,19 @@ npx --yes --package="https://github.com/Hal-Wang17/magpie-pirten/releases/downlo
 
 Pirten 公布的单会话上限为累计 100 次调用、输入 250,000 tokens。一次真实编程会话中，66 次成功生成对应官网 66 次请求，实际执行了 69 次工具调用，质量判卷记录助手 64 轮。首次生成并行调用 3 个工具，官网请求数增加 1。启动器按成功生成数估算请求量。失败请求的计数方式、100 次的实际拒绝边界和判卷轮数差异仍待验证。[Pirten 官网](https://free.pirten.com/)
 
-插件声明的上下文窗口为 250,000 tokens。实测一组 Codex 配置的有效窗口为 237,500，自动压缩阈值为 225,000。Codex 仍可能发起压缩，Pirten 曾返回 HTTP 400（`invalid_request_error`），提示“本站不支持上下文压缩，请直接新开一个会话继续”。用量事件在生成后抵达，单次大输入可能直接越过交接点。模型目录中的最大输出 128,000 tokens 参考同型号配置，Pirten 的实际输出上限仍待验证。
+### Pirten 的压缩处理
+
+Pirten 曾对压缩请求返回 HTTP 400，提示“本站不支持上下文压缩，请直接新开一个会话继续”。v0.3.0 把自动交接点从 180,000 提高到 **200,000 输入 tokens**，仍按最近一次输入计数。
+
+- `pirten-codex` 在专用的 Codex app-server 进程关闭异步压缩，为每个 Pirten 线程关闭轮末压缩，使用 `body_after_prefix` 计数范围并把增长阈值设为 250,000。参数只传给启动器创建的会话，其他供应商继续使用自己的配置。[Codex 配置参考](https://developers.openai.com/codex/config-reference/)
+- Magpie 插件只处理发往 Pirten 的请求。普通 Responses 请求中内嵌的 `context_management` 压缩选项会被移除。针对 `/responses/compact`、`compaction_trigger` 或 Codex 元数据明确标注的压缩请求，插件直接返回本地 HTTP 400（`pirten_compaction_unsupported`）。手动压缩也适用。
+- 250,000 是模型上下文窗口。实测 Codex CLI 的有效窗口为 237,500，交接点留出约 37,500 tokens 供收尾和生成报告。用量在生成后才上报，单次大输入或工具结果可能直接越过有效窗口。此时 Codex 仍可能尝试强制压缩，启动器会停止，本轮交接文件可能尚未生成。
+
+模型目录中的最大输出 128,000 tokens 参考同型号配置，Pirten 的实际输出上限仍待验证。
 
 ## 开发与验证
 
-在源码目录运行 `npm test`。测试覆盖插件转发、计数边界、文件写入、事件乱序、进程退出和自动续接。启动器使用 Codex app-server 实验性事件，已用 Windows 上的 Codex CLI `0.180.0-alpha.5.1` 和本地模拟 Responses 服务验证连续两次交接。真实 Pirten 会话用于核对请求计数和压缩响应。
+在源码目录运行 `npm test`。测试覆盖请求转发、压缩请求识别、供应商隔离、计数边界、文件写入、事件乱序、进程退出和自动续接。启动器使用 Codex app-server 实验性事件。Windows 上的 Codex CLI `0.180.0-alpha.5.1` 配合本地模拟 Responses 服务完成了两次连续交接。模拟输入达到 226,000 tokens 时，默认会话触发压缩，启动器会话能继续收尾。模拟输入达到 238,000 tokens 时，插件在本地拦截了强制压缩请求。真实 Pirten 会话用于核对请求计数和上游压缩拒绝响应。
 
 ## 许可
 
