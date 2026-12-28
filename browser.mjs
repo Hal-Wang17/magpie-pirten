@@ -8,6 +8,7 @@ import { detectDefaultBrowser, launchNativeWindow } from "./native-window.mjs"
 
 const site = "https://free.pirten.com"
 const dashboard = site + "/dashboard"
+const keysPage = site + "/keys"
 const expired = "网页登录已失效，请在 Magpie 中重新登录 Pirten 账号"
 const loginTimeout = 5 * 60_000
 const paths = {
@@ -15,6 +16,7 @@ const paths = {
   quality: "/contribute/quality",
   stats: "/api/v1/usage/dashboard/stats",
   keys: "/api/v1/keys",
+  groups: "/api/v1/groups/available",
 }
 
 export class WebError extends Error {}
@@ -104,7 +106,7 @@ async function checkAccess(response, label) {
     throw new SessionRequired("Pirten " + label + "需要再次完成 Cloudflare 验证")
   }
   const status = response.status()
-  if (status === 401) throw new SessionRequired(expired)
+  if (status === 401) throw new SessionRequired("Pirten " + label + "返回 HTTP 401，请重新验证账号")
   if (status === 403) throw new SessionRequired("Pirten " + label + "拒绝访问（HTTP 403），请在专用窗口确认访问权限")
   if (status >= 400) {
     const reason = "Pirten " + label + "返回 HTTP " + status
@@ -115,19 +117,20 @@ async function checkAccess(response, label) {
 
 // Allow the site to renew a session after 401. An explicit challenge needs
 // the user's attention even when it only affects one of the API requests.
-async function field(page, name, timeout) {
+async function field(page, name, timeout, interactive = false) {
+  const label = name === "keys" ? "线路接口" : "账号接口"
   let unauthorized = false
   const response = await page.waitForResponse(r => {
     if (!matches(r, paths[name])) return false
     if (r.ok()) return true
     const status = r.status?.()
     if (status === 401) unauthorized = true
-    return status === 403 || status === 429
+    return (!interactive && status === 403) || status === 429
   }, { timeout }).catch(error => {
-    if (unauthorized) throw new SessionRequired(expired)
+    if (unauthorized) throw new SessionRequired("Pirten " + label + "返回 HTTP 401，未能恢复登录状态")
     throw error
   })
-  if (!response.ok()) await checkAccess(response, name === "keys" ? "线路接口" : "账号接口")
+  if (!response.ok()) await checkAccess(response, label)
   const body = await response.json()
   if (name === "owner") {
     const id = body?.data?.id
@@ -135,6 +138,11 @@ async function field(page, name, timeout) {
     return createHash("sha256").update("pirten:" + id).digest("hex")
   }
   if (name === "keys") return body?.data?.items
+  if (name === "groups") {
+    const groups = Array.isArray(body?.data) ? body.data : body?.data?.items
+    if (!Array.isArray(groups)) return
+    return new Map(groups.filter(g => stableId(g?.id)).map(g => [stableId(g.id), g.name]))
+  }
   const value = name === "quality" ? body?.summary : body?.data
   if (value && typeof value === "object" && !Array.isArray(value)) return value
 }
@@ -176,13 +184,13 @@ function stableId(value) {
 
 // Group names can change or repeat. Without a group ID, identify the entry
 // by its key record rather than guessing a group from its display name.
-export function availableRoutes(items) {
+export function availableRoutes(items, groups) {
   const usable = usableKeys(items)
   if (!usable.length) throw new WebError("请在 Pirten 官网签约并确认账号有可用的完整 API Key，再重新登录")
   const keys = items.map(item => item?.key).filter(key => typeof key === "string" && key)
   return usable.map((item, index) => {
     const group = stableId(item.group?.id) || stableId(item.group_id)
-    const groupName = displayName(item.group?.name ?? item.group_name, keys)
+    const groupName = displayName(item.group?.name ?? item.group_name ?? groups?.get(group), keys)
     const keyName = displayName(item.name, keys)
     const groupNumber = /^\d{1,12}$/.test(group) && !keys.includes(group) ? group : ""
     const line = groupName || (groupNumber && "分组 " + groupNumber)
@@ -196,12 +204,12 @@ export function availableRoutes(items) {
 
 // A slow or unavailable dashboard must not prevent selecting an existing route.
 // Attach the listeners before navigation so even cached, early responses count.
-async function pageData(page, url, names, timeout) {
-  const label = url === dashboard ? "仪表盘" : "用量页"
-  const data = Promise.allSettled(names.map(name => field(page, name, timeout)))
+async function pageData(page, url, names, timeout, interactive = false) {
+  const label = url === dashboard ? "仪表盘" : "API 密钥页"
+  const data = Promise.allSettled(names.map(name => field(page, name, timeout, interactive)))
   let response
   try {
-    response = await page.goto(url, { waitUntil: "commit", timeout })
+    response = await page.goto(url, { waitUntil: "commit", timeout: Math.min(timeout, 30_000) })
   } catch (error) {
     if (error.name === "TimeoutError") throw new TemporaryReadError("打开 Pirten " + label + "超时")
     if (/net::ERR_(?:PROXY_CONNECTION_FAILED|TUNNEL_CONNECTION_FAILED)\b/.test(error.message)) {
@@ -210,11 +218,15 @@ async function pageData(page, url, names, timeout) {
     if (/net::ERR_CERT_/.test(error.message)) throw new WebError("Pirten " + label + "证书验证失败，请检查网络和系统时间")
     throw new TemporaryReadError("浏览器未能加载 Pirten " + label + "，请检查网络连接")
   }
-  if (response) await checkAccess(response, label)
-  const redirected = page.waitForURL(url => url.origin === site && url.pathname === "/login", {
-    waitUntil: "commit", timeout: 0,
-  }).then(() => { throw new SessionRequired(expired) })
-  const results = await Promise.race([data, redirected])
+  // During a user-requested recovery, keep the visible page alive across
+  // sign-in and website challenges. Only successful endpoint responses count.
+  if (response && !(interactive && [401, 403].includes(response.status()))) await checkAccess(response, label)
+  const results = interactive ? await data : await Promise.race([
+    data,
+    page.waitForURL(url => url.origin === site && url.pathname === "/login", {
+      waitUntil: "commit", timeout: 0,
+    }).then(() => { throw new SessionRequired("Pirten " + label + "跳回了登录页，请重新验证账号") }),
+  ])
   return results.map((result, index) => {
     if (result.status === "fulfilled") return result.value
     // The two statistics are optional. Only identity and route failures
@@ -225,11 +237,17 @@ async function pageData(page, url, names, timeout) {
 }
 
 export async function loginKeys(page, login, expectedOwner) {
-  const [owner, items] = await pageData(page, site + "/usage", ["owner", "keys"], 30_000)
-  if (!owner) throw new TemporaryReadError("用量页未返回有效的账号信息")
-  if (expectedOwner && owner !== expectedOwner) throw new WebError("用量页与控制台的账号不一致，请重新网页登录")
-  if (!Array.isArray(items)) throw new TemporaryReadError("用量页未返回线路列表")
-  return login.routes ? { owner, routes: availableRoutes(items) } : { owner, key: selectKey(items, login) }
+  // Group metadata is optional. Some responses already include group names.
+  const timeout = login.interactive ? loginTimeout : 30_000
+  const groups = login.routes && field(page, "groups", timeout, login.interactive).catch(() => undefined)
+  const [owner, items] = await pageData(page, keysPage, ["owner", "keys"], timeout, login.interactive)
+  if (!owner) throw new TemporaryReadError("API 密钥页未返回有效的账号信息")
+  if (expectedOwner && owner !== expectedOwner) throw new WebError("API 密钥页与控制台的账号不一致，请重新网页登录")
+  if (!Array.isArray(items)) throw new TemporaryReadError("API 密钥页未返回线路列表")
+  if (!login.routes) return { owner, key: selectKey(items, login) }
+  const needsGroups = items.some(item => (item?.group_id ?? item?.group?.id) != null && !item.group?.name && !item.group_name)
+  const names = needsGroups ? await Promise.race([groups, delay(750)]) : undefined
+  return { owner, routes: availableRoutes(items, names) }
 }
 
 export async function collectDashboard(context, login) {
@@ -290,20 +308,21 @@ export async function openLogin(signal) {
   }
 }
 
-// Read only the usage page at sign-in. The card queries the dashboard after
-// the route has been selected, with its own timeout and error handling.
-async function readRoutes(directory, family, signal) {
+// A recovery login must read the result in the very same tab. Closing the
+// window and trying the background reader again could lose that session.
+async function readRoutes(directory, family, signal, interactive) {
   let context
   try {
-    context = await reopenProfile(() => launch(directory, true, signal, family), signal)
-    const page = await context.newPage()
-    return await loginKeys(page, { routes: true })
+    context = await reopenProfile(() => launch(directory, !interactive, signal, family), signal)
+    const page = context.pages()[0] ?? await context.newPage()
+    return await loginKeys(page, { routes: true, interactive })
   } catch (error) {
     signal?.throwIfAborted()
     if (error instanceof WebError) throw error
     if (error.code === "ERR_MODULE_NOT_FOUND" || error.code === "MODULE_NOT_FOUND") {
       throw new WebError("缺少浏览器组件 playwright-core，请重新安装 Magpie 的 Pirten 插件")
     }
+    if (interactive && context) throw new SessionRequired("验证窗口在读取线路前已关闭，请保持窗口打开直到出现线路选择")
     if (context) throw new TemporaryReadError("后台浏览器在读取 Pirten 线路时中断")
     if (error.name === "TimeoutError") throw new TemporaryReadError("启动 Pirten 后台浏览器超时")
     throw new TemporaryReadError("无法用刚才的专用配置启动后台浏览器，请确认专用窗口已全部关闭")
@@ -320,37 +339,34 @@ export async function readSystemAccount(signal, {
   if (!family) throw new WebError("系统默认浏览器登录支持 Chrome、Edge 或 Chromium，请检查系统 HTTPS 默认应用")
   const path = executable(family)
   const { profile, directory, discard } = await createProfile()
-  let showWindow = true
+  let interactive = false
   let autoRetry = true
   try {
+    progress?.("window")
+    try {
+      await open(path, directory, signal)
+    } catch (error) {
+      signal?.throwIfAborted()
+      throw new WebError(error.message === "浏览器登录窗口异常退出"
+        ? "Pirten 专用窗口异常退出，请重新打开登录窗口" : "无法启动 Pirten 专用登录窗口")
+    }
     while (true) {
       signal?.throwIfAborted()
-      if (showWindow) {
-        progress?.("window")
-        try {
-          await open(path, directory, signal)
-        } catch (error) {
-          signal?.throwIfAborted()
-          throw new WebError(error.message === "浏览器登录窗口异常退出"
-            ? "Pirten 专用窗口异常退出，请重新打开登录窗口" : "无法启动 Pirten 专用登录窗口")
-        }
-        showWindow = false
-      }
-      progress?.(autoRetry ? "reading" : "retrying")
+      progress?.(interactive ? "interactive" : autoRetry ? "reading" : "retrying")
       try {
-        const account = await readRoutes(directory, family, signal)
+        const account = await readRoutes(directory, family, signal, interactive)
         signal?.throwIfAborted()
         return { ...account, profile, family, discard }
       } catch (error) {
         signal?.throwIfAborted()
-        if (error instanceof TemporaryReadError && autoRetry) {
+        if (!interactive && error instanceof TemporaryReadError && autoRetry) {
           autoRetry = false
           await delay(600, undefined, { signal })
           continue
         }
-        showWindow = error instanceof SessionRequired
-        if (!recover || !(showWindow || error instanceof TemporaryReadError || error instanceof ProfileBusy)) throw error
-        await recover(error.message, showWindow)
+        if (!recover || !(error instanceof SessionRequired || error instanceof TemporaryReadError || error instanceof ProfileBusy)) throw error
+        interactive = interactive || error instanceof SessionRequired
+        await recover(error.message, interactive)
         autoRetry = true
       }
     }

@@ -17,11 +17,16 @@ const pending = [
   "<small>本次连接在 5 分钟内有效。系统浏览器会为此账号保存独立的登录状态。</small>",
 ].join("\n")
 const reading = '<h1>正在读取 Pirten 线路</h1><p role="status">专用窗口已关闭。正在核对账号和可用线路，请保留此页。</p>'
+const interactive = [
+  "<h1>在专用窗口完成验证</h1>",
+  "<p>请在 Pirten 官网完成登录和验证，进入左侧的 <strong>API 密钥</strong> 页面。</p>",
+  '<p role="status">请保持窗口打开。读取成功后窗口会自动关闭，请在此页选择线路。</p>',
+].join("\n")
 const retrying = '<h1>正在重试读取线路</h1><p role="status">上一次读取未完成，正在使用同一浏览器配置重试。</p>'
 
 function recoveryPage(retry) {
   const action = retry.showWindow ? "重新打开专用窗口" : "重试读取线路"
-  const tip = retry.showWindow ? "请在专用窗口完成网站验证，确认能打开使用记录后关闭该窗口。" : "可以在本次连接有效期内使用刚才的登录状态重试。"
+  const tip = retry.showWindow ? "请在重新打开的窗口登录并进入「API 密钥」。保持窗口打开，插件将在同一窗口读取线路。" : "可以在本次连接有效期内使用刚才的登录状态重试。"
   return [
     '<h1>线路读取未完成</h1>',
     '<p role="alert">' + escapeText(retry.message) + '</p>',
@@ -57,7 +62,7 @@ function reply(response, status, content) {
     "Referrer-Policy": "same-origin",
     "X-Content-Type-Options": "nosniff",
     "X-Frame-Options": "DENY",
-    ...([pending, reading, retrying].includes(content) ? { Refresh: "2" } : {}),
+    ...([pending, reading, retrying, interactive].includes(content) ? { Refresh: "2" } : {}),
     Connection: "close",
   })
   response.end(template.replace("<!-- content -->", () => content))
@@ -91,7 +96,7 @@ export async function startSystemLogin(signal, timeoutMs = 300_000, {
   let retry
 
   function progress(phase) {
-    status = { window: pending, reading, retrying }[phase] ?? pending
+    status = { window: pending, reading, retrying, interactive }[phase] ?? pending
   }
 
   function recover(message, showWindow) {
