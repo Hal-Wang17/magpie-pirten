@@ -16,12 +16,13 @@
     }
     h1 { margin: 0; font-size: clamp(21px, 5vw, 26px); letter-spacing: -.02em; line-height: 1.35; }
     p { margin: 12px 0 18px; color: #46586e; }
-    a { display: inline-block; color: #1755ba; font-weight: 600; text-underline-offset: 4px; }
-    form { margin-top: 28px; }
-    label { display: block; font-weight: 600; }
-    input, button { width: 100%; min-height: 48px; border-radius: 9px; font: inherit; }
-    input { margin: 7px 0 16px; border: 1px solid #97a5b6; padding: 9px 12px; }
-    button { border: 0; background: #184fb2; color: white; font-weight: 600; cursor: pointer; }
+    strong { color: #14243a; }
+    [role=status] { color: #174dac; }
+    form { display: grid; gap: 10px; margin-top: 24px; }
+    button {
+      min-height: 48px; border: 0; border-radius: 9px; padding: 10px 16px; overflow-wrap: anywhere;
+      font: inherit; font-weight: 600; color: white; background: #184fb2; cursor: pointer;
+    }
     button:hover { background: #103f93; }
     :focus-visible { outline: 3px solid #2075eb; outline-offset: 3px; }
     small { display: block; margin-top: 14px; color: #526175; font-size: 13px; }

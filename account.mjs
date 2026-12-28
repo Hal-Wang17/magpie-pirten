@@ -1,5 +1,5 @@
 import { openLogin, readDashboard, WebError } from "./browser.mjs"
-import { startSystemLogin, systemLogin } from "./system-login.mjs"
+import { startSystemLogin, systemAccount, systemLogin } from "./system-login.mjs"
 
 const site = "https://free.pirten.com"
 const dashboardActions = [
@@ -50,14 +50,6 @@ function message(error) {
   return "无法读取 Pirten 控制台，请检查浏览器和网络后重试"
 }
 
-const systemMethod = {
-  type: "oauth",
-  label: "系统默认浏览器登录（官网验证后粘贴 API Key）",
-  authorize(_values, { signal } = {}) {
-    return startSystemLogin(signal)
-  },
-}
-
 async function systemUsage(fetchImpl, key, signal) {
   const card = { plan: "Pirten · 当前 API Key", actions: dashboardActions }
   const unavailable = { ...card, windows: [row("用量", "暂时无法获取，请打开控制台查看")] }
@@ -88,15 +80,44 @@ async function systemUsage(fetchImpl, key, signal) {
   }
 }
 
-export function webAccount({ login = openLogin, dashboard = readDashboard, fetchImpl = globalThis.fetch } = {}) {
+export function webAccount({ login = openLogin, dashboard = readDashboard, systemReader, fetchImpl = globalThis.fetch } = {}) {
   const readings = new Map()
   const pending = new Map()
 
-  function remember(profile, owner, result) {
-    const card = usageCard(result)
+  function routeCard(card, routeName) {
+    if (!routeName) return card
+    return { ...card, plan: "Pirten · " + routeName + " · 账号统计", actions: dashboardActions }
+  }
+
+  function remember(profile, owner, result, routeName) {
+    const card = routeCard(usageCard(result), routeName)
     readings.delete(profile)
     if (result.quality && result.stats) readings.set(profile, { owner, card, time: Date.now() })
     return card
+  }
+
+  const systemMethod = {
+    type: "oauth",
+    label: "系统默认浏览器登录（官网账号、选择线路、账号统计）",
+    authorize(_values, { signal, account } = {}) {
+      return startSystemLogin(signal, undefined, {
+        read: systemReader,
+        owner: account?.metadata?.pirtenOwner,
+        routeId: account?.metadata?.pirtenRoute,
+        connect(result, route) {
+          const { profile, owner, family } = result
+          remember(profile, owner, result, route.name)
+          return {
+            type: "success", access: route.key, refresh: "",
+            accountId: "Pirten · " + route.name + " · " + owner.slice(0, 8) + "-" + route.id.slice(0, 8),
+            metadata: {
+              pirtenLogin: systemAccount, pirtenProfile: profile, pirtenOwner: owner, pirtenBrowser: family,
+              pirtenRoute: route.id, pirtenRouteName: route.name,
+            },
+          }
+        },
+      })
+    },
   }
 
   const method = {
@@ -143,20 +164,22 @@ export function webAccount({ login = openLogin, dashboard = readDashboard, fetch
     if (auth.metadata?.pirtenLogin === systemLogin) {
       return systemUsage(fetchImpl, auth.key ?? auth.access, signal)
     }
-    const { pirtenProfile: profile, pirtenOwner: owner } = auth.metadata ?? {}
+    const { pirtenProfile: profile, pirtenOwner: owner, pirtenBrowser: family, pirtenRouteName: routeName } = auth.metadata ?? {}
     if (!profile || !owner) {
-      return { plan: "Pirten API Key", windows: [row("质量与用量", "请使用浏览器网页登录查看")] }
+      return { plan: "Pirten API Key", windows: [row("质量与用量", "请使用系统默认浏览器登录或浏览器网页登录查看")] }
     }
     const cached = readings.get(profile)
     if (!asked && cached?.owner === owner && Date.now() - cached.time < 60_000) return cached.card
     const request = profile + ":" + owner
     if (pending.has(request)) return pending.get(request)
-    const task = dashboard({ profile, owner, signal })
-      .then(result => remember(profile, owner, result))
+    const task = dashboard({ profile, owner, family, signal })
+      .then(result => remember(profile, owner, result, routeName))
       .catch(error => {
         readings.delete(profile)
         // A lost website session says nothing about the model API key.
-        return { plan: "Pirten 开发者计划", signIn: "kept", windows: [row("质量与用量", message(error))] }
+        return routeCard({
+          plan: "Pirten 开发者计划", signIn: "kept", windows: [row("质量与用量", message(error))],
+        }, routeName)
       })
       .finally(() => pending.delete(request))
     pending.set(request, task)
@@ -166,15 +189,21 @@ export function webAccount({ login = openLogin, dashboard = readDashboard, fetch
   function same(a, b) {
     const first = a?.key ?? a?.access
     const second = b?.key ?? b?.access
-    if (first && first === second) return true
+    const route = a?.metadata?.pirtenRoute
+    const otherRoute = b?.metadata?.pirtenRoute
     const owner = a?.metadata?.pirtenOwner
-    if (owner && b?.metadata?.pirtenOwner) return owner === b.metadata.pirtenOwner
+    const otherOwner = b?.metadata?.pirtenOwner
+    if (owner && otherOwner && owner !== otherOwner) return false
+    if (route && otherRoute) return Boolean(owner && owner === otherOwner && route === otherRoute)
+    if (first && first === second) return true
+    if (route || otherRoute) return false
+    if (owner && otherOwner) return true
     return undefined
   }
 
   async function action(getAuth, _provider, { id }) {
     const auth = await getAuth()
-    if (auth?.metadata?.pirtenLogin !== systemLogin || !dashboardActions.some(item => item.id === id)) {
+    if (![systemLogin, systemAccount].includes(auth?.metadata?.pirtenLogin) || !dashboardActions.some(item => item.id === id)) {
       throw new WebError("当前账号不支持此操作")
     }
     return { url: site + "/" + id }

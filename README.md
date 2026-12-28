@@ -24,18 +24,24 @@ magpie codex pirten/gpt-6.3-astra
 magpie plugin login pirten 3
 ```
 
-1. Magpie 用系统默认浏览器打开本机连接页。点击 **打开 Pirten 官网的 API 密钥页**，在新标签页沿用常用浏览器的登录状态。若出现 Cloudflare 验证，请在官网手动完成。首次使用请先按官网提示签约。[API 密钥](https://free.pirten.com/keys)
-2. 复制一把可用的 API Key，回到 **连接 Pirten 到 Magpie** 页面，粘贴到遮罩输入框并点击 **连接到 Magpie**。插件本地校验密钥格式，实际权限由 Pirten 验证。连接页只在本机 `127.0.0.1` 的随机端口监听，提交成功、取消或等待 5 分钟后关闭。官网登录状态保留在浏览器中，Magpie 保存所选 API Key。
-3. 打开账号卡片。插件通过 `GET /v1/usage` 查询当前密钥的今日和累计请求、消费、Token 及平均响应。可用字段以网关返回为准。用量接口不可用时，点击 **打开控制台**。通过率、合格 / 已判会话和并发上限可点击 **查看会话质量** 在官网查看。请在浏览器中确认当前登录的账号。[质量统计](https://free.pirten.com/quality)
+1. 保留本机的 **连接 Pirten 到 Magpie** 页面。插件会用系统默认的 Chrome、Edge 或 Chromium 打开专用窗口。请在 `free.pirten.com` 输入账号密码，并按官网提示完成 Cloudflare 验证。
+2. 进入 Pirten 控制台后，**关闭专用窗口**，回到本机连接页。插件会打开同一专用配置，核对账号，读取官网用量页提供的可用线路和已有 API Key。
+3. 点击要接入的线路。Magpie 保存所选线路的 API Key，连接页只提交一次性的选项编号。整个登录过程限时 5 分钟。
 
-如果命令行环境设置了 `BROWSER`，Magpie 会优先使用该设置。也可用 `magpie plugin login pirten 3 --no-open` 获取本机连接页链接并在同一台设备上打开。
+每次登录绑定一条线路。添加其他线路时，在 Magpie 中新增账号并再次选择第 3 项。已绑定线路重新登录时，插件会核对原账号和原线路。线路按官网分组 ID 区分，同组多把密钥共用一张线路卡片。缺少分组 ID 时按密钥记录分别识别。
+
+请先在官网签约并创建所需线路的密钥。插件仅列出用量页返回的完整可用密钥，过滤已停用、已过期、额度耗尽或已遮蔽的条目。[Pirten 密钥管理](https://free.pirten.com/keys)
+
+**从 v0.7.0 升级**时，原先手填密钥的第 3 项账号仍可通过 `GET /v1/usage` 查询密钥用量。要查看账号质量和并发，请在更新插件后用第 3 项完成一次官网登录，并选择原密钥所在的线路。
+
+连接页使用本机 `127.0.0.1` 的随机端口。环境变量 `BROWSER` 仅影响 Magpie 打开本机连接页的程序。也可运行 `magpie plugin login pirten 3 --no-open`，在同一台设备上手动打开链接。官网专用窗口使用系统 HTTPS 默认应用，支持标准安装位置的 Chrome、Edge 和 Chromium。
 
 ### 其他登录方式与账号统计
 
 - **API Key 登录（第 1 项）**。直接输入已有密钥，适用于只需使用模型的场景。
 - **浏览器网页登录（第 2 项）**。插件通过 Playwright 打开独立的 Chrome 或 Edge 窗口。请在五分钟内登录 Pirten 并进入控制台。只有一把可用密钥时可以留空名称，有多把时请填写官网的密钥名称。若遇到反复验证，可选择第 3 项。[Cloudflare 的浏览器支持说明](https://developers.cloudflare.com/cloudflare-challenges/reference/supported-browsers/)
 
-第 2 项支持在账号卡片显示完整的七项官网统计，也可执行 `magpie quota pirten --json` 查看。[Pirten 控制台](https://free.pirten.com/dashboard)
+第 2、3 项都可在账号卡片或 `magpie quota pirten --json` 中查看七项统计。同一个 Pirten 账号的多条线路展示相同的账号汇总，合计用量时只计算一次。[Pirten 控制台](https://free.pirten.com/dashboard)
 
 | 卡片字段 | 数据口径 |
 | --- | --- |
@@ -44,13 +50,15 @@ magpie plugin login pirten 3
 | 请求、消费、Token | 今日和累计值，金额按官网统计口径以美元显示，本站免费使用 |
 | 平均响应 | 控制台给出的平均耗时，单位为毫秒 |
 
-使用第 2 项登录后，Magpie 请求刷新时，插件在后台用同一浏览器配置打开控制台并核对账号。自动刷新可复用 60 秒内的完整读数。手动刷新会重新查询。网站登录过期时卡片提示重新登录，模型请求使用单独的 API Key。浏览器安装在其他位置时，可设置 `PIRTEN_BROWSER` 指向程序的绝对路径。
+网页登录后，浏览器把 Cookie 等登录状态保存在 Magpie 配置目录下的 `pirten-browser/<随机目录>`，每次登录使用独立配置。请在官网专用窗口输入密码。Magpie 账号保存所选 API Key、浏览器配置标识、账号摘要及线路信息。模型请求只使用所选 API Key。
 
-每次使用第 2 项登录都会创建专用浏览器配置，保存于 Magpie 配置目录下的 `pirten-browser/<随机目录>`。Magpie 账号保存所选 API Key、浏览器目录标识和账号 ID 摘要。移除 Magpie 账号后专用浏览器配置可能仍在本机。若要清除所有网页登录资料，退出 Magpie 后可删除 `pirten-browser`，之后各账号都需要重新网页登录才能加载统计。
+刷新卡片时，插件用 Playwright 在后台打开同一配置，核对官网账号并读取统计。自动刷新可复用 60 秒内的完整数据，手动刷新会重新查询。网站登录过期或需要再次验证时，请用同一账号重新登录。第 2 项可用 `PIRTEN_BROWSER` 指定浏览器的绝对路径。
+
+移除 Magpie 账号后，专用浏览器配置可能仍在本机。若要清除全部 Pirten 网页登录状态，退出 Magpie 和专用窗口后删除 `pirten-browser` 目录。之后各账号需要重新网页登录才能刷新统计。
 
 ## 在 Codex 桌面端交接
 
-使用桌面交接时，请使用 **Magpie 的 `magpie-pirten` v0.7.0 和 Codex 的 `pirten-handoff` v0.6.0**。已安装桌面交接插件 v0.6.0 时，只需更新 Magpie 供应商插件。选择 `pirten/gpt-6.3-astra` 开始聊天。达到 **80 次成功生成** 或 **最近一次输入 200,000 tokens** 时，先满足的条件触发交接。
+使用桌面交接时，请使用 **Magpie 的 `magpie-pirten` v0.8.0 和 Codex 的 `pirten-handoff` v0.6.0**。已安装桌面交接插件 v0.6.0 时，只需更新 Magpie 供应商插件。选择 `pirten/gpt-6.3-astra` 开始聊天。达到 **80 次成功生成** 或 **最近一次输入 200,000 tokens** 时，先满足的条件触发交接。
 
 准备 Node.js 22 或更高版本，以及支持 `PostModelRequest` 的 Codex 版本。原聊天换窗还需要内置的 `new_context` 工具。在与桌面端共用配置目录的终端运行以下命令。
 
@@ -122,7 +130,7 @@ Pirten 建议每段至少有 2 轮真实用户交流和 15 轮助手操作，包
 准备 Node.js 22 或更高版本和可从终端调用的 `codex`。在目标项目的根目录运行下列命令，将引号中的任务替换成自己的编程任务。
 
 ```sh
-npx --yes --package="https://github.com/Hal-Wang17/magpie-pirten/releases/download/v0.7.0/magpie-pirten-0.7.0.tgz" pirten-codex "修复当前项目中失败的测试，运行测试并汇报结果"
+npx --yes --package="https://github.com/Hal-Wang17/magpie-pirten/releases/download/v0.8.0/magpie-pirten-0.8.0.tgz" pirten-codex "修复当前项目中失败的测试，运行测试并汇报结果"
 ```
 
 `npx` 从 GitHub Release 获取指定版本的启动器。升级时请同时更新 Magpie 中的 Pirten 插件和上述命令的版本。启动器管理从这条命令开始的任务。
@@ -166,7 +174,7 @@ Pirten 曾对压缩请求返回 HTTP 400，提示“本站不支持上下文压�
 
 在源码目录运行 `npm test`。测试覆盖账号登录、统计格式、账号隔离、开关优先级、请求转发、压缩请求识别、计数边界、文件校验、并发回调、自动续接与验收去重。
 
-系统默认浏览器登录通过隔离的 Magpie 和真实 Chrome 验证，覆盖本机表单、官网新标签页、无效输入重试、自动回调、账号保存、用量和卡片按钮。测试使用模拟官网、随机测试值和模拟网关。独立浏览器登录使用真实 Chrome 配合模拟官网响应在 Node.js 和 Magpie 的 Bun 环境验证。线上核对范围为官网入口和控制台字段。真实账号的 Cloudflare 验证和 Pirten 的密钥用量接口仍待实际使用验证。
+Windows 上使用隔离的 Magpie、真实 Chrome 及模拟站点验证了两条同名线路的选择、卡片保存和重新启动后的七项统计刷新。另用本机模拟站点验证了 Chrome 对持久 Cookie 的保存和复用。官网侧已核对登录入口和控制台字段。真实账号的 Cloudflare 验证、可用线路列表以及登录状态有效期仍待线上验证。
 
 Windows 上的 Codex 桌面端自带 app-server `0.180.0-alpha.5.1` 配合本机模拟 Responses 服务及 Magpie 供应商插件代码，验证了第 80 次生成、200,000 输入 tokens 两个触发点。测试程序按钩子给出的标记和五节要求生成交接文件，检查了两次连续换窗、默认暂停、全自动续接、待确认问题、临界点完成和验收中使用工具的请求序列。真实 Pirten 测试来自此前临时 20,000 tokens 换窗实验。桌面插件自动指令的线上判卷结果尚未验证。
 

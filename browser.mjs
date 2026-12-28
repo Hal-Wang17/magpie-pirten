@@ -3,10 +3,12 @@ import { existsSync } from "node:fs"
 import { lstat, mkdir, rm } from "node:fs/promises"
 import { homedir } from "node:os"
 import { dirname, isAbsolute, join } from "node:path"
+import { setTimeout as delay } from "node:timers/promises"
+import { detectDefaultBrowser, launchNativeWindow } from "./native-window.mjs"
 
 const site = "https://free.pirten.com"
 const dashboard = site + "/dashboard"
-const expired = "网页登录已失效，请在 Magpie 中重新选择浏览器网页登录"
+const expired = "网页登录已失效，请在 Magpie 中重新登录 Pirten 账号"
 const loginTimeout = 5 * 60_000
 const paths = {
   owner: "/api/v1/auth/me",
@@ -16,34 +18,68 @@ const paths = {
 }
 
 export class WebError extends Error {}
+class ProfileBusy extends WebError {}
 
-function executable() {
+function executable(family) {
   const env = process.env
-  const choices = [env.PIRTEN_BROWSER, env.MAGPIE_BROWSER_PATH]
+  const choices = family ? [] : [env.PIRTEN_BROWSER, env.MAGPIE_BROWSER_PATH]
+  function add(browser, ...locations) {
+    if (!family || family === browser) choices.push(...locations)
+  }
   if (process.platform === "win32") {
     for (const root of [env.PROGRAMFILES, env["PROGRAMFILES(X86)"], env.LOCALAPPDATA]) {
-      if (root) choices.push(join(root, "Google/Chrome/Application/chrome.exe"), join(root, "Microsoft/Edge/Application/msedge.exe"))
+      if (!root) continue
+      add("chrome", join(root, "Google/Chrome/Application/chrome.exe"))
+      add("edge", join(root, "Microsoft/Edge/Application/msedge.exe"))
+      add("chromium", join(root, "Chromium/Application/chrome.exe"))
     }
   } else if (process.platform === "darwin") {
-    choices.push("/Applications/Google Chrome.app/Contents/MacOS/Google Chrome", "/Applications/Microsoft Edge.app/Contents/MacOS/Microsoft Edge")
+    add("chrome", "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome")
+    add("edge", "/Applications/Microsoft Edge.app/Contents/MacOS/Microsoft Edge")
+    add("chromium", "/Applications/Chromium.app/Contents/MacOS/Chromium")
   } else {
-    choices.push("/usr/bin/google-chrome", "/usr/bin/google-chrome-stable", "/usr/bin/chromium", "/usr/bin/chromium-browser", "/usr/bin/microsoft-edge")
+    add("chrome", "/usr/bin/google-chrome", "/usr/bin/google-chrome-stable")
+    add("chromium", "/usr/bin/chromium", "/usr/bin/chromium-browser")
+    add("edge", "/usr/bin/microsoft-edge", "/usr/bin/microsoft-edge-stable")
   }
   const path = choices.find(candidate => candidate && isAbsolute(candidate) && existsSync(candidate))
+  if (!path && family) throw new WebError("找不到系统默认浏览器的安装位置，请使用标准安装的 Chrome、Edge 或 Chromium")
   if (!path) throw new WebError("需要 Chrome 或 Edge，亦可设置 PIRTEN_BROWSER 指向浏览器程序")
   return path
 }
 
 function profilePath(id) {
   if (!/^[a-f0-9]{8}-(?:[a-f0-9]{4}-){3}[a-f0-9]{12}$/.test(id)) throw new WebError(expired)
-  return join(process.env.XDG_CONFIG_HOME || join(homedir(), ".config"), "magpie", "pirten-browser", id)
+  const root = process.env.XDG_CONFIG_HOME || join(homedir(), ".config")
+  if (!isAbsolute(root)) throw new WebError("请将 XDG_CONFIG_HOME 设置为绝对路径后重新登录")
+  return join(root, "magpie", "pirten-browser", id)
 }
 
-async function launch(directory, headless, signal) {
+// Chromium may still hold its profile lock just after the login window exits.
+// Only retry opening the profile, before any page has been requested.
+export async function reopenProfile(open, signal) {
+  const waits = [150, 350, 750]
+  for (let attempt = 0; ; attempt++) {
+    signal?.throwIfAborted()
+    try {
+      return await open()
+    } catch (error) {
+      const message = error?.message ?? ""
+      if (!message.includes("Failed to create a ProcessSingleton for your profile directory.") &&
+          !message.includes("Opening in existing browser session.")) throw error
+      if (attempt === waits.length) {
+        throw new ProfileBusy("专用浏览器配置仍在使用，请关闭所有 Pirten 专用窗口后重试")
+      }
+      await delay(waits[attempt], undefined, { signal })
+    }
+  }
+}
+
+async function launch(directory, headless, signal, family) {
   signal?.throwIfAborted()
   const { chromium } = await import("playwright-core")
   const context = await chromium.launchPersistentContext(directory, {
-    executablePath: executable(), headless, chromiumSandbox: true, timeout: 12_000,
+    executablePath: executable(family), headless, chromiumSandbox: true, timeout: 12_000,
     acceptDownloads: false, handleSIGINT: false, handleSIGTERM: false, handleSIGHUP: false,
   })
   const abort = () => context.close().catch(() => {})
@@ -76,13 +112,18 @@ async function field(page, name) {
   if (value && typeof value === "object" && !Array.isArray(value)) return value
 }
 
-export function selectKey(items, { keyName, previousKey } = {}) {
-  const usable = (Array.isArray(items) ? items : []).filter(item => {
+function usableKeys(items) {
+  return (Array.isArray(items) ? items : []).filter(item => {
     if (item?.status !== "active" || typeof item.key !== "string" || !/^[!-~]+$/.test(item.key)) return false
     if (item.key.includes("*") || item.key.includes("...")) return false
+    if (item.group?.status && item.group.status !== "active") return false
     if (item.quota > 0 && item.quota_used >= item.quota) return false
     return !item.expires_at || Date.parse(item.expires_at) > Date.now()
   })
+}
+
+export function selectKey(items, { keyName, previousKey } = {}) {
+  const usable = usableKeys(items)
   if (keyName) {
     const matches = usable.filter(item => item.name === keyName)
     if (matches.length === 1) return matches[0].key
@@ -94,13 +135,45 @@ export function selectKey(items, { keyName, previousKey } = {}) {
   throw new WebError("控制台未返回可用的完整 API Key，请先在 Pirten 官网签约并准备密钥，或使用 API Key 登录")
 }
 
-async function loginKey(page, login, owner) {
+function displayName(value, keys) {
+  if (typeof value !== "string" || keys.some(key => value.includes(key))) return ""
+  if (/[A-Za-z0-9_-]{24,}|@|[\u0000-\u001f\u202a-\u202e\u2066-\u2069]/u.test(value)) return ""
+  return value.trim().slice(0, 60)
+}
+
+function stableId(value) {
+  if (Number.isSafeInteger(value)) return String(value)
+  if (typeof value === "string") return value.trim()
+  return ""
+}
+
+// Group names can change or repeat. Without a group ID, identify the entry
+// by its key record rather than guessing a group from its display name.
+export function availableRoutes(items) {
+  const usable = usableKeys(items)
+  if (!usable.length) throw new WebError("请在 Pirten 官网签约并确认账号有可用的完整 API Key，再重新登录")
+  const keys = items.map(item => item?.key).filter(key => typeof key === "string" && key)
+  return usable.map((item, index) => {
+    const group = stableId(item.group?.id) || stableId(item.group_id)
+    const groupName = displayName(item.group?.name ?? item.group_name, keys)
+    const keyName = displayName(item.name, keys)
+    const groupNumber = /^\d{1,12}$/.test(group) && !keys.includes(group) ? group : ""
+    const line = groupName || (groupNumber && "分组 " + groupNumber)
+    const identity = group ? ["group", group] : ["key", stableId(item.id) || item.key]
+    const id = createHash("sha256").update(JSON.stringify(identity)).digest("hex")
+    const name = line || keyName || "线路 " + (index + 1)
+    const label = line && keyName && line !== keyName ? line + " · " + keyName : name
+    return { id, name, label, key: item.key }
+  })
+}
+
+async function loginKeys(page, login, owner) {
   // The API key selector is on the usage page. Card refreshes never open it.
   const account = field(page, "owner").catch(() => null)
   const items = field(page, "keys").catch(() => null)
   await page.goto(site + "/usage", { waitUntil: "domcontentloaded", timeout: 12_000 })
   if (await account !== owner) throw new WebError("用量页与控制台的账号不一致，请重新网页登录")
-  return selectKey(await items, login)
+  return login.routes ? { routes: availableRoutes(await items) } : { key: selectKey(await items, login) }
 }
 
 export async function collectDashboard(context, login) {
@@ -116,22 +189,28 @@ export async function collectDashboard(context, login) {
     throw new WebError("未能核对 Pirten 账号，请刷新或重新网页登录")
   }
   if (!stats && !quality) throw new WebError("Pirten 控制台暂时未返回统计，请稍后刷新")
-  const key = login && await loginKey(page, login, owner)
-  return { owner, quality, stats, key }
+  const keys = login && await loginKeys(page, login, owner)
+  return { owner, quality, stats, ...keys }
 }
 
-export async function openLogin(signal) {
+async function createProfile() {
   const profile = randomUUID()
   const directory = profilePath(profile)
   await mkdir(dirname(directory), { recursive: true, mode: 0o700 })
   await mkdir(directory, { mode: 0o700 })
+  const discard = () => rm(directory, { recursive: true, force: true, maxRetries: 3 }).catch(() => {})
+  return { profile, directory, discard }
+}
+
+export async function openLogin(signal) {
+  const { profile, directory, discard } = await createProfile()
   let context
   let timer
   let accepted = false
   async function close() {
     clearTimeout(timer)
     await context?.close().catch(() => {})
-    if (!accepted) await rm(directory, { recursive: true, force: true, maxRetries: 3 }).catch(() => {})
+    if (!accepted) await discard()
   }
   try {
     context = await launch(directory, false, signal)
@@ -163,10 +242,36 @@ export async function openLogin(signal) {
   }
 }
 
-export async function readDashboard({ profile, owner, signal }) {
+// The browser owns the entire interactive session. Only after the user has
+// closed its dedicated window can the dashboard reader open that profile.
+export async function readSystemAccount(signal, { detect = detectDefaultBrowser, open = launchNativeWindow } = {}) {
+  signal?.throwIfAborted()
+  const family = await detect()
+  if (!family) throw new WebError("系统默认浏览器登录支持 Chrome、Edge 或 Chromium，请检查系统 HTTPS 默认应用")
+  const path = executable(family)
+  const { profile, directory, discard } = await createProfile()
+  try {
+    await open(path, directory, signal)
+    signal?.throwIfAborted()
+    const context = await reopenProfile(() => launch(directory, true, signal, family), signal)
+    try {
+      const account = await collectDashboard(context, { routes: true })
+      signal?.throwIfAborted()
+      return { ...account, profile, family, discard }
+    } finally {
+      await context.close().catch(() => {})
+    }
+  } catch (error) {
+    // A browser still using this directory owns its files until it exits.
+    if (!(error instanceof ProfileBusy)) await discard()
+    throw error
+  }
+}
+
+export async function readDashboard({ profile, owner, signal, family }) {
   const directory = profilePath(profile)
   if (!(await lstat(directory).catch(() => null))?.isDirectory()) throw new WebError(expired)
-  const context = await launch(directory, true, signal)
+  const context = await reopenProfile(() => launch(directory, true, signal, family), signal)
   try {
     const result = await collectDashboard(context)
     if (result.owner !== owner) throw new WebError("浏览器账号与当前账号不一致，请重新网页登录")
