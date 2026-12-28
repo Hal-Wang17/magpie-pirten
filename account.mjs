@@ -106,7 +106,7 @@ export function webAccount({ login = openLogin, dashboard = readDashboard, syste
         routeId: account?.metadata?.pirtenRoute,
         connect(result, route) {
           const { profile, owner, family } = result
-          remember(profile, owner, result, route.name)
+          if (result.quality && result.stats) remember(profile, owner, result, route.name)
           return {
             type: "success", access: route.key, refresh: "",
             accountId: "Pirten · " + route.name + " · " + owner.slice(0, 8) + "-" + route.id.slice(0, 8),

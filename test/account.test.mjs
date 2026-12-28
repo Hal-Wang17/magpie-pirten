@@ -2,7 +2,7 @@ import assert from "node:assert/strict"
 import { randomUUID } from "node:crypto"
 import test from "node:test"
 import { usageCard, webAccount } from "../account.mjs"
-import { availableRoutes, collectDashboard, selectKey, WebError } from "../browser.mjs"
+import { availableRoutes, collectDashboard, loginKeys, selectKey, WebError } from "../browser.mjs"
 import { startSystemLogin } from "../system-login.mjs"
 import plugin from "../index.mjs"
 
@@ -205,6 +205,53 @@ test("取消登录后到达的账号结果被释放，底层异常正文不会�
   assert.ok(!(await (await fetch(next.url)).text()).includes(privateText))
 })
 
+test("连接页允许在原登录中重试，同一按钮只能使用一次", async t => {
+  const next = Promise.withResolvers()
+  const data = fixture()
+  const web = webAccount({ systemReader: async (_signal, { progress, recover }) => {
+    progress("reading")
+    await next.promise
+    await recover("打开用量页超时", false)
+    await recover("需要网站验证", true)
+    return data
+  } })
+  const start = await web.systemMethod.authorize({}, { signal: t.signal })
+  const current = async () => (await fetch(start.url)).text()
+  assert.match(await current(), /正在读取 Pirten 线路/)
+  next.resolve()
+  const retryPage = await current()
+  assert.match(retryPage, /重试读取线路/)
+  const token = html => html.match(/name="retry" value="([a-f0-9-]{36})"/)[1]
+  const retry = { retry: token(retryPage) }
+  assert.equal((await submit(start, retry, "https://example.org")).status, 403)
+  assert.equal((await submit(start, retry)).status, 200)
+  const verifyPage = await current()
+  assert.match(verifyPage, /重新打开专用窗口/)
+  assert.equal((await submit(start, retry)).status, 400)
+  const result = await submit(start, { retry: token(verifyPage) })
+  const choices = await result.text()
+  assert.match(choices, /选择 Pirten 线路/)
+  const choice = choices.match(/name="route" value="([a-f0-9-]{36})"/)[1]
+  await submit(start, choice)
+  assert.equal((await start.callback()).access, data.routes[0].key)
+})
+
+test("取消等待中的重试会释放后台任务和本机监听", { timeout: 2000 }, async () => {
+  const stopped = Promise.withResolvers()
+  const controller = new AbortController()
+  const web = webAccount({ systemReader: async (signal, { recover }) => {
+    await recover("用量页需要验证", true)
+    stopped.resolve(signal.aborted)
+    signal.throwIfAborted()
+  } })
+  const start = await web.systemMethod.authorize({}, { signal: controller.signal })
+  assert.match(await (await fetch(start.url)).text(), /重新打开专用窗口/)
+  controller.abort()
+  assert.match((await start.callback()).error, /取消/)
+  assert.equal(await stopped.promise, true)
+  await assert.rejects(fetch(start.url))
+})
+
 test("登录取消和等待超时清理监听，两个并行登录互不影响", async t => {
   const { systemMethod } = webAccount()
   const cancelled = { signal: AbortSignal.abort() }
@@ -405,6 +452,62 @@ test("控制台仅读取同源成功的统计响应，登录期间才进入用�
     if (new URL(url).pathname === "/usage") responses[0][1].data.id = 44
   }
   await assert.rejects(collectDashboard(browser, {}), /账号不一致/)
+})
+
+test("系统浏览器关闭后直接从用量页读取线路，仪表盘超时独立于登录", async () => {
+  const key = randomUUID()
+  const owner = { data: { id: 42 } }
+  const items = { data: { items: [{ key, status: "active", group_id: 12 }] } }
+  const page = {
+    async goto(url, options) {
+      assert.equal(url, "https://free.pirten.com/usage")
+      assert.equal(options.waitUntil, "commit")
+      assert.equal(options.timeout, 30_000)
+    },
+    waitForURL: () => new Promise(() => {}),
+    async waitForResponse(matches, options) {
+      assert.equal(options.timeout, 30_000)
+      for (const [path, body] of [["/api/v1/auth/me", owner], ["/api/v1/keys", items]]) {
+        const response = {
+          url: () => "https://free.pirten.com" + path, request: () => ({ method: () => "GET" }),
+          ok: () => true, json: async () => body,
+        }
+        assert.equal(matches({ ...response, ok: () => false, status: () => 401 }), false)
+        if (matches(response)) return response
+      }
+      assert.fail("登录只用账号和线路接口")
+    },
+  }
+  const data = await loginKeys(page, { routes: true })
+  assert.equal(data.routes[0].key, key)
+  assert.ok(data.owner)
+  await assert.rejects(loginKeys(page, { routes: true }, randomUUID()), /账号不一致/)
+  const web = webAccount({ dashboard: async () => { throw new WebError("仪表盘超时") } })
+  const card = await web.usage(() => ({ access: key, metadata: { pirtenProfile: randomUUID(), pirtenOwner: data.owner } }))
+  assert.equal(card.signIn, "kept")
+  assert.match(card.windows[0].display, /仪表盘超时/)
+})
+
+test("用量页及线路接口要求验证时，提示具体阶段并隐藏底层错误正文", async () => {
+  const challenge = {
+    headerValue: async name => name === "cf-mitigated" ? "challenge" : null,
+    status: () => 403, ok: () => false, request: () => ({ method: () => "GET" }),
+    url: () => "https://free.pirten.com/api/v1/keys",
+  }
+  const page = {
+    goto: async () => challenge,
+    waitForURL: () => new Promise(() => {}),
+    async waitForResponse(matches) {
+      if (matches(challenge)) return challenge
+      return { ok: () => true, json: async () => ({ data: { id: 5 } }) }
+    },
+  }
+  await assert.rejects(loginKeys(page, { routes: true }), /用量页.*Cloudflare/)
+  page.goto = async () => undefined
+  await assert.rejects(loginKeys(page, { routes: true }), /线路接口.*Cloudflare/)
+  const privateText = randomUUID()
+  page.goto = async () => { throw Object.assign(new Error(privateText), { name: "TimeoutError" }) }
+  await assert.rejects(loginKeys(page, { routes: true }), error => error.message.includes("用量页超时") && !error.message.includes(privateText))
 })
 
 test("控制台跳转登录页时及时提示重新登录", async () => {

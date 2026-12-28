@@ -16,6 +16,19 @@ const pending = [
   "<p role=\"status\">正在等待登录，随后会在这里显示可用线路…</p>",
   "<small>本次连接在 5 分钟内有效。系统浏览器会为此账号保存独立的登录状态。</small>",
 ].join("\n")
+const reading = '<h1>正在读取 Pirten 线路</h1><p role="status">专用窗口已关闭。正在核对账号和可用线路，请保留此页。</p>'
+const retrying = '<h1>正在重试读取线路</h1><p role="status">上一次读取未完成，正在使用同一浏览器配置重试。</p>'
+
+function recoveryPage(retry) {
+  const action = retry.showWindow ? "重新打开专用窗口" : "重试读取线路"
+  const tip = retry.showWindow ? "请在专用窗口完成网站验证，确认能打开使用记录后关闭该窗口。" : "可以在本次连接有效期内使用刚才的登录状态重试。"
+  return [
+    '<h1>线路读取未完成</h1>',
+    '<p role="alert">' + escapeText(retry.message) + '</p>',
+    '<p>' + tip + '</p>',
+    '<form method="post"><button type="submit" name="retry" value="' + retry.value + '">' + action + '</button></form>',
+  ].join("\n")
+}
 
 function escapeText(text) {
   return text.replaceAll("&", "&amp;").replaceAll("<", "&lt;").replaceAll(">", "&gt;")
@@ -44,13 +57,13 @@ function reply(response, status, content) {
     "Referrer-Policy": "same-origin",
     "X-Content-Type-Options": "nosniff",
     "X-Frame-Options": "DENY",
-    ...(content === pending ? { Refresh: "2" } : {}),
+    ...([pending, reading, retrying].includes(content) ? { Refresh: "2" } : {}),
     Connection: "close",
   })
   response.end(template.replace("<!-- content -->", () => content))
 }
 
-async function selection(request, choices) {
+async function selection(request) {
   const type = request.headers["content-type"]?.split(";", 1)[0]
   const size = Number(request.headers["content-length"])
   if (type !== "application/x-www-form-urlencoded" || !Number.isSafeInteger(size) || size > 128) return
@@ -58,7 +71,7 @@ async function selection(request, choices) {
   for await (const chunk of request) body += chunk
   const params = new URLSearchParams(body)
   if (params.size !== 1) return
-  return choices.find(choice => choice.value === params.get("route"))
+  return params
 }
 
 export async function startSystemLogin(signal, timeoutMs = 300_000, {
@@ -74,10 +87,23 @@ export async function startSystemLogin(signal, timeoutMs = 300_000, {
   let account
   let failure
   let choices = []
+  let status = pending
+  let retry
+
+  function progress(phase) {
+    status = { window: pending, reading, retrying }[phase] ?? pending
+  }
+
+  function recover(message, showWindow) {
+    controller.signal.throwIfAborted()
+    const { promise, resolve } = Promise.withResolvers()
+    retry = { message, showWindow, resolve, value: randomUUID() }
+    return promise
+  }
 
   async function load() {
     try {
-      const current = await read(controller.signal)
+      const current = await read(controller.signal, { progress, recover })
       if (done) return await current.discard()
       account = current
       if (owner && owner !== account.owner) throw new WebError("与原 Pirten 账号不一致，请使用原账号重新登录")
@@ -86,7 +112,7 @@ export async function startSystemLogin(signal, timeoutMs = 300_000, {
       choices = routes.map(route => ({ label: route.label, value: randomUUID(), route }))
     } catch (error) {
       if (done) return
-      failure = error instanceof WebError ? error.message : "未能读取 Pirten 控制台，请完成官网登录并关闭专用窗口后重试"
+      failure = error instanceof WebError ? error.message : "连接 Pirten 时出错，请在 Magpie 中重新发起登录"
       settle({ type: "failed", error: failure })
     }
   }
@@ -103,12 +129,22 @@ export async function startSystemLogin(signal, timeoutMs = 300_000, {
           started = true
           void load()
         }
-        return reply(response, 200, choices.length ? picker(choices) : pending)
+        if (retry) return reply(response, 200, recoveryPage(retry))
+        return reply(response, 200, choices.length ? picker(choices) : status)
       }
       if (request.method !== "POST" || request.headers.origin !== address.origin) {
         return reply(response, 403, "请从本机连接页选择线路。")
       }
-      const choice = await selection(request, choices)
+      const params = await selection(request)
+      if (!done && retry && params?.get("retry") === retry.value) {
+        const resume = retry.resolve
+        retry = undefined
+        response.writeHead(303, { Location: address.pathname, "Cache-Control": "no-store", Connection: "close" })
+        response.end()
+        resume()
+        return
+      }
+      const choice = choices.find(choice => choice.value === params?.get("route"))
       if (!choice || done) return reply(response, 400, "请返回连接页重新选择线路。")
       const saved = connect(account, choice.route)
       reply(response, 200, "<h1>已选择线路</h1><p>请返回 Magpie 查看登录结果。现在可以关闭此页。</p>")
@@ -131,6 +167,8 @@ export async function startSystemLogin(signal, timeoutMs = 300_000, {
       server.close()
     }
     controller.abort()
+    retry?.resolve()
+    retry = undefined
     if (value.type !== "success") void account?.discard()
     account = undefined
     choices = []

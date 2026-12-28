@@ -19,6 +19,8 @@ const paths = {
 
 export class WebError extends Error {}
 class ProfileBusy extends WebError {}
+class TemporaryReadError extends WebError {}
+class SessionRequired extends WebError {}
 
 function executable(family) {
   const env = process.env
@@ -79,7 +81,7 @@ async function launch(directory, headless, signal, family) {
   signal?.throwIfAborted()
   const { chromium } = await import("playwright-core")
   const context = await chromium.launchPersistentContext(directory, {
-    executablePath: executable(family), headless, chromiumSandbox: true, timeout: 12_000,
+    executablePath: executable(family), headless, chromiumSandbox: true, timeout: 20_000,
     acceptDownloads: false, handleSIGINT: false, handleSIGTERM: false, handleSIGHUP: false,
   })
   const abort = () => context.close().catch(() => {})
@@ -97,10 +99,35 @@ function matches(response, path) {
   return url.origin === site && url.pathname === path && response.request().method() === "GET"
 }
 
-// Read only successful first-party responses. The website handles its own
-// sign-in and renewal, including a retry after an expired access token.
-async function field(page, name) {
-  const response = await page.waitForResponse(r => matches(r, paths[name]) && r.ok(), { timeout: 12_000 })
+async function checkAccess(response, label) {
+  if (await response.headerValue("cf-mitigated") === "challenge") {
+    throw new SessionRequired("Pirten " + label + "需要再次完成 Cloudflare 验证")
+  }
+  const status = response.status()
+  if (status === 401) throw new SessionRequired(expired)
+  if (status === 403) throw new SessionRequired("Pirten " + label + "拒绝访问（HTTP 403），请在专用窗口确认访问权限")
+  if (status >= 400) {
+    const reason = "Pirten " + label + "返回 HTTP " + status
+    if (status === 408 || status >= 500) throw new TemporaryReadError(reason)
+    throw new WebError(reason + "，请稍后再试")
+  }
+}
+
+// Allow the site to renew a session after 401. An explicit challenge needs
+// the user's attention even when it only affects one of the API requests.
+async function field(page, name, timeout) {
+  let unauthorized = false
+  const response = await page.waitForResponse(r => {
+    if (!matches(r, paths[name])) return false
+    if (r.ok()) return true
+    const status = r.status?.()
+    if (status === 401) unauthorized = true
+    return status === 403 || status === 429
+  }, { timeout }).catch(error => {
+    if (unauthorized) throw new SessionRequired(expired)
+    throw error
+  })
+  if (!response.ok()) await checkAccess(response, name === "keys" ? "线路接口" : "账号接口")
   const body = await response.json()
   if (name === "owner") {
     const id = body?.data?.id
@@ -167,27 +194,48 @@ export function availableRoutes(items) {
   })
 }
 
-async function loginKeys(page, login, owner) {
-  // The API key selector is on the usage page. Card refreshes never open it.
-  const account = field(page, "owner").catch(() => null)
-  const items = field(page, "keys").catch(() => null)
-  await page.goto(site + "/usage", { waitUntil: "domcontentloaded", timeout: 12_000 })
-  if (await account !== owner) throw new WebError("用量页与控制台的账号不一致，请重新网页登录")
-  return login.routes ? { routes: availableRoutes(await items) } : { key: selectKey(await items, login) }
+// A slow or unavailable dashboard must not prevent selecting an existing route.
+// Attach the listeners before navigation so even cached, early responses count.
+async function pageData(page, url, names, timeout) {
+  const label = url === dashboard ? "仪表盘" : "用量页"
+  const data = Promise.allSettled(names.map(name => field(page, name, timeout)))
+  let response
+  try {
+    response = await page.goto(url, { waitUntil: "commit", timeout })
+  } catch (error) {
+    if (error.name === "TimeoutError") throw new TemporaryReadError("打开 Pirten " + label + "超时")
+    if (/net::ERR_(?:PROXY_CONNECTION_FAILED|TUNNEL_CONNECTION_FAILED)\b/.test(error.message)) {
+      throw new TemporaryReadError("无法通过系统代理连接 Pirten " + label + "，请检查代理连接")
+    }
+    if (/net::ERR_CERT_/.test(error.message)) throw new WebError("Pirten " + label + "证书验证失败，请检查网络和系统时间")
+    throw new TemporaryReadError("浏览器未能加载 Pirten " + label + "，请检查网络连接")
+  }
+  if (response) await checkAccess(response, label)
+  const redirected = page.waitForURL(url => url.origin === site && url.pathname === "/login", {
+    waitUntil: "commit", timeout: 0,
+  }).then(() => { throw new SessionRequired(expired) })
+  const results = await Promise.race([data, redirected])
+  return results.map((result, index) => {
+    if (result.status === "fulfilled") return result.value
+    // The two statistics are optional. Only identity and route failures
+    // should stop sign-in when both pages share this reader.
+    if (["owner", "keys"].includes(names[index]) && result.reason instanceof WebError) throw result.reason
+    return undefined
+  })
+}
+
+export async function loginKeys(page, login, expectedOwner) {
+  const [owner, items] = await pageData(page, site + "/usage", ["owner", "keys"], 30_000)
+  if (!owner) throw new TemporaryReadError("用量页未返回有效的账号信息")
+  if (expectedOwner && owner !== expectedOwner) throw new WebError("用量页与控制台的账号不一致，请重新网页登录")
+  if (!Array.isArray(items)) throw new TemporaryReadError("用量页未返回线路列表")
+  return login.routes ? { owner, routes: availableRoutes(items) } : { owner, key: selectKey(items, login) }
 }
 
 export async function collectDashboard(context, login) {
   const page = await context.newPage()
-  const data = Promise.allSettled(["owner", "quality", "stats"].map(name => field(page, name)))
-  await page.goto(dashboard, { waitUntil: "domcontentloaded", timeout: 12_000 })
-  const redirected = page.waitForURL(url => url.origin === site && url.pathname === "/login", {
-    waitUntil: "commit", timeout: 15_000,
-  }).then(() => { throw new WebError(expired) })
-  const results = await Promise.race([data, redirected])
-  const [owner, quality, stats] = results.map(r => r.status === "fulfilled" ? r.value : undefined)
-  if (!owner) {
-    throw new WebError("未能核对 Pirten 账号，请刷新或重新网页登录")
-  }
+  const [owner, quality, stats] = await pageData(page, dashboard, ["owner", "quality", "stats"], 12_000)
+  if (!owner) throw new WebError("未能核对 Pirten 账号，请刷新或重新网页登录")
   if (!stats && !quality) throw new WebError("Pirten 控制台暂时未返回统计，请稍后刷新")
   const keys = login && await loginKeys(page, login, owner)
   return { owner, quality, stats, ...keys }
@@ -242,24 +290,69 @@ export async function openLogin(signal) {
   }
 }
 
-// The browser owns the entire interactive session. Only after the user has
-// closed its dedicated window can the dashboard reader open that profile.
-export async function readSystemAccount(signal, { detect = detectDefaultBrowser, open = launchNativeWindow } = {}) {
+// Read only the usage page at sign-in. The card queries the dashboard after
+// the route has been selected, with its own timeout and error handling.
+async function readRoutes(directory, family, signal) {
+  let context
+  try {
+    context = await reopenProfile(() => launch(directory, true, signal, family), signal)
+    const page = await context.newPage()
+    return await loginKeys(page, { routes: true })
+  } catch (error) {
+    signal?.throwIfAborted()
+    if (error instanceof WebError) throw error
+    if (error.code === "ERR_MODULE_NOT_FOUND" || error.code === "MODULE_NOT_FOUND") {
+      throw new WebError("缺少浏览器组件 playwright-core，请重新安装 Magpie 的 Pirten 插件")
+    }
+    if (context) throw new TemporaryReadError("后台浏览器在读取 Pirten 线路时中断")
+    if (error.name === "TimeoutError") throw new TemporaryReadError("启动 Pirten 后台浏览器超时")
+    throw new TemporaryReadError("无法用刚才的专用配置启动后台浏览器，请确认专用窗口已全部关闭")
+  } finally {
+    await context?.close().catch(() => {})
+  }
+}
+
+export async function readSystemAccount(signal, {
+  detect = detectDefaultBrowser, open = launchNativeWindow, progress, recover,
+} = {}) {
   signal?.throwIfAborted()
   const family = await detect()
   if (!family) throw new WebError("系统默认浏览器登录支持 Chrome、Edge 或 Chromium，请检查系统 HTTPS 默认应用")
   const path = executable(family)
   const { profile, directory, discard } = await createProfile()
+  let showWindow = true
+  let autoRetry = true
   try {
-    await open(path, directory, signal)
-    signal?.throwIfAborted()
-    const context = await reopenProfile(() => launch(directory, true, signal, family), signal)
-    try {
-      const account = await collectDashboard(context, { routes: true })
+    while (true) {
       signal?.throwIfAborted()
-      return { ...account, profile, family, discard }
-    } finally {
-      await context.close().catch(() => {})
+      if (showWindow) {
+        progress?.("window")
+        try {
+          await open(path, directory, signal)
+        } catch (error) {
+          signal?.throwIfAborted()
+          throw new WebError(error.message === "浏览器登录窗口异常退出"
+            ? "Pirten 专用窗口异常退出，请重新打开登录窗口" : "无法启动 Pirten 专用登录窗口")
+        }
+        showWindow = false
+      }
+      progress?.(autoRetry ? "reading" : "retrying")
+      try {
+        const account = await readRoutes(directory, family, signal)
+        signal?.throwIfAborted()
+        return { ...account, profile, family, discard }
+      } catch (error) {
+        signal?.throwIfAborted()
+        if (error instanceof TemporaryReadError && autoRetry) {
+          autoRetry = false
+          await delay(600, undefined, { signal })
+          continue
+        }
+        showWindow = error instanceof SessionRequired
+        if (!recover || !(showWindow || error instanceof TemporaryReadError || error instanceof ProfileBusy)) throw error
+        await recover(error.message, showWindow)
+        autoRetry = true
+      }
     }
   } catch (error) {
     // A browser still using this directory owns its files until it exits.
