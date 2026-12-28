@@ -1,0 +1,171 @@
+import assert from "node:assert/strict"
+import { createHash } from "node:crypto"
+import { mkdtemp, readdir, rm } from "node:fs/promises"
+import { tmpdir } from "node:os"
+import { join } from "node:path"
+import { after, before, test } from "node:test"
+import { readDashboard } from "../browser.mjs"
+import { createIdentity, existingIdentity } from "../chrome-identity.mjs"
+
+const site = "https://free.pirten.com"
+const me = "/api/v1/auth/me"
+const quality = "/contribute/quality"
+const stats = "/api/v1/usage/dashboard/stats"
+const groups = "/api/v1/groups/available"
+const ownerHash = value => createHash("sha256").update("pirten:" + value).digest("hex")
+const previous = process.env.XDG_CONFIG_HOME
+let root, identity
+before(async () => {
+  root = await mkdtemp(join(tmpdir(), "pirten-reader-"))
+  process.env.XDG_CONFIG_HOME = root
+  identity = await createIdentity()
+})
+after(async () => {
+  try {
+    await identity.discard()
+    assert.deepEqual(await readdir(join(root, "magpie", "pirten-browser")), [])
+  } finally {
+    if (previous === undefined) delete process.env.XDG_CONFIG_HOME
+    else process.env.XDG_CONFIG_HOME = previous
+    await rm(root, { recursive: true, force: true })
+  }
+})
+
+// Supply responses as if the website had made the requests itself. An attempted
+// read of anything else is visible in reads, even if the client ignores errors.
+function reader(pages) {
+  let target = 0, observer, closed = false
+  const bodies = new Map()
+  const reads = [], visits = [], continued = [], allowed = []
+  const stopped = new AbortController()
+  const options = {
+    timeoutMs: 60,
+    start(directory, signal) {
+      assert.equal(directory, identity.directory)
+      signal.addEventListener("abort", () => stopped.abort(), { once: true })
+      return {
+        stopped: stopped.signal,
+        close() { closed = true },
+        listen(handler) { observer = handler },
+        async send(method, params) {
+          if (method === "Target.createTarget") return { targetId: ++target }
+          if (method === "Target.attachToTarget") return { sessionId: target }
+          if (method === "Target.closeTarget") return {}
+          if (method === "Fetch.enable") {
+            allowed.push(...params.patterns)
+            return {}
+          }
+          if (method === "Page.navigate") {
+            visits.push(params.url)
+            const events = pages[new URL(params.url).pathname] ?? []
+            for (const [path, body, status = 200, method = "GET", session = target] of events) {
+              const requestId = bodies.size + 1
+              bodies.set(requestId, { path, body })
+              await observer(session, { requestId, request: { url: new URL(path, site).href, method }, responseStatusCode: status })
+            }
+            return {}
+          }
+          if (method === "Fetch.continueRequest") {
+            continued.push(params.requestId)
+            return {}
+          }
+          if (method === "Fetch.getResponseBody") {
+            const { path, body } = bodies.get(params.requestId)
+            reads.push(path)
+            if (typeof body === "string") return { body }
+            return { base64Encoded: true, body: Buffer.from(JSON.stringify(body)).toString("base64") }
+          }
+          throw new Error("Unexpected command")
+        },
+      }
+    },
+  }
+  return {
+    reads, visits, continued, allowed,
+    closed: () => closed,
+    run: (params = {}) => readDashboard({ profile: identity.profile, ...params }, options),
+  }
+}
+
+const dashboard = [
+  [me, { data: { id: 8, other: 17 } }],
+  [quality, { summary: { passed: 1, judged: 4, pass_rate_pct: 25, concurrency: 2, concurrency_max: 32, extra: 99 } }],
+  [stats + "?tz=8", { data: { today_requests: 8, total_tokens: 0, average_duration_ms: 256, extra: 5 } }],
+]
+
+test("官网自行刷新后返回统计，只读取允许的 GET 响应并丢弃无关字段", async () => {
+  const fixture = reader({ "/dashboard": [
+    [me, {}, 401], ["/api/v1/auth/login", {}, 200, "POST"], ["/api/v1/auth/refresh", {}], ["/api/v1/keys", {}],
+    [me + "/extra", {}], ["https://example.org" + quality, {}], [quality, {}, 200, "POST"], [stats, {}, 200, "GET", 200],
+    ...dashboard,
+  ] })
+  const result = await fixture.run({ owner: ownerHash(8) })
+  assert.deepEqual(result, {
+    owner: ownerHash(8), quality: { passed: 1, judged: 4, pass_rate_pct: 25, concurrency: 2, concurrency_max: 32 },
+    stats: { today_requests: 8, total_tokens: 0, average_duration_ms: 256 },
+  })
+  assert.equal(fixture.continued.length, 11)
+  assert.deepEqual(fixture.reads, dashboard.map(([p]) => p))
+  assert.deepEqual(fixture.visits, [site + "/dashboard"])
+  assert.equal(fixture.allowed.length, 3)
+  assert.ok(fixture.allowed.every(p => p.requestStage === "Response"))
+  assert.equal(fixture.closed(), true)
+})
+
+test("确认绑定时额外读取分组，保留零倍率并复核账号", async () => {
+  const plans = [{ id: 1, name: "示例", status: "active", rate_multiplier: 0 }]
+  for (const data of [plans, { items: plans }]) {
+    const fixture = reader({ "/dashboard": dashboard, "/keys": [[me, { data: { id: "8" } }], [groups, { data }]] })
+    const result = await fixture.run({ groups: true })
+    assert.deepEqual(result.groups, plans)
+    assert.deepEqual(fixture.visits, [site + "/dashboard", site + "/keys"])
+  }
+  const wrong = reader({ "/dashboard": dashboard, "/keys": [[me, { data: { id: 9 } }], [groups, { data: plans }]] })
+  await assert.rejects(wrong.run({ groups: true }), /账号不一致/)
+  assert.equal(wrong.closed(), true)
+  const other = reader({ "/dashboard": dashboard })
+  await assert.rejects(other.run({ groups: true, owner: ownerHash(2) }), /原账号/)
+  assert.equal(other.visits.length, 1)
+})
+
+test("分组页若未验证账号则丢弃目录，保留已核实的仪表盘数据", async () => {
+  const fixture = reader({ "/dashboard": dashboard, "/keys": [[groups, { data: [{ id: 1, name: "未核实" }] }]] })
+  const result = await fixture.run({ groups: true })
+  assert.equal(result.groups, undefined)
+  assert.equal(result.owner, ownerHash(8))
+  assert.equal(result.stats.today_requests, 8)
+})
+
+test("网页登录失效、访问拒绝和统计缺失各自提示，保留可用的部分数据", async () => {
+  for (const [events, expected] of [
+    [[[me, {}, 401]], /登录/],
+    [[[me, {}, 403]], /验证/],
+    [[[me, "not JSON"]], /核对/],
+    [[dashboard[0]], /未返回统计/],
+  ]) {
+    const fixture = reader({ "/dashboard": events })
+    await assert.rejects(fixture.run(), expected)
+    assert.equal(fixture.closed(), true)
+  }
+  const partial = reader({ "/dashboard": [dashboard[0], [quality, "not JSON"], dashboard[2]] })
+  const result = await partial.run()
+  assert.equal(result.quality, undefined)
+  assert.equal(result.stats.today_requests, 8)
+})
+
+test("取消操作后关闭读取进程，非法或缺失的身份目录无法启动 Chrome", async () => {
+  const fixture = reader({})
+  const controller = new AbortController()
+  const task = fixture.run({ signal: controller.signal })
+  setTimeout(() => controller.abort(), 10)
+  await assert.rejects(task, { name: "AbortError" })
+  if (fixture.visits.length) assert.equal(fixture.closed(), true)
+  for (const invalid of ["", null, "../outside", "01234567-0000-0000-0000-000000000000"]) {
+    await assert.rejects(existingIdentity(invalid), /身份/)
+  }
+  const one = await createIdentity(), two = await createIdentity()
+  assert.notEqual(one.directory, two.directory)
+  await one.discard()
+  assert.equal(await existingIdentity(two.profile), two.directory)
+  await two.discard()
+})

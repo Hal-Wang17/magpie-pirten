@@ -185,7 +185,7 @@ export const PirtenPlugin = async (input = {}, options = {}) => {
       loader,
       methods: [{
         type: "api",
-        label: "Pirten API Key 登录（普通浏览器，密钥用量）",
+        label: "Pirten API Key 登录（密钥用量）",
         prompts: [{
           type: "password",
           key: "apiKey",
@@ -197,7 +197,7 @@ export const PirtenPlugin = async (input = {}, options = {}) => {
           if (!/^[!-~]+$/.test(key)) return { type: "failed", error: "请填写有效的 Pirten API Key" }
           return { type: "success", key, access: key }
         },
-      }, web.method, web.systemMethod],
+      }, web.chromeMethod],
     },
     provider: { id: PROVIDER, localModels: true, models },
   }

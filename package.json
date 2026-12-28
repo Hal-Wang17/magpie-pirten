@@ -1,6 +1,6 @@
 {
   "name": "magpie-pirten",
-  "version": "0.8.4",
+  "version": "0.9.0",
   "description": "Pirten 开发者计划的 Magpie 供应商插件，支持 GPT-6.3 Astra、Responses 和 Codex 自动会话交接。",
   "repository": {
     "type": "git",
@@ -19,18 +19,16 @@
   "engines": {
     "node": ">=22"
   },
-  "dependencies": {
-    "playwright-core": "1.66.1"
-  },
   "scripts": {
     "test": "node --test"
   },
   "files": [
     "index.mjs",
     "browser.mjs",
+    "chrome-identity.mjs",
+    "chrome-login.mjs",
+    "routes.mjs",
     "account.mjs",
-    "system-login.mjs",
-    "native-window.mjs",
     "login.html",
     "pirten-codex.mjs",
     "app-server.mjs",
@@ -46,8 +44,8 @@
     "name": "Pirten开发者计划",
     "icon": "https://free.pirten.com/logo.svg",
     "summary": {
-      "zh": "通过系统默认浏览器、独立浏览器或 API Key 接入 Pirten，查看用量，在供应商选项管理 Codex 自动交接。",
-      "en": "Pirten GPT-6.3 Astra with system browser, dedicated browser or API key sign-in, usage and Codex handoff controls."
+      "zh": "通过系统 Chrome 临时身份或 API Key 登录 Pirten，管理多个账号，查看分组倍率、会话质量及用量，支持 Codex 自动交接。",
+      "en": "Pirten GPT-6.3 Astra with temporary Chrome profiles for multiple accounts, API key sign-in, usage and Codex handoff controls."
     },
     "maxConcurrency": 2
   }

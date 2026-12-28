@@ -1,5 +1,7 @@
-import { openLogin, readDashboard, WebError } from "./browser.mjs"
-import { startSystemLogin, systemAccount, systemLogin } from "./system-login.mjs"
+import { createHash } from "node:crypto"
+import { WebError } from "./routes.mjs"
+import { readDashboard } from "./browser.mjs"
+import { startChromeLogin } from "./chrome-login.mjs"
 
 const site = "https://free.pirten.com"
 const dashboardActions = [
@@ -7,10 +9,34 @@ const dashboardActions = [
   { id: "dashboard", label: "打开控制台" },
 ]
 
-const count = n => Number.isSafeInteger(n) && n >= 0 ? n.toLocaleString("en-US") : "—"
+const validCount = n => Number.isSafeInteger(n) && n >= 0
+const count = n => validCount(n) ? n.toLocaleString("en-US") : "—"
 const nonnegative = n => Number.isFinite(n) && n >= 0
 const cost = n => nonnegative(n) ? "$" + n.toFixed(4) : "—"
 const row = (name, display) => ({ name, display, aside: true })
+
+const qualityFields = {
+  pass_rate_pct: n => nonnegative(n) && n <= 100,
+  passed: validCount, judged: validCount, concurrency: validCount, concurrency_max: validCount,
+}
+const statsFields = {
+  today_requests: validCount, total_requests: validCount,
+  today_actual_cost: nonnegative, total_actual_cost: nonnegative,
+  today_tokens: validCount, total_tokens: validCount, average_duration_ms: nonnegative,
+}
+
+function numbers(source, fields) {
+  const result = {}
+  for (const [name, valid] of Object.entries(fields)) {
+    const value = source?.[name]
+    if (valid(value)) result[name] = value
+  }
+  return result
+}
+
+function complete(source, fields) {
+  return Object.entries(fields).every(([name, valid]) => valid(source?.[name]))
+}
 
 function usageRows(stats) {
   const pair = (today, total) => "今日 " + today + " · 累计 " + total
@@ -23,22 +49,24 @@ function usageRows(stats) {
   ]
 }
 
-export function usageCard({ quality, stats }) {
+export function usageCard(source, missing = "暂时无法获取，请刷新") {
+  const quality = numbers(source.quality, qualityFields)
+  const stats = numbers(source.stats, statsFields)
   const windows = []
-  if (quality) {
+  if (Object.keys(quality).length) {
     const rate = quality.pass_rate_pct
     windows.push(
-      row("通过率", nonnegative(rate) && rate <= 100 ? rate.toFixed(1) + "%" : "统计中"),
+      row("通过率", rate === undefined ? "统计中" : rate.toFixed(1) + "%"),
       row("合格 / 已判会话", count(quality.passed) + " / " + count(quality.judged)),
       row("并发上限", count(quality.concurrency) + " / " + count(quality.concurrency_max)),
     )
   } else {
-    windows.push(row("会话质量", "暂时无法获取，请刷新"))
+    windows.push(row("会话质量", missing))
   }
-  if (stats) {
+  if (Object.keys(stats).length) {
     windows.push(...usageRows(stats))
   } else {
-    windows.push(row("用量", "暂时无法获取，请刷新"))
+    windows.push(row("用量", missing))
   }
   return { plan: "Pirten 开发者计划", windows }
 }
@@ -50,7 +78,7 @@ function message(error) {
   return "无法读取 Pirten 控制台，请检查浏览器和网络后重试"
 }
 
-async function systemUsage(fetchImpl, key, signal) {
+async function keyUsage(fetchImpl, key, signal) {
   const card = { plan: "Pirten · 当前 API Key", actions: dashboardActions }
   const unavailable = { ...card, windows: [row("用量", "暂时无法获取，请打开控制台查看")] }
   const timeout = AbortSignal.timeout(8_000)
@@ -80,110 +108,147 @@ async function systemUsage(fetchImpl, key, signal) {
   }
 }
 
+function snapshot({ quality, stats }) {
+  return JSON.stringify({
+    at: Date.now(),
+    quality: numbers(quality, qualityFields),
+    stats: numbers(stats, statsFields),
+  })
+}
+
+function routePlan({ pirtenRouteName: name, pirtenRate: rate }, source) {
+  const value = typeof rate === "string" && rate.trim() ? Number(rate) : rate
+  return ["Pirten", name, nonnegative(value) ? value + "×" : "", source].filter(Boolean).join(" · ")
+}
+
+function accountId(account, owner, route) {
+  const previous = account?.accountId
+  const metadata = account?.metadata
+  const sameRoute = metadata?.pirtenRoute ? metadata.pirtenRoute === route.id : (account?.key || account?.access) === route.key
+  if (metadata?.pirtenOwner === owner && sameRoute &&
+      typeof previous === "string" && previous.trim() &&
+      ![account.key, account.access, route.key].some(key => key && previous.includes(key))) {
+    return previous
+  }
+  const hash = createHash("sha256").update(JSON.stringify([owner, route.id])).digest("hex")
+  return "Pirten · " + route.name + " · " + hash.slice(0, 24)
+}
+
+function snapshotCard(card, metadata) {
+  let saved
+  try {
+    saved = JSON.parse(metadata.pirtenSnapshot ?? "null")
+  } catch {
+    // A damaged snapshot doesn't affect the current key's usage.
+  }
+  if (!Number.isSafeInteger(saved?.at) || !Number.isFinite(new Date(saved.at).getTime()) || !(saved.quality || saved.stats)) {
+    return { ...card, plan: routePlan(metadata, "当前密钥") }
+  }
+  const windows = [row("账号快照", new Date(saved.at).toLocaleString("zh-CN", { hour12: false }))]
+  const snapshot = usageCard(saved, "登录时未获取此项数据，请重新登录以更新快照")
+  for (const item of snapshot.windows) windows.push(row("账号 · " + item.name, item.display))
+  for (const item of card.windows) windows.push(row("当前密钥 · " + item.name, item.display))
+  return { ...card, plan: routePlan(metadata, "账号快照与当前密钥"), windows }
+}
+
 export function webAccount({
-  login = openLogin, dashboard = readDashboard, systemReader, fetchImpl = globalThis.fetch, apiOrigin = site,
+  fetchImpl = globalThis.fetch, apiOrigin = site, dashboard = readDashboard, chromeOpen = startChromeLogin,
 } = {}) {
   const readings = new Map()
   const pending = new Map()
 
-  function routeCard(card, routeName) {
-    if (!routeName) return card
-    return { ...card, plan: "Pirten · " + routeName + " · 账号统计", actions: dashboardActions }
-  }
-
-  function remember(profile, owner, result, routeName) {
-    const card = routeCard(usageCard(result), routeName)
-    readings.delete(profile)
-    if (result.quality && result.stats) readings.set(profile, { owner, card, time: Date.now() })
+  // Routes on the same account share statistics, but each has its own plan label.
+  function remember(id, result) {
+    const card = usageCard(result)
+    if (complete(result.quality, qualityFields) && complete(result.stats, statsFields)) {
+      readings.set(id, { card, time: Date.now() })
+    } else {
+      readings.delete(id)
+    }
     return card
   }
 
-  const systemMethod = {
-    type: "oauth",
-    label: "系统默认浏览器登录（普通浏览器指引或专用窗口选择线路）",
-    authorize(_values, { signal, account } = {}) {
-      return startSystemLogin(signal, undefined, {
-        read: systemReader,
-        owner: account?.metadata?.pirtenOwner,
-        routeId: account?.metadata?.pirtenRoute,
-        connect(result, route) {
-          const { profile, owner, family } = result
-          if (result.quality && result.stats) remember(profile, owner, result, route.name)
-          return {
-            type: "success", access: route.key, refresh: "",
-            accountId: "Pirten · " + route.name + " · " + owner.slice(0, 8) + "-" + route.id.slice(0, 8),
-            metadata: {
-              pirtenLogin: systemAccount, pirtenProfile: profile, pirtenOwner: owner, pirtenBrowser: family,
-              pirtenRoute: route.id, pirtenRouteName: route.name,
-            },
-          }
-        },
-      })
-    },
+  function connect(account, result, route, keep) {
+    const { profile, owner } = result
+    const metadata = {
+      pirtenLogin: "chrome-temporary", pirtenOwner: owner,
+      pirtenRouteName: route.name,
+    }
+    if (!route.keyOnly) metadata.pirtenRoute = route.id
+    if (nonnegative(route.rate)) metadata.pirtenRate = String(route.rate)
+    if (keep) {
+      metadata.pirtenProfile = profile
+      remember(JSON.stringify([profile, owner]), result)
+    } else {
+      metadata.pirtenSnapshot = snapshot(result)
+    }
+    return {
+      type: "success", access: route.key, refresh: "",
+      accountId: accountId(account, owner, route), metadata,
+    }
   }
 
-  const method = {
+  const chromeMethod = {
     type: "oauth",
-    label: "专用浏览器网页登录（按密钥名称选择，账号统计）",
-    prompts: [{
-      type: "text", key: "keyName", optional: true,
-      message: "官网的 API Key 名称（多个可用密钥时填写，留空自动选择唯一可用密钥）",
-    }],
-    async authorize(values, { signal, account } = {}) {
+    label: "Chrome 临时身份登录（多账号隔离）",
+    async authorize(_values, { signal, account } = {}) {
       try {
         signal?.throwIfAborted()
-        const session = await login(signal)
-        return {
-          url: "", method: "auto", opened: true,
-          instructions: "请在专用窗口登录 Pirten 并进入控制台。若 Cloudflare 验证失败，请在日常浏览器登录官网，再用第 1 项绑定 API Key。",
-          async callback(_code, { signal: callbackSignal } = {}) {
-            try {
-              const keyName = String(values?.keyName ?? "").trim()
-              const previousKey = account?.key ?? account?.access
-              const result = await session.complete({ keyName, previousKey, signal: callbackSignal ?? signal })
-              const { key, profile, owner } = result
-              remember(profile, owner, result)
-              return {
-                type: "success", access: key, refresh: "",
-                accountId: "Pirten · " + owner.slice(0, 8),
-                metadata: { pirtenProfile: profile, pirtenOwner: owner },
-              }
-            } catch (error) {
-              return { type: "failed", error: message(error) }
-            }
-          },
-        }
+        return await chromeOpen({
+          signal, account,
+          connect: (result, route, keep) => connect(account, result, route, keep),
+        })
       } catch (error) {
         return { type: "failed", error: message(error) }
       }
     },
   }
 
+  async function refresh(id, profile, owner, signal) {
+    try {
+      const result = await dashboard({ profile, owner, signal })
+      if (result.owner !== owner) throw new WebError("控制台账号不一致，请重新登录")
+      return remember(id, result)
+    } catch (error) {
+      readings.delete(id)
+      // A lost website session says nothing about the model API key.
+      return { plan: "Pirten 开发者计划", signIn: "kept", windows: [row("质量与用量", message(error))] }
+    }
+  }
+
   async function usage(getAuth, _provider, { signal, asked } = {}) {
     const auth = await getAuth()
     if (!(auth?.key || auth?.access)) return { error: "请先登录 Pirten", windows: [] }
     signal?.throwIfAborted()
-    const { pirtenProfile: profile, pirtenOwner: owner, pirtenBrowser: family, pirtenRouteName: routeName } = auth.metadata ?? {}
-    if (auth.metadata?.pirtenLogin === systemLogin || !profile || !owner) {
-      if (apiOrigin !== site) return { plan: "Pirten API Key", windows: [row("用量", "请在自定义网关查看")] }
-      return systemUsage(fetchImpl, auth.key || auth.access, signal)
+    const metadata = auth.metadata ?? {}
+    const { pirtenProfile: profile, pirtenOwner: owner } = metadata
+    // Profiles created by another browser must stay with that browser. A
+    // previously saved model key can still supply current key usage.
+    const needsChrome = metadata.pirtenBrowser && metadata.pirtenBrowser !== "chrome"
+    if (metadata.pirtenLogin === "system-browser" || !profile || !owner || needsChrome) {
+      const card = apiOrigin === site
+        ? await keyUsage(fetchImpl, auth.key || auth.access, signal)
+        : { plan: "Pirten API Key", windows: [row("用量", "请在自定义网关查看")] }
+      if (needsChrome) {
+        card.plan = routePlan(metadata, "当前密钥")
+        card.windows.unshift(row("账号统计", "请通过 Chrome 临时身份重新登录"))
+        card.signIn = "kept"
+      }
+      return metadata.pirtenLogin === "chrome-temporary" ? snapshotCard(card, metadata) : card
     }
-    const cached = readings.get(profile)
-    if (!asked && cached?.owner === owner && Date.now() - cached.time < 60_000) return cached.card
-    const request = profile + ":" + owner
-    if (pending.has(request)) return pending.get(request)
-    const task = dashboard({ profile, owner, family, signal })
-      .then(result => remember(profile, owner, result, routeName))
-      .catch(error => {
-        readings.delete(profile)
-        // A lost website session says nothing about the model API key.
-        return routeCard({
-          plan: "Pirten 开发者计划", signIn: "kept", windows: [row("质量与用量", message(error))],
-        }, routeName)
-      })
-      .finally(() => pending.delete(request))
-    pending.set(request, task)
-    return task
+    const id = JSON.stringify([profile, owner])
+    const cached = readings.get(id)
+    let card
+    if (!asked && cached && Date.now() - cached.time < 60_000) {
+      card = cached.card
+    } else {
+      if (!pending.has(id)) {
+        pending.set(id, refresh(id, profile, owner, signal).finally(() => pending.delete(id)))
+      }
+      card = await pending.get(id)
+    }
+    const plan = metadata.pirtenRouteName ? routePlan(metadata, "账号统计") : card.plan
+    return { ...card, plan, actions: dashboardActions }
   }
 
   function same(a, b) {
@@ -196,8 +261,7 @@ export function webAccount({
     if (owner && otherOwner && owner !== otherOwner) return false
     if (route && otherRoute) return Boolean(owner && owner === otherOwner && route === otherRoute)
     if (first && first === second) return true
-    if (route || otherRoute) return false
-    if (owner && otherOwner) return true
+    if (route || otherRoute || owner || otherOwner) return false
     return undefined
   }
 
@@ -209,5 +273,5 @@ export function webAccount({
     return { url: site + "/" + id }
   }
 
-  return { method, systemMethod, usage, same, action }
+  return { chromeMethod, usage, same, action }
 }

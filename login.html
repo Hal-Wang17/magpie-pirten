@@ -16,18 +16,22 @@
     }
     h1 { margin: 0; font-size: clamp(21px, 5vw, 26px); letter-spacing: -.02em; line-height: 1.35; }
     p { margin: 12px 0 18px; color: #46586e; }
-    strong { color: #14243a; }
     [role=status] { color: #174dac; }
     form { display: grid; gap: 10px; margin-top: 16px; }
-    hr { border: 0; border-top: 1px solid #dfe4ec; margin: 24px 0; }
-    button, .primary {
+    .links { display: flex; flex-wrap: wrap; gap: 8px 20px; }
+    a { color: #174dac; text-underline-offset: 3px; }
+    label { font-size: 14px; font-weight: 600; }
+    input, select { display: block; margin: 5px 0; width: 100%; padding: 9px 10px; background: white;
+      font: 16px/1.4 Inter, "Microsoft YaHei UI", sans-serif; color: #14243a; border: 1px solid #a4b3c7; border-radius: 8px; }
+    #summary { font-size: 14px; background: #f3f7ff; border-radius: 8px; padding: 12px; }
+    .check { display: flex; align-items: flex-start; gap: 8px; font-weight: 400; }
+    .check input { flex: none; width: 17px; height: 17px; margin: 3px 0; accent-color: #184fb2; }
+    button {
       display: block; text-align: center; text-decoration: none;
       min-height: 48px; border: 0; border-radius: 9px; padding: 10px 16px; overflow-wrap: anywhere;
       font: inherit; font-weight: 600; color: white; background: #184fb2; cursor: pointer;
     }
-    button:hover, .primary:hover { background: #103f93; }
-    .secondary { color: #174dac; background: #f3f7ff; border: 1px solid #c0d2f2; }
-    .secondary:hover { background: #e3edff; }
+    button:hover { background: #103f93; }
     :focus-visible { outline: 3px solid #2075eb; outline-offset: 3px; }
     small { display: block; margin-top: 14px; color: #526175; font-size: 13px; }
     [role=alert] { color: #ad291b; margin-bottom: 0; }
