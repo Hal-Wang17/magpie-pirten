@@ -5,8 +5,11 @@ import { existsSync } from "node:fs"
 import { lstat, mkdir, rm } from "node:fs/promises"
 import { homedir } from "node:os"
 import { dirname, isAbsolute, join } from "node:path"
-import { attachChromePipe } from "./chrome-pipe.mjs"
+import { setTimeout as delay } from "node:timers/promises"
+import { promisify } from "node:util"
 import { WebError } from "./routes.mjs"
+
+const runFile = promisify(execFile)
 
 export function executable() {
   const env = process.env
@@ -76,18 +79,69 @@ function requestClose(child) {
   { timeout: 4_000, windowsHide: true }, () => {})
 }
 
-// Ordinary Chrome with an isolated profile. The optional private pipe is used
-// only by the account-capture flow so the same signed-in process can read its
-// own console before it is closed.
-export async function openChromeIdentity(url, { directory, signal, program = executable(), start = spawn, pipe = false }) {
+export function signedInTitle(value) {
+  const title = String(value ?? "")
+  if (!/pirten/i.test(title)) return false
+  if (/连接|登录|login|sign\s*in|cloudflare|验证|challenge|just a moment/i.test(title)) return false
+  return /仪表盘|dashboard|api\s*密钥|api\s*keys?|使用记录|usage/i.test(title)
+}
+
+async function windowTitle(pid) {
+  if (process.platform !== "win32" || !Number.isSafeInteger(pid) || pid <= 0) return ""
+  const shell = join(process.env.SystemRoot || "C:/Windows", "System32/WindowsPowerShell/v1.0/powershell.exe")
+  try {
+    const { stdout } = await runFile(shell, ["-NoProfile", "-NonInteractive", "-Command",
+      "$OutputEncoding = [Console]::OutputEncoding = [Text.Encoding]::UTF8; " +
+      "(Get-Process -Id " + pid + " -ErrorAction SilentlyContinue).MainWindowTitle"],
+    { encoding: "utf8", timeout: 4_000, windowsHide: true })
+    return String(stdout).trim()
+  } catch {
+    return ""
+  }
+}
+
+// The sign-in window stays an ordinary Chrome process. Watching only its public
+// window title notices a loaded console without attaching a debugger, reading
+// page content or changing navigator.webdriver.
+export function watchSignedInWindow(window, onSignedIn, signal, { intervalMs = 2_000, stable = 3, title = windowTitle } = {}) {
+  const pid = window?.pid
+  if (!Number.isSafeInteger(pid) || pid <= 0) return () => {}
+  let stopped = false
+  let matches = 0
+  const stop = () => { stopped = true }
+  signal?.addEventListener("abort", stop, { once: true })
+  const poll = async () => {
+    while (!stopped && !signal?.aborted) {
+      let value = ""
+      try {
+        value = await title(pid)
+      } catch {
+        // A transient process query failure must not end the sign-in watch.
+      }
+      matches = signedInTitle(value) ? matches + 1 : 0
+      if (matches >= stable) {
+        stop()
+        onSignedIn()
+        return
+      }
+      await delay(intervalMs)
+    }
+  }
+  void poll()
+  return () => {
+    stop()
+    signal?.removeEventListener("abort", stop)
+  }
+}
+
+// Ordinary Chrome with an isolated profile. The interactive sign-in never
+// exposes a debugging interface, automation flag or the user's everyday
+// profile. Account data is read only after this process has exited.
+export async function openChromeIdentity(url, { directory, signal, program = executable(), start = spawn }) {
   signal?.throwIfAborted()
   if (!isAbsolute(program) || !isAbsolute(directory)) throw new WebError("Chrome 路径无效")
-  const args = [...profileArgs(directory)]
-  if (pipe) args.push("--remote-debugging-pipe")
-  args.push("--new-window", url)
-  const child = start(program, args, {
-    shell: false, windowsHide: false,
-    stdio: pipe ? ["ignore", "ignore", "ignore", "pipe", "pipe"] : "ignore",
+  const child = start(program, [...profileArgs(directory), "--new-window", url], {
+    shell: false, windowsHide: false, stdio: "ignore",
   })
   const closed = new Promise(resolve => child.once("exit", resolve))
   try {
@@ -95,14 +149,18 @@ export async function openChromeIdentity(url, { directory, signal, program = exe
   } catch {
     throw new WebError("无法启动 Google Chrome，请检查 PIRTEN_CHROME 设置")
   }
-  const channel = pipe
-    ? attachChromePipe(child, signal, { failureMessage: "Chrome 临时窗口已退出，请重新登录" })
-    : undefined
   let forced
-  const close = () => channel ? channel.close().catch(() => {}) : requestClose(child)
+  const close = () => requestClose(child)
   const stop = () => {
     close()
     forced ??= setTimeout(() => child.kill("SIGKILL"), 5_000)
+  }
+  const shutdown = async () => {
+    if (child.exitCode != null) return closed
+    requestClose(child)
+    const exited = await Promise.race([closed.then(() => true), delay(5_000).then(() => false)])
+    if (!exited && child.exitCode == null) child.kill("SIGKILL")
+    return closed
   }
   signal?.addEventListener("abort", stop, { once: true })
   if (signal?.aborted) stop()
@@ -110,5 +168,5 @@ export async function openChromeIdentity(url, { directory, signal, program = exe
     clearTimeout(forced)
     signal?.removeEventListener("abort", stop)
   })
-  return { closed, close, stop, pipe: channel }
+  return { closed, close, stop, shutdown, pid: child.pid }
 }

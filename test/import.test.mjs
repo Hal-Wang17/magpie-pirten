@@ -3,7 +3,7 @@ import { randomUUID } from "node:crypto"
 import { setTimeout as delay } from "node:timers/promises"
 import test from "node:test"
 import { webAccount } from "../account.mjs"
-import { RetryableReadError, selectedKeyItems } from "../browser.mjs"
+import { selectedKeyItems } from "../browser.mjs"
 import { startChromeImport } from "../chrome-login.mjs"
 
 const routes = [
@@ -26,6 +26,8 @@ const data = {
 
 async function launchImport({ read, signal, timeoutMs = 5_000 } = {}) {
   const discarded = []
+  const sessions = []
+  const watchers = []
   const opened = Promise.withResolvers()
   const flow = await startChromeImport({
     signal, timeoutMs,
@@ -34,16 +36,33 @@ async function launchImport({ read, signal, timeoutMs = 5_000 } = {}) {
       return { profile, directory: profile, async discard() { discarded.push(profile) } }
     },
     async open(url, options) {
-      assert.equal(options.pipe, true)
+      assert.equal("pipe" in options, false)
       const closed = Promise.withResolvers()
-      options.signal.addEventListener("abort", () => closed.resolve(), { once: true })
-      const session = { url, pipe: { test: true }, close: closed.resolve, closed: closed.promise }
-      opened.resolve(session)
+      let exited = false
+      const exit = () => {
+        if (exited) return
+        exited = true
+        closed.resolve()
+      }
+      options.signal.addEventListener("abort", exit, { once: true })
+      const session = {
+        url, directory: options.directory, pid: sessions.length + 1, close: exit, closed: closed.promise,
+        async shutdown() {
+          exit()
+          await closed.promise
+        },
+      }
+      sessions.push(session)
+      if (sessions.length === 1) opened.resolve(session)
       return session
+    },
+    watch(session, onSignedIn) {
+      watchers.push({ session, onSignedIn })
+      return () => {}
     },
     read: read ?? (async options => {
       assert.equal(options.keys, true)
-      assert.ok(options.reader?.test)
+      assert.equal(options.reader, undefined)
       return data
     }),
     connect: (result, items, keep) => {
@@ -51,29 +70,37 @@ async function launchImport({ read, signal, timeoutMs = 5_000 } = {}) {
       return items.map(route => ({ type: "success", access: route.key, refresh: "", metadata: { route: route.id } }))
     },
   })
-  return { flow, opened: opened.promise, discarded }
+  const waitFor = async count => {
+    for (let attempt = 0; attempt < 100 && sessions.length < count; attempt++) await delay(10)
+    assert.ok(sessions.length >= count, `expected ${count} browser sessions`)
+    return sessions[count - 1]
+  }
+  return { flow, opened: opened.promise, discarded, sessions, watchers, waitFor }
 }
 
 async function post(url, action = "read") {
   return fetch(url, { method: "POST", headers: { origin: new URL(url).origin }, body: new URLSearchParams({ action }) })
 }
 
-test("Chrome 导入页等待用户确认，成功后一次返回全部线路并保留临时身份", async () => {
-  const { flow, opened, discarded } = await launchImport()
+test("普通 Chrome 登录窗口确认后正常退出，再读取全部线路并保留临时身份", async () => {
+  const { flow, opened, discarded, sessions } = await launchImport()
   assert.equal(flow.method, "auto")
   const session = await opened
+  const form = await fetch(session.url)
+  assert.match(await form.text(), /不启用调试接口或自动化标记/)
   const answer = await post(session.url)
   assert.equal(answer.status, 200)
-  assert.match(await answer.text(), /正在等待|正在读取/)
+  assert.match(await answer.text(), /正在读取/)
   const result = await flow.callback()
   assert.equal(result.type, "success")
   assert.deepEqual(result.results.map(item => item.access), ["key-aaaa", "fixture-key-route-b"])
+  assert.equal(sessions.length, 1)
   assert.deepEqual(discarded, [])
 })
 
-test("读取失败保留窗口并允许在同一身份重试，关闭窗口会清理身份", async () => {
+test("读取失败后重新打开普通 Chrome，并允许在同一身份重试", async () => {
   let attempts = 0
-  const { flow, opened, discarded } = await launchImport({
+  const { flow, opened, discarded, waitFor } = await launchImport({
     read: async () => {
       attempts++
       if (attempts === 1) throw new Error("temporary")
@@ -82,50 +109,57 @@ test("读取失败保留窗口并允许在同一身份重试，关闭窗口会�
   })
   const session = await opened
   assert.equal((await post(session.url)).status, 200)
-  await delay(30)
-  const retry = await fetch(session.url)
+  const retrySession = await waitFor(2)
+  assert.equal(retrySession.url, session.url)
+  const retry = await fetch(retrySession.url)
   assert.match(await retry.text(), /线路读取未完成/)
-  assert.equal((await post(session.url)).status, 200)
+  assert.equal((await post(retrySession.url)).status, 200)
   const result = await flow.callback()
   assert.equal(result.type, "success")
   assert.equal(attempts, 2)
   assert.deepEqual(discarded, [])
 })
 
-test("官网登录完成后自动轮询读取全部线路，不需要点击确认按钮", { timeout: 10_000 }, async () => {
-  let attempts = 0
-  const { flow, opened, discarded } = await launchImport({
-    timeoutMs: 8_000,
-    read: async () => {
-      attempts++
-      if (attempts === 1) throw new RetryableReadError("HTTP 401，等待官网登录")
-      return data
-    },
-  })
-  await opened
+test("仪表盘窗口标题稳定后自动关闭普通 Chrome 并读取，不需要点击按钮", async () => {
+  const { flow, opened, discarded, watchers } = await launchImport()
+  const session = await opened
+  for (let attempt = 0; attempt < 100 && !watchers.length; attempt++) await delay(10)
+  assert.equal(watchers.length, 1)
+  assert.equal(watchers[0].session, session)
+  watchers[0].onSignedIn()
   const result = await flow.callback()
   assert.equal(result.type, "success")
   assert.equal(result.results.length, 2)
-  assert.ok(attempts >= 2)
   assert.deepEqual(discarded, [])
 })
 
-test("关闭导入窗口或取消登录会返回失败并清理本次临时身份", async () => {
-  const closed = await launchImport()
-  const session = await closed.opened
+test("手动关闭普通 Chrome 会取消登录并清理临时身份", async () => {
+  const context = await launchImport()
+  const session = await context.opened
   session.close()
-  const failure = await closed.flow.callback()
+  const result = await context.flow.callback()
+  assert.equal(result.type, "failed")
+  assert.match(result.error, /关闭|取消/)
+  assert.deepEqual(context.discarded, [session.directory])
+})
+
+test("取消按钮和外部中止都会结束登录并清理本次临时身份", async () => {
+  const cancelled = await launchImport()
+  const session = await cancelled.opened
+  const answer = await post(session.url, "cancel")
+  assert.equal(answer.status, 200)
+  const failure = await cancelled.flow.callback()
   assert.equal(failure.type, "failed")
-  assert.match(failure.error, /关闭|取消/)
-  assert.equal(closed.discarded.length, 1)
+  assert.match(failure.error, /取消/)
+  assert.equal(cancelled.discarded.length, 1)
 
   const controller = new AbortController()
-  const cancelled = await launchImport({ signal: controller.signal })
+  const aborted = await launchImport({ signal: controller.signal })
   controller.abort()
-  const stopped = await cancelled.flow.callback()
+  const stopped = await aborted.flow.callback()
   assert.equal(stopped.type, "failed")
   assert.match(stopped.error, /取消/)
-  assert.equal(cancelled.discarded.length, 1)
+  assert.equal(aborted.discarded.length, 1)
 })
 
 test("Chrome 登录回调把第一条线路留在当前账号，其余线路写入稳定独立槽位", async () => {

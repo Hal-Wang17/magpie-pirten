@@ -170,33 +170,21 @@ test("取消操作后关闭读取进程，非法或缺失的身份目录无法�
   await two.discard()
 })
 
-test("交互轮询复用已打开的官网标签页，未登录时不创建后台标签页", async () => {
+test("读取阶段只打开同源静态资源，不加载仪表盘或挑战页", async () => {
   const commands = []
+  const navigations = []
   const stopped = new AbortController().signal
   const reader = {
     stopped,
     async send(method, params) {
       commands.push(method)
-      if (method === "Target.getTargets") return { targetInfos: [] }
-      throw new Error("unexpected " + method)
-    },
-    close() {},
-  }
-  await assert.rejects(
-    readAccountBundle({ reader, allowCreate: false, timeoutMs: 500 }),
-    /等待官网登录/,
-  )
-  assert.deepEqual(commands, ["Target.getTargets"])
-
-  commands.length = 0
-  const siteReader = {
-    stopped,
-    async send(method, params) {
-      commands.push(method)
-      if (method === "Target.getTargets") {
-        return { targetInfos: [{ type: "page", targetId: "site-tab", url: site + "/dashboard" }] }
+      if (method === "Target.createTarget") return { targetId: "reader-tab" }
+      if (method === "Target.attachToTarget") return { sessionId: "reader-session" }
+      if (method === "Target.closeTarget") return {}
+      if (method === "Page.navigate") {
+        navigations.push(params.url)
+        return {}
       }
-      if (method === "Target.attachToTarget") return { sessionId: "site-session" }
       if (method === "Runtime.evaluate") {
         if (params.expression.startsWith("({ origin:")) {
           return { result: { value: { origin: site, ready: "complete" } } }
@@ -213,10 +201,12 @@ test("交互轮询复用已打开的官网标签页，未登录时不创建后�
     },
     close() {},
   }
-  const result = await readAccountBundle({ reader: siteReader, allowCreate: false, timeoutMs: 2_000 })
+  const result = await readAccountBundle({ reader, timeoutMs: 2_000 })
   assert.equal(result.owner, ownerHash(17))
   assert.equal(result.quality.passed, 1)
+  assert.deepEqual(navigations, [site + "/favicon.ico"])
   assert.ok(commands.includes("Target.attachToTarget"))
-  assert.ok(!commands.includes("Target.createTarget"))
-  assert.ok(!commands.includes("Target.closeTarget"))
+  assert.ok(commands.includes("Target.createTarget"))
+  assert.ok(commands.includes("Target.closeTarget"))
+  assert.ok(!commands.includes("Target.getTargets"))
 })

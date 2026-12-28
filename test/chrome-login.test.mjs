@@ -5,7 +5,7 @@ import { setTimeout as delay } from "node:timers/promises"
 import test from "node:test"
 import { webAccount } from "../account.mjs"
 import { RetryableReadError } from "../browser.mjs"
-import { openChromeIdentity } from "../chrome-identity.mjs"
+import { openChromeIdentity, signedInTitle, watchSignedInWindow } from "../chrome-identity.mjs"
 import { listenLocal, startChromeLogin } from "../chrome-login.mjs"
 import { groupChoices, WebError } from "../routes.mjs"
 
@@ -101,6 +101,37 @@ test("交互阶段使用指定 Chrome 和临时目录，不启用自动化、调
   })
   controller.emit("exit", 0)
   await opened.closed
+})
+
+test("窗口标题只接受已登录控制台页面，连续稳定后才触发读取", async () => {
+  for (const title of [
+    "连接 Pirten 到 Magpie - Google Chrome",
+    "登录 - Pirten 开发者计划 - Google Chrome",
+    "验证失败 - Cloudflare - Google Chrome",
+    "Just a moment... - Cloudflare",
+  ]) assert.equal(signedInTitle(title), false, title)
+  for (const title of [
+    "仪表盘 - Pirten 开发者计划 - Google Chrome",
+    "API 密钥 - Pirten 开发者计划 - Google Chrome",
+    "使用记录 - Pirten 开发者计划 - Google Chrome",
+    "Dashboard - Pirten Developer Program - Google Chrome",
+  ]) assert.equal(signedInTitle(title), true, title)
+
+  const titles = [
+    "登录 - Pirten 开发者计划 - Google Chrome",
+    "验证失败 - Cloudflare - Google Chrome",
+    "仪表盘 - Pirten 开发者计划 - Google Chrome",
+    "仪表盘 - Pirten 开发者计划 - Google Chrome",
+    "仪表盘 - Pirten 开发者计划 - Google Chrome",
+  ]
+  const triggered = Promise.withResolvers()
+  const controller = new AbortController()
+  const stop = watchSignedInWindow({ pid: 1234 }, triggered.resolve, controller.signal, {
+    intervalMs: 1, stable: 3, title: async () => titles.shift() ?? "",
+  })
+  await triggered.promise
+  stop()
+  assert.deepEqual(titles, [])
 })
 
 test("只有用户确认后才读取仪表盘，绑定页和原登录身份隔离，默认清理二者", async () => {

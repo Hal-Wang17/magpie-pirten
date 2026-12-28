@@ -18,6 +18,10 @@ const statsFields = ["today_requests", "total_requests", "today_actual_cost", "t
   "today_tokens", "total_tokens", "average_duration_ms"]
 const expired = "官网未确认登录，请重新登录并等待仪表盘加载完成"
 const unavailable = "无法读取控制台，请检查网络或稍后重新登录"
+// A static same-origin resource gives the reader access to localStorage without
+// loading the dashboard application or presenting a challenge page to an
+// automated browser.
+const consolePage = "/favicon.ico"
 
 export class RetryableReadError extends WebError {}
 
@@ -375,7 +379,7 @@ async function waitForOrigin(command, origin, deadline, stopped, control, ready 
 // Only the selected public console fields leave the page; tokens and cookies
 // never enter Node's logs or account metadata.
 export async function readAccountBundle({
-  profile, owner, signal, reader, origin = site, timeoutMs = 30_000, keys = true, allowCreate = true,
+  profile, owner, signal, reader, origin = site, timeoutMs = 30_000, keys = true,
 } = {}) {
   signal?.throwIfAborted()
   const deadlineAt = Date.now() + timeoutMs
@@ -384,33 +388,15 @@ export async function readAccountBundle({
   const ownsReader = !reader
   const directory = ownsReader ? await existingIdentity(profile) : undefined
   const pipe = reader ?? startReader(directory, control)
-  let targetId, reusedTarget = false
+  let targetId
   try {
-    // During an interactive sign-in the official site is already open in this
-    // Chrome process. Read from that page instead of opening and navigating a
-    // new tab on every poll, which also keeps Cloudflare's page state intact.
-    const existing = await pipe.send("Target.getTargets").catch(() => null)
-    const sitePage = (existing?.targetInfos ?? [])
-      .filter(target => target.type === "page" && typeof target.url === "string" &&
-        (target.url === origin || target.url.startsWith(origin + "/")))
-      .sort((a, b) => Number(b.url.includes("/dashboard")) - Number(a.url.includes("/dashboard")))[0]
-    if (sitePage) {
-      targetId = sitePage.targetId
-      reusedTarget = true
-    } else {
-      if (!allowCreate) throw new RetryableReadError("等待官网登录")
-      const created = await pipe.send("Target.createTarget", { url: "about:blank", background: true })
-      targetId = created.targetId
-    }
+    const created = await pipe.send("Target.createTarget", { url: "about:blank", background: true })
+    targetId = created.targetId
     const attached = await pipe.send("Target.attachToTarget", { targetId, flatten: true })
     const command = (method, params) => pipe.send(method, params, attached.sessionId)
-    if (!reusedTarget) {
-      const navigation = await command("Page.navigate", { url: origin + "/dashboard" })
-      if (navigation.errorText) throw new RetryableReadError(unavailable)
-      await waitForOrigin(command, origin, deadlineAt, pipe.stopped, control, true)
-    } else {
-      await waitForOrigin(command, origin, deadlineAt, pipe.stopped, control, true)
-    }
+    const navigation = await command("Page.navigate", { url: origin + consolePage })
+    if (navigation.errorText) throw new RetryableReadError(unavailable)
+    await waitForOrigin(command, origin, deadlineAt, pipe.stopped, control, true)
     const evaluated = await command("Runtime.evaluate", {
       expression: bundleExpression(origin), awaitPromise: true, returnByValue: true, timeout: Math.max(1, deadlineAt - Date.now()),
     })
@@ -445,7 +431,7 @@ export async function readAccountBundle({
     if (error instanceof WebError) throw error
     throw new WebError(unavailable)
   } finally {
-    if (targetId && !reusedTarget) await pipe.send("Target.closeTarget", { targetId }).catch(() => {})
+    if (targetId) await pipe.send("Target.closeTarget", { targetId }).catch(() => {})
     if (ownsReader) await pipe.close().catch(() => {})
   }
 }
