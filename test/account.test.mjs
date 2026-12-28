@@ -37,14 +37,32 @@ test("未判卷、零值、缺字段和部分加载失败可以区分", () => {
   assert.match(fields(usageCard({ quality })).用量, /刷新/)
 })
 
-test("仅 API Key 可直接使用模型，统计入口说明如何授权", async () => {
-  const { auth } = await plugin()
+test("普通浏览器绑定的 API Key 可查询密钥用量并打开官网质量页", async () => {
+  const urls = []
+  const { auth } = await plugin({}, { fetch: async url => {
+    urls.push(url)
+    return Response.json({ usage: { total: { requests: 8 } } })
+  } })
   assert.deepEqual(auth.methods.map(m => m.type), ["api", "oauth", "oauth"])
+  assert.match(auth.methods[0].prompts[0].message, /https:\/\/free\.pirten\.com\/keys/)
   assert.match(auth.methods[1].label, /浏览器/)
   assert.ok((await auth.usage(() => null)).error)
-  const result = await auth.usage(() => ({ key: randomUUID() }))
-  assert.match(result.windows[0].display, /浏览器网页登录/)
-  assert.equal(result.error, undefined)
+  const saved = await auth.methods[0].authorize({ apiKey: randomUUID() })
+  const result = await auth.usage(() => saved)
+  assert.deepEqual(urls, ["https://free.pirten.com/v1/usage"])
+  assert.equal(result.windows.length, 4)
+  assert.equal(fields(result).请求, "今日 — · 累计 8")
+  assert.deepEqual(await auth.action(() => saved, null, { id: "quality" }), { url: "https://free.pirten.com/quality" })
+})
+
+test("自定义网关的密钥不会用于官网用量查询", async () => {
+  let calls = 0
+  const { auth } = await plugin({}, { baseUrl: "https://example.org/v1", fetch: async () => { calls++ } })
+  for (const metadata of [undefined, { pirtenLogin: "system-browser" }]) {
+    const card = await auth.usage(() => ({ access: randomUUID(), metadata }))
+    assert.match(fields(card).用量, /自定义网关/)
+  }
+  assert.equal(calls, 0)
 })
 
 function fixture(overrides = {}) {
@@ -55,10 +73,20 @@ function fixture(overrides = {}) {
   return { owner: randomUUID(), family: "chrome", profile: randomUUID(), quality, stats, routes, discard() {}, ...overrides }
 }
 
-async function picker(start) {
+async function startAutomatic(start) {
   const first = await fetch(start.url)
-  assert.equal(first.headers.get("refresh"), "2")
-  assert.match(await first.text(), /请保持专用窗口打开.*自动读取线路.*自动关闭/)
+  assert.equal(first.headers.get("refresh"), null)
+  assert.match(await first.text(), /打开专用窗口自动读取线路/)
+  const opened = await fetch(start.url, {
+    method: "POST", headers: { origin: new URL(start.url).origin },
+    body: new URLSearchParams({ mode: "auto" }), redirect: "manual",
+  })
+  assert.equal(opened.status, 303)
+  assert.equal(opened.headers.get("location"), new URL(start.url).pathname)
+}
+
+async function picker(start) {
+  await startAutomatic(start)
   const next = await fetch(start.url)
   assert.equal(next.headers.get("cache-control"), "no-store")
   assert.match(next.headers.get("content-security-policy"), /form-action 'self'/)
@@ -175,7 +203,7 @@ test("账号不符或原线路失效时主动结束回调并清理专用配置",
   for (const [owner, expected] of [[randomUUID(), /账号不一致/], [data.owner, /原线路/]]) {
     const account = { metadata: { pirtenOwner: owner, pirtenRoute: randomUUID() } }
     const start = await web.systemMethod.authorize({}, { signal: t.signal, account })
-    await fetch(start.url)
+    await startAutomatic(start)
     const failure = await start.callback()
     assert.equal(failure.type, "failed")
     assert.match(failure.error, expected)
@@ -190,7 +218,10 @@ test("取消登录后到达的账号结果被释放，底层异常正文不会�
   const controller = new AbortController()
   const web = webAccount({ systemReader: () => pending.promise })
   const start = await web.systemMethod.authorize({}, { signal: controller.signal })
-  await fetch(start.url)
+  await startAutomatic(start)
+  const waiting = await fetch(start.url)
+  assert.equal(waiting.headers.get("refresh"), "2")
+  assert.match(await waiting.text(), /请保持专用窗口打开.*自动读取线路.*自动关闭/)
   controller.abort()
   assert.match((await start.callback()).error, /取消/)
   pending.resolve(fixture({ discard: released.resolve }))
@@ -198,7 +229,7 @@ test("取消登录后到达的账号结果被释放，底层异常正文不会�
   const privateText = randomUUID()
   const fail = webAccount({ systemReader: async () => { throw new Error(privateText) } })
   const next = await fail.systemMethod.authorize({}, { signal: t.signal })
-  await fetch(next.url)
+  await startAutomatic(next)
   const result = await next.callback()
   assert.equal(result.type, "failed")
   assert.ok(!result.error.includes(privateText))
@@ -217,6 +248,7 @@ test("连接页允许在原登录中重试，同一按钮只能使用一次", as
   } })
   const start = await web.systemMethod.authorize({}, { signal: t.signal })
   const current = async () => (await fetch(start.url)).text()
+  await startAutomatic(start)
   assert.match(await current(), /正在读取 Pirten 线路/)
   next.resolve()
   const retryPage = await current()
@@ -245,6 +277,7 @@ test("取消等待中的重试会释放后台任务和本机监听", { timeout: 
     signal.throwIfAborted()
   } })
   const start = await web.systemMethod.authorize({}, { signal: controller.signal })
+  await startAutomatic(start)
   assert.match(await (await fetch(start.url)).text(), /重新打开专用窗口/)
   controller.abort()
   assert.match((await start.callback()).error, /取消/)
@@ -296,7 +329,7 @@ test("v0.7 已绑定密钥继续查询网关用量，卡片按钮仅打开官网
       assert.deepEqual(await auth.action(get, null, { id }), { url: "https://free.pirten.com/" + id })
     }
     await assert.rejects(auth.action(get, null, { id: "../login" }), /不支持/)
-    await assert.rejects(auth.action(() => ({ key }), null, { id: "quality" }), /不支持/)
+    await assert.rejects(auth.action(() => null, null, { id: "quality" }), /不支持/)
   }
   assert.equal(reads.length, 2)
 })

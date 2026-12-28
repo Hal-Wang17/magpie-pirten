@@ -10,6 +10,23 @@ export const systemAccount = "system-account"
 const cancel = { type: "failed", error: "已取消登录" }
 const timeout = { type: "failed", error: "登录页已过期，请在 Magpie 中重新登录" }
 const template = readFileSync(new URL("./login.html", import.meta.url), "utf8")
+const switchToBrowser = '<form method="post"><button name="mode" value="manual" class="secondary">改用普通浏览器登录</button></form>'
+const chooseLogin = [
+  "<h1>连接 Pirten 到 Magpie</h1>",
+  "<p>遇到 Cloudflare 验证失败时，建议用日常浏览器登录官网，再回 Magpie 第 1 项绑定所选线路的 API Key。</p>",
+  '<form method="post"><button name="mode" value="manual">使用普通浏览器登录</button></form>',
+  "<hr>",
+  "<p>专用窗口支持自动读取线路和账号统计。Cloudflare 可能拒绝自动化浏览器。</p>",
+  '<form method="post"><button name="mode" value="auto" class="secondary">打开专用窗口自动读取线路</button></form>',
+  "<small>本机连接页有效期为 5 分钟。</small>",
+].join("\n")
+const manualGuide = [
+  "<h1>使用普通浏览器登录</h1>",
+  "<p>在 Pirten 官网完成登录和验证，复制所选线路的 API Key。</p>",
+  '<a class="primary" href="https://free.pirten.com/keys" target="_blank" rel="noopener noreferrer" referrerpolicy="no-referrer">打开 Pirten 密钥页 ↗</a>',
+  "<p>回到 Magpie 的 Pirten 登录菜单，选择<strong>第 1 项 API Key 登录</strong>，在密钥框粘贴并确认。</p>",
+  "<small>专用窗口登录已结束。卡片显示密钥用量，通过率和并发上限可在官网查看。</small>",
+].join("\n")
 const pending = [
   "<h1>在 Pirten 官网登录</h1>",
   "<p>请在专用窗口完成登录和网站验证。<strong>请保持专用窗口打开</strong>，插件会自动读取线路，成功后自动关闭该窗口。</p>",
@@ -32,6 +49,7 @@ function recoveryPage(retry) {
     '<p role="alert">' + escapeText(retry.message) + '</p>',
     '<p>' + tip + '</p>',
     '<form method="post"><button type="submit" name="retry" value="' + retry.value + '">' + action + '</button></form>',
+    switchToBrowser,
   ].join("\n")
 }
 
@@ -55,6 +73,7 @@ function picker(choices) {
 }
 
 function reply(response, status, content) {
+  const waiting = [pending, reading, retrying, interactive].includes(content)
   response.writeHead(status, {
     "Content-Type": "text/html; charset=utf-8",
     "Cache-Control": "no-store",
@@ -62,10 +81,15 @@ function reply(response, status, content) {
     "Referrer-Policy": "same-origin",
     "X-Content-Type-Options": "nosniff",
     "X-Frame-Options": "DENY",
-    ...([pending, reading, retrying, interactive].includes(content) ? { Refresh: "2" } : {}),
+    ...(waiting ? { Refresh: "2" } : {}),
     Connection: "close",
   })
-  response.end(template.replace("<!-- content -->", () => content))
+  response.end(template.replace("<!-- content -->", () => waiting ? content + switchToBrowser : content))
+}
+
+function redirect(response, address) {
+  response.writeHead(303, { Location: address.pathname, "Cache-Control": "no-store", Connection: "close" })
+  response.end()
 }
 
 async function selection(request) {
@@ -130,10 +154,7 @@ export async function startSystemLogin(signal, timeoutMs = 300_000, {
       }
       if (done) return reply(response, 410, "此登录页已失效。")
       if (request.method === "GET") {
-        if (!started) {
-          started = true
-          void load()
-        }
+        if (!started) return reply(response, 200, chooseLogin)
         if (retry) return reply(response, 200, recoveryPage(retry))
         return reply(response, 200, choices.length ? picker(choices) : status)
       }
@@ -141,16 +162,29 @@ export async function startSystemLogin(signal, timeoutMs = 300_000, {
         return reply(response, 403, "请从本机连接页选择线路。")
       }
       const params = await selection(request)
-      if (!done && retry && params?.get("retry") === retry.value) {
+      if (done) return reply(response, 410, "此登录页已失效。")
+      if (params?.get("mode") === "manual") {
+        reply(response, 200, manualGuide)
+        settle({ type: "failed", error: "已切换到普通浏览器，请选择第 1 项 API Key 登录完成绑定。" })
+        return
+      }
+      if (params?.get("mode") === "auto") {
+        redirect(response, address)
+        if (!started) {
+          started = true
+          void load()
+        }
+        return
+      }
+      if (retry && params?.get("retry") === retry.value) {
         const resume = retry.resolve
         retry = undefined
-        response.writeHead(303, { Location: address.pathname, "Cache-Control": "no-store", Connection: "close" })
-        response.end()
+        redirect(response, address)
         resume()
         return
       }
       const choice = choices.find(choice => choice.value === params?.get("route"))
-      if (!choice || done) return reply(response, 400, "请返回连接页重新选择线路。")
+      if (!choice) return reply(response, 400, "请返回连接页重新选择线路。")
       const saved = connect(account, choice.route)
       reply(response, 200, "<h1>已选择线路</h1><p>请返回 Magpie 查看登录结果。现在可以关闭此页。</p>")
       settle(saved)
@@ -197,7 +231,7 @@ export async function startSystemLogin(signal, timeoutMs = 300_000, {
   }
   return {
     method: "auto", url: address.href,
-    instructions: "请在系统默认浏览器的专用窗口完成登录和验证，保持窗口打开。线路读取成功后窗口会自动关闭，请回到本机连接页选择线路。",
+    instructions: "在连接页选择普通浏览器或专用窗口。若 Cloudflare 验证失败，请用普通浏览器登录官网，再回到第 1 项绑定 API Key。",
     async callback(_code, { signal: callbackSignal } = {}) {
       if (callbackSignal?.aborted) abort()
       callbackSignal?.addEventListener("abort", abort, { once: true })

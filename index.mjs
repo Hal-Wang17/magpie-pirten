@@ -111,7 +111,7 @@ export const PirtenPlugin = async (input = {}, options = {}) => {
   const baseUrl = new URL(options.baseUrl ?? API).href.replace(/\/+$/, "")
   const origin = new URL(baseUrl).origin
   const models = async () => modelCatalog(baseUrl)
-  const web = webAccount({ fetchImpl })
+  const web = webAccount({ fetchImpl, apiOrigin: origin })
 
   function handoffEnabled() {
     const setting = options.auto_handoff ?? input.magpie?.options?.(PROVIDER)?.auto_handoff
@@ -185,11 +185,11 @@ export const PirtenPlugin = async (input = {}, options = {}) => {
       loader,
       methods: [{
         type: "api",
-        label: "Pirten API Key 登录",
+        label: "Pirten API Key 登录（普通浏览器，密钥用量）",
         prompts: [{
           type: "password",
           key: "apiKey",
-          message: `请输入在 ${KEYS_URL} 签约后生成的 API Key。仅用于个人非敏感编程，脱敏对话按授权用于训练、评测和商业许可。`,
+          message: `请在普通浏览器打开 ${WEBSITE}keys，复制所选线路的 API Key 到此处。新用户请先在 ${KEYS_URL} 签约。仅用于个人非敏感编程，脱敏对话按授权用于训练、评测和商业许可。`,
         }],
         async authorize(values = {}, { signal } = {}) {
           if (signal?.aborted) return { type: "failed", error: "已取消登录" }

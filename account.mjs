@@ -80,7 +80,9 @@ async function systemUsage(fetchImpl, key, signal) {
   }
 }
 
-export function webAccount({ login = openLogin, dashboard = readDashboard, systemReader, fetchImpl = globalThis.fetch } = {}) {
+export function webAccount({
+  login = openLogin, dashboard = readDashboard, systemReader, fetchImpl = globalThis.fetch, apiOrigin = site,
+} = {}) {
   const readings = new Map()
   const pending = new Map()
 
@@ -98,7 +100,7 @@ export function webAccount({ login = openLogin, dashboard = readDashboard, syste
 
   const systemMethod = {
     type: "oauth",
-    label: "系统默认浏览器登录（官网账号、选择线路、账号统计）",
+    label: "系统默认浏览器登录（普通浏览器指引或专用窗口选择线路）",
     authorize(_values, { signal, account } = {}) {
       return startSystemLogin(signal, undefined, {
         read: systemReader,
@@ -122,7 +124,7 @@ export function webAccount({ login = openLogin, dashboard = readDashboard, syste
 
   const method = {
     type: "oauth",
-    label: "浏览器网页登录（账号统计，使用已有 API Key）",
+    label: "专用浏览器网页登录（按密钥名称选择，账号统计）",
     prompts: [{
       type: "text", key: "keyName", optional: true,
       message: "官网的 API Key 名称（多个可用密钥时填写，留空自动选择唯一可用密钥）",
@@ -133,7 +135,7 @@ export function webAccount({ login = openLogin, dashboard = readDashboard, syste
         const session = await login(signal)
         return {
           url: "", method: "auto", opened: true,
-          instructions: "请在独立浏览器窗口登录 Pirten 并进入控制台。将使用当前账号已有的 API Key，并在此浏览器中保留登录以刷新统计。",
+          instructions: "请在专用窗口登录 Pirten 并进入控制台。若 Cloudflare 验证失败，请在日常浏览器登录官网，再用第 1 项绑定 API Key。",
           async callback(_code, { signal: callbackSignal } = {}) {
             try {
               const keyName = String(values?.keyName ?? "").trim()
@@ -161,12 +163,10 @@ export function webAccount({ login = openLogin, dashboard = readDashboard, syste
     const auth = await getAuth()
     if (!(auth?.key || auth?.access)) return { error: "请先登录 Pirten", windows: [] }
     signal?.throwIfAborted()
-    if (auth.metadata?.pirtenLogin === systemLogin) {
-      return systemUsage(fetchImpl, auth.key ?? auth.access, signal)
-    }
     const { pirtenProfile: profile, pirtenOwner: owner, pirtenBrowser: family, pirtenRouteName: routeName } = auth.metadata ?? {}
-    if (!profile || !owner) {
-      return { plan: "Pirten API Key", windows: [row("质量与用量", "请使用系统默认浏览器登录或浏览器网页登录查看")] }
+    if (auth.metadata?.pirtenLogin === systemLogin || !profile || !owner) {
+      if (apiOrigin !== site) return { plan: "Pirten API Key", windows: [row("用量", "请在自定义网关查看")] }
+      return systemUsage(fetchImpl, auth.key || auth.access, signal)
     }
     const cached = readings.get(profile)
     if (!asked && cached?.owner === owner && Date.now() - cached.time < 60_000) return cached.card
@@ -203,7 +203,7 @@ export function webAccount({ login = openLogin, dashboard = readDashboard, syste
 
   async function action(getAuth, _provider, { id }) {
     const auth = await getAuth()
-    if (![systemLogin, systemAccount].includes(auth?.metadata?.pirtenLogin) || !dashboardActions.some(item => item.id === id)) {
+    if (!(auth?.key || auth?.access) || !dashboardActions.some(item => item.id === id)) {
       throw new WebError("当前账号不支持此操作")
     }
     return { url: site + "/" + id }
