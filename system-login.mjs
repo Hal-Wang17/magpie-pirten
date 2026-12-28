@@ -12,21 +12,21 @@ const timeout = { type: "failed", error: "登录页已过期，请在 Magpie 中
 const template = readFileSync(new URL("./login.html", import.meta.url), "utf8")
 const pending = [
   "<h1>在 Pirten 官网登录</h1>",
-  "<p>请在新打开的专用窗口完成登录和验证。进入控制台后，<strong>关闭专用窗口</strong>，保留此页。</p>",
-  "<p role=\"status\">正在等待登录，随后会在这里显示可用线路…</p>",
+  "<p>请在专用窗口完成登录和网站验证。<strong>请保持专用窗口打开</strong>，插件会自动读取线路，成功后自动关闭该窗口。</p>",
+  '<p role="status">正在等待官网登录，请保留此页以便选择线路…</p>',
   "<small>本次连接在 5 分钟内有效。系统浏览器会为此账号保存独立的登录状态。</small>",
 ].join("\n")
-const reading = '<h1>正在读取 Pirten 线路</h1><p role="status">专用窗口已关闭。正在核对账号和可用线路，请保留此页。</p>'
+const reading = '<h1>正在读取 Pirten 线路</h1><p role="status">正在专用窗口核对账号和可用线路。读取成功后窗口会自动关闭，请保留此页。</p>'
 const interactive = [
   "<h1>在专用窗口完成验证</h1>",
-  "<p>请在 Pirten 官网完成登录和验证，进入左侧的 <strong>API 密钥</strong> 页面。</p>",
+  "<p>如官网提示登录或验证，请在专用窗口完成操作。</p>",
   '<p role="status">请保持窗口打开。读取成功后窗口会自动关闭，请在此页选择线路。</p>',
 ].join("\n")
 const retrying = '<h1>正在重试读取线路</h1><p role="status">上一次读取未完成，正在使用同一浏览器配置重试。</p>'
 
 function recoveryPage(retry) {
   const action = retry.showWindow ? "重新打开专用窗口" : "重试读取线路"
-  const tip = retry.showWindow ? "请在重新打开的窗口登录并进入「API 密钥」。保持窗口打开，插件将在同一窗口读取线路。" : "可以在本次连接有效期内使用刚才的登录状态重试。"
+  const tip = retry.showWindow ? "请在重新打开的专用窗口完成登录，读取成功后窗口会自动关闭。" : "请保持专用窗口打开，检查官网提示后在此重试。"
   return [
     '<h1>线路读取未完成</h1>',
     '<p role="alert">' + escapeText(retry.message) + '</p>',
@@ -197,7 +197,7 @@ export async function startSystemLogin(signal, timeoutMs = 300_000, {
   }
   return {
     method: "auto", url: address.href,
-    instructions: "请在系统默认浏览器的专用窗口登录 Pirten，进入控制台后关闭专用窗口，在本机连接页选择线路。",
+    instructions: "请在系统默认浏览器的专用窗口完成登录和验证，保持窗口打开。线路读取成功后窗口会自动关闭，请回到本机连接页选择线路。",
     async callback(_code, { signal: callbackSignal } = {}) {
       if (callbackSignal?.aborted) abort()
       callbackSignal?.addEventListener("abort", abort, { once: true })

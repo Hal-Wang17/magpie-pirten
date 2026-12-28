@@ -4,7 +4,7 @@ import { lstat, mkdir, rm } from "node:fs/promises"
 import { homedir } from "node:os"
 import { dirname, isAbsolute, join } from "node:path"
 import { setTimeout as delay } from "node:timers/promises"
-import { detectDefaultBrowser, launchNativeWindow } from "./native-window.mjs"
+import { detectDefaultBrowser } from "./native-window.mjs"
 
 const site = "https://free.pirten.com"
 const dashboard = site + "/dashboard"
@@ -101,11 +101,14 @@ function matches(response, path) {
   return url.origin === site && url.pathname === path && response.request().method() === "GET"
 }
 
-async function checkAccess(response, label) {
+// Interactive sign-in can wait for the user to complete a challenge in place.
+async function checkAccess(response, label, interactive = false) {
+  const status = response.status()
+  if (interactive && (status === 401 || status === 403)) return false
   if (await response.headerValue("cf-mitigated") === "challenge") {
+    if (interactive) return false
     throw new SessionRequired("Pirten " + label + "需要再次完成 Cloudflare 验证")
   }
-  const status = response.status()
   if (status === 401) throw new SessionRequired("Pirten " + label + "返回 HTTP 401，请重新验证账号")
   if (status === 403) throw new SessionRequired("Pirten " + label + "拒绝访问（HTTP 403），请在专用窗口确认访问权限")
   if (status >= 400) {
@@ -113,11 +116,11 @@ async function checkAccess(response, label) {
     if (status === 408 || status >= 500) throw new TemporaryReadError(reason)
     throw new WebError(reason + "，请稍后再试")
   }
+  return true
 }
 
-// Allow the site to renew a session after 401. An explicit challenge needs
-// the user's attention even when it only affects one of the API requests.
-async function field(page, name, timeout, interactive = false) {
+// Allow the site to renew a session after 401.
+async function field(page, name, timeout) {
   const label = name === "keys" ? "线路接口" : "账号接口"
   let unauthorized = false
   const response = await page.waitForResponse(r => {
@@ -125,12 +128,16 @@ async function field(page, name, timeout, interactive = false) {
     if (r.ok()) return true
     const status = r.status?.()
     if (status === 401) unauthorized = true
-    return (!interactive && status === 403) || status === 429
+    return status === 403 || status === 429
   }, { timeout }).catch(error => {
     if (unauthorized) throw new SessionRequired("Pirten " + label + "返回 HTTP 401，未能恢复登录状态")
     throw error
   })
   if (!response.ok()) await checkAccess(response, label)
+  return readField(response, name)
+}
+
+async function readField(response, name) {
   const body = await response.json()
   if (name === "owner") {
     const id = body?.data?.id
@@ -202,11 +209,8 @@ export function availableRoutes(items, groups) {
   })
 }
 
-// A slow or unavailable dashboard must not prevent selecting an existing route.
-// Attach the listeners before navigation so even cached, early responses count.
-async function pageData(page, url, names, timeout, interactive = false) {
+async function navigate(page, url, timeout, interactive = false) {
   const label = url === dashboard ? "仪表盘" : "API 密钥页"
-  const data = Promise.allSettled(names.map(name => field(page, name, timeout, interactive)))
   let response
   try {
     response = await page.goto(url, { waitUntil: "commit", timeout: Math.min(timeout, 30_000) })
@@ -218,10 +222,15 @@ async function pageData(page, url, names, timeout, interactive = false) {
     if (/net::ERR_CERT_/.test(error.message)) throw new WebError("Pirten " + label + "证书验证失败，请检查网络和系统时间")
     throw new TemporaryReadError("浏览器未能加载 Pirten " + label + "，请检查网络连接")
   }
-  // During a user-requested recovery, keep the visible page alive across
-  // sign-in and website challenges. Only successful endpoint responses count.
-  if (response && !(interactive && [401, 403].includes(response.status()))) await checkAccess(response, label)
-  const results = interactive ? await data : await Promise.race([
+  return response ? checkAccess(response, label, interactive) : true
+}
+
+// Attach listeners before navigation so even cached, early responses count.
+async function pageData(page, url, names, timeout) {
+  const label = url === dashboard ? "仪表盘" : "API 密钥页"
+  const data = Promise.allSettled(names.map(name => field(page, name, timeout)))
+  await navigate(page, url, timeout)
+  const results = await Promise.race([
     data,
     page.waitForURL(url => url.origin === site && url.pathname === "/login", {
       waitUntil: "commit", timeout: 0,
@@ -236,17 +245,19 @@ async function pageData(page, url, names, timeout, interactive = false) {
   })
 }
 
+function needsGroups(items) {
+  return items.some(item => (item?.group_id ?? item?.group?.id) != null && !item.group?.name && !item.group_name)
+}
+
 export async function loginKeys(page, login, expectedOwner) {
-  // Group metadata is optional. Some responses already include group names.
-  const timeout = login.interactive ? loginTimeout : 30_000
-  const groups = login.routes && field(page, "groups", timeout, login.interactive).catch(() => undefined)
-  const [owner, items] = await pageData(page, keysPage, ["owner", "keys"], timeout, login.interactive)
+  const timeout = 30_000
+  const groups = login.routes && field(page, "groups", timeout).catch(() => undefined)
+  const [owner, items] = await pageData(page, keysPage, ["owner", "keys"], timeout)
   if (!owner) throw new TemporaryReadError("API 密钥页未返回有效的账号信息")
   if (expectedOwner && owner !== expectedOwner) throw new WebError("API 密钥页与控制台的账号不一致，请重新网页登录")
   if (!Array.isArray(items)) throw new TemporaryReadError("API 密钥页未返回线路列表")
   if (!login.routes) return { owner, key: selectKey(items, login) }
-  const needsGroups = items.some(item => (item?.group_id ?? item?.group?.id) != null && !item.group?.name && !item.group_name)
-  const names = needsGroups ? await Promise.race([groups, delay(750)]) : undefined
+  const names = needsGroups(items) ? await Promise.race([groups, delay(750)]) : undefined
   return { owner, routes: availableRoutes(items, names) }
 }
 
@@ -308,66 +319,201 @@ export async function openLogin(signal) {
   }
 }
 
-// A recovery login must read the result in the very same tab. Closing the
-// window and trying the background reader again could lose that session.
-async function readRoutes(directory, family, signal, interactive) {
-  let context
+// Observe the site's own requests in this tab. The polling loop only checks
+// local state, so a login form or a challenge can stay open without reloads.
+async function waitForRoutes(page, signal, progress, recover) {
+  let state = {}
+  let retried = false
+  const verifying = () => state.challenge || state.owner?.verifying || state.keys?.verifying
+  const currentPath = () => {
+    const url = new URL(page.url())
+    return url.origin === site ? url.pathname : undefined
+  }
+  function navigated(frame) {
+    if (frame !== page.mainFrame()) return
+    const path = currentPath()
+    if (!path || path === "/login") {
+      state = {}
+      progress?.("window")
+    } else if (state.challenge) {
+      state.challenge = false
+      if (state.reading) state.reading = Date.now()
+      progress?.(state.reading ? "reading" : "window")
+    }
+  }
+
+  // Bind each request to the login attempt in which it started. Responses
+  // from a previous account can finish after a redirect to the login form.
+  async function observe(request) {
+    const attempt = state
+    let name
+    let field
+    try {
+      if (request.method() !== "GET" || request.frame() !== page.mainFrame()) return
+      const url = new URL(request.url())
+      if (url.origin !== site) return
+      name = Object.keys(paths).find(key => paths[key] === url.pathname)
+      if (!name) return
+      const fromLogin = currentPath() === "/login"
+      // Only the newest request for each field belongs to the current read.
+      // A retry must finish before an earlier challenge can be cleared.
+      field = { verifying: attempt[name]?.verifying }
+      attempt[name] = field
+      const response = await request.response()
+      if (attempt !== state || attempt[name] !== field) return
+      // An anonymous check on the login form can finish after sign-in. The
+      // dashboard may only load stats. Identity is still required on /keys.
+      if (fromLogin && !response?.ok()) {
+        delete attempt[name]
+        return
+      }
+      if (!response || !matches(response, paths[name])) return
+      if (!response.ok()) {
+        if (name !== "keys" && name !== "owner") return
+        const label = name === "keys" ? "线路接口" : "账号接口"
+        const allowed = await checkAccess(response, label, true)
+        if (attempt !== state || attempt[name] !== field) return
+        field.verifying = !allowed
+        if (field.verifying) progress?.("interactive")
+        return
+      }
+      const value = await readField(response, name)
+      if (attempt !== state || attempt[name] !== field) return
+      if (name === "owner" || name === "keys") {
+        const wasVerifying = verifying()
+        field.verifying = false
+        attempt.challenge = false
+        if (wasVerifying && !verifying()) {
+          if (attempt.reading) attempt.reading = Date.now()
+          progress?.(attempt.reading ? "reading" : "window")
+        }
+      }
+      if (value === undefined) return
+      if (name === "owner") {
+        if (attempt.expected && attempt.expected !== value) throw new SessionRequired("API 密钥页与控制台的账号不一致，请重新网页登录")
+        attempt.expected = value
+      }
+      if (name === "keys") field.receivedAt = Date.now()
+      field.value = name === "quality" || name === "stats" ? true : value
+    } catch (error) {
+      if (field && error instanceof WebError) {
+        field.verifying = false
+        field.error = error
+      }
+    }
+  }
+
+  page.on("request", observe)
+  page.on("framenavigated", navigated)
+  let destination = dashboard
   try {
-    context = await reopenProfile(() => launch(directory, !interactive, signal, family), signal)
-    const page = context.pages()[0] ?? await context.newPage()
-    return await loginKeys(page, { routes: true, interactive })
+    while (true) {
+      signal?.throwIfAborted()
+      if (page.isClosed()) throw new SessionRequired("专用窗口已提前关闭，请重新打开并保持窗口打开")
+      try {
+        if (destination) {
+          const loaded = await navigate(page, destination, 30_000, true)
+          destination = undefined
+          if (!loaded) {
+            state.challenge = true
+            progress?.("interactive")
+          }
+        }
+        const path = currentPath()
+        const owner = state.owner?.value
+        const dashboardReady = owner || (!state.owner && (state.quality?.value || state.stats?.value))
+        if (path === "/dashboard" && !state.reading && !verifying() && dashboardReady) {
+          // A full navigation to /keys must confirm the account again.
+          state = { expected: owner, reading: Date.now() }
+          progress?.("reading")
+          destination = keysPage
+          continue
+        }
+        if (path === "/keys" && !verifying()) {
+          if (!state.reading) {
+            state.reading = Date.now()
+            progress?.("reading")
+          }
+          const error = state.owner?.error ?? state.keys?.error
+          if (error) throw error
+          const items = state.keys?.value
+          const groups = state.groups?.value
+          if (owner && Array.isArray(items)) {
+            if (groups || !needsGroups(items) || Date.now() - state.keys.receivedAt >= 750) {
+              if (!usableKeys(items).length) throw new WebError("暂无可用线路，请在 Pirten 官网检查签约、密钥状态和额度后重试")
+              return { owner, routes: availableRoutes(items, groups) }
+            }
+          } else if (Date.now() - state.reading >= 30_000) {
+            throw new TemporaryReadError("读取 Pirten 账号和线路超时")
+          }
+        }
+      } catch (error) {
+        signal?.throwIfAborted()
+        if (page.isClosed() || error instanceof SessionRequired || !(error instanceof WebError)) throw error
+        if (error instanceof TemporaryReadError && !retried) {
+          const failed = state
+          retried = true
+          progress?.("retrying")
+          await delay(600, undefined, { signal })
+          if (state !== failed || verifying() || (state.owner?.value && Array.isArray(state.keys?.value))) continue
+        } else {
+          if (!recover) throw error
+          await recover(error.message, false)
+          retried = false
+        }
+        destination = state.reading ? keysPage : dashboard
+        state = state.reading ? { expected: state.expected, reading: Date.now() } : {}
+        progress?.(state.reading ? "reading" : "window")
+        continue
+      }
+      await delay(350, undefined, { signal })
+    }
+  } finally {
+    page.off("request", observe)
+    page.off("framenavigated", navigated)
+  }
+}
+
+async function readRoutes(directory, family, signal, open, progress, recover) {
+  let context
+  let page
+  try {
+    context = await reopenProfile(() => open(directory, false, signal, family), signal)
+    page = context.pages()[0] ?? await context.newPage()
+    return await waitForRoutes(page, signal, progress, recover)
   } catch (error) {
     signal?.throwIfAborted()
+    if (page?.isClosed()) throw new SessionRequired("专用窗口已提前关闭，请重新打开并保持窗口打开")
     if (error instanceof WebError) throw error
     if (error.code === "ERR_MODULE_NOT_FOUND" || error.code === "MODULE_NOT_FOUND") {
       throw new WebError("缺少浏览器组件 playwright-core，请重新安装 Magpie 的 Pirten 插件")
     }
-    if (interactive && context) throw new SessionRequired("验证窗口在读取线路前已关闭，请保持窗口打开直到出现线路选择")
-    if (context) throw new TemporaryReadError("后台浏览器在读取 Pirten 线路时中断")
-    if (error.name === "TimeoutError") throw new TemporaryReadError("启动 Pirten 后台浏览器超时")
-    throw new TemporaryReadError("无法用刚才的专用配置启动后台浏览器，请确认专用窗口已全部关闭")
+    if (context) throw new SessionRequired("专用窗口读取中断，请重新打开并完成验证")
+    throw new TemporaryReadError("无法启动 Pirten 专用窗口，请检查系统浏览器后重试")
   } finally {
     await context?.close().catch(() => {})
   }
 }
 
 export async function readSystemAccount(signal, {
-  detect = detectDefaultBrowser, open = launchNativeWindow, progress, recover,
+  detect = detectDefaultBrowser, open = launch, progress, recover,
 } = {}) {
   signal?.throwIfAborted()
   const family = await detect()
   if (!family) throw new WebError("系统默认浏览器登录支持 Chrome、Edge 或 Chromium，请检查系统 HTTPS 默认应用")
-  const path = executable(family)
   const { profile, directory, discard } = await createProfile()
-  let interactive = false
-  let autoRetry = true
   try {
-    progress?.("window")
-    try {
-      await open(path, directory, signal)
-    } catch (error) {
-      signal?.throwIfAborted()
-      throw new WebError(error.message === "浏览器登录窗口异常退出"
-        ? "Pirten 专用窗口异常退出，请重新打开登录窗口" : "无法启动 Pirten 专用登录窗口")
-    }
     while (true) {
       signal?.throwIfAborted()
-      progress?.(interactive ? "interactive" : autoRetry ? "reading" : "retrying")
+      progress?.("window")
       try {
-        const account = await readRoutes(directory, family, signal, interactive)
+        const account = await readRoutes(directory, family, signal, open, progress, recover)
         signal?.throwIfAborted()
         return { ...account, profile, family, discard }
       } catch (error) {
         signal?.throwIfAborted()
-        if (!interactive && error instanceof TemporaryReadError && autoRetry) {
-          autoRetry = false
-          await delay(600, undefined, { signal })
-          continue
-        }
         if (!recover || !(error instanceof SessionRequired || error instanceof TemporaryReadError || error instanceof ProfileBusy)) throw error
-        interactive = interactive || error instanceof SessionRequired
-        await recover(error.message, interactive)
-        autoRetry = true
+        await recover(error.message, true)
       }
     }
   } catch (error) {

@@ -1,8 +1,7 @@
 import childProcess from "node:child_process"
 import os from "node:os"
-import { isAbsolute, win32 } from "node:path"
+import { win32 } from "node:path"
 
-const dashboard = "https://free.pirten.com/dashboard"
 const httpsChoice = "HKCU\\Software\\Microsoft\\Windows\\Shell\\Associations\\UrlAssociations\\https\\UserChoice"
 const macHandler = [
   'ObjC.import("AppKit")',
@@ -45,51 +44,4 @@ export async function detectDefaultBrowser() {
   } catch {
     return undefined
   }
-}
-
-export async function launchNativeWindow(executablePath, directory, signal) {
-  signal?.throwIfAborted()
-  if (![executablePath, directory].every(path => typeof path === "string" && isAbsolute(path))) {
-    throw new Error("浏览器程序和专用目录需要使用绝对路径")
-  }
-
-  let child
-  try {
-    child = childProcess.spawn(executablePath, [
-      "--user-data-dir=" + directory, "--no-first-run", "--no-default-browser-check",
-      "--disable-background-mode", dashboard,
-    ], { shell: false, stdio: "ignore" })
-  } catch {
-    throw new Error("无法启动浏览器登录窗口")
-  }
-
-  return new Promise((resolve, reject) => {
-    function finish(error) {
-      signal?.removeEventListener("abort", cancel)
-      child.off("error", failed)
-      child.off("exit", exited)
-      if (signal?.aborted) reject(signal.reason)
-      else if (error) reject(error)
-      else resolve()
-    }
-    function failed() {
-      finish(new Error("无法启动浏览器登录窗口"))
-    }
-    function exited(code) {
-      finish(code === 0 ? undefined : new Error("浏览器登录窗口异常退出"))
-    }
-    function cancel() {
-      // A failed spawn has no PID and will emit an error on the next tick.
-      if (!child.pid) return
-      try {
-        if (!child.kill("SIGTERM")) finish()
-      } catch {
-        finish()
-      }
-    }
-    child.once("error", failed)
-    child.once("exit", exited)
-    signal?.addEventListener("abort", cancel, { once: true })
-    if (signal?.aborted) cancel()
-  })
 }

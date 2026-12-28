@@ -58,7 +58,7 @@ function fixture(overrides = {}) {
 async function picker(start) {
   const first = await fetch(start.url)
   assert.equal(first.headers.get("refresh"), "2")
-  assert.match(await first.text(), /关闭专用窗口/)
+  assert.match(await first.text(), /请保持专用窗口打开.*自动读取线路.*自动关闭/)
   const next = await fetch(start.url)
   assert.equal(next.headers.get("cache-control"), "no-store")
   assert.match(next.headers.get("content-security-policy"), /form-action 'self'/)
@@ -454,7 +454,7 @@ test("控制台仅读取同源成功的统计响应，登录期间才进入 API 
   await assert.rejects(collectDashboard(browser, {}), /账号不一致/)
 })
 
-test("系统浏览器关闭后直接从 API 密钥页读取线路，仪表盘超时独立于登录", async () => {
+test("API 密钥页可独立读取线路，仪表盘超时不影响选线", async () => {
   const key = randomUUID()
   const owner = { data: { id: 42 } }
   const items = { data: { items: [{ key, status: "active", group_id: 12 }] } }
@@ -522,7 +522,7 @@ test("控制台跳转登录页时及时提示重新登录", async () => {
   await assert.rejects(loginKeys(page, { routes: true }), /API 密钥页跳回了登录页/)
 })
 
-test("同一窗口重新登录时允许跳转，确认账号和分组后才返回线路", async () => {
+test("登录后核对账号及分组，优先使用密钥自带的分组名称", async () => {
   let navigationCount = 0
   const makeResponse = (path, status, data) => ({
     url: () => "https://free.pirten.com" + path,
@@ -535,12 +535,11 @@ test("同一窗口重新登录时允许跳转，确认账号和分组后才返�
     async goto(url) {
       assert.equal(url, "https://free.pirten.com/keys")
       navigationCount++
-      return makeResponse("/login", 401)
     },
-    waitForURL: () => assert.fail("交互登录期间允许停留在登录页"),
+    waitForURL: () => new Promise(() => {}),
     async waitForResponse(matches) {
       assert.equal(matches(makeResponse("/api/v1/auth/me", 401)), false)
-      assert.equal(matches(makeResponse("/api/v1/keys", 403)), false)
+      assert.equal(matches(makeResponse("/api/v1/keys", 401)), false)
       const pages = [
         makeResponse("/api/v1/auth/me", 200, { id: 83 }),
         makeResponse("/api/v1/groups/available", 200, { items: [{ id: 1, name: "线路一" }, { id: 2, name: "线路二" }] }),
@@ -552,7 +551,7 @@ test("同一窗口重新登录时允许跳转，确认账号和分组后才返�
       return pages.find(matches)
     },
   }
-  const account = await loginKeys(page, { routes: true, interactive: true })
+  const account = await loginKeys(page, { routes: true })
   assert.equal(navigationCount, 1)
   assert.deepEqual(account.routes.map(r => r.name), ["线路二", "已有分组名"])
 })
