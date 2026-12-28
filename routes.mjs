@@ -84,6 +84,11 @@ export function availableRoutes(items, groups) {
   const usable = usableKeys(items, catalog)
   if (!usable.length) throw new WebError("请在 Pirten 官网签约并确认账号有可用的完整 API Key，再重新登录")
   const keys = items.map(item => item?.key).filter(key => typeof key === "string" && key)
+  const groupCounts = new Map()
+  for (const item of usable) {
+    const group = groupId(item)
+    groupCounts.set(group, (groupCounts.get(group) || 0) + 1)
+  }
   return usable.map((item, index) => {
     const group = groupId(item)
     const record = catalog.get(group)
@@ -93,7 +98,11 @@ export function availableRoutes(items, groups) {
     const name = groupName || (groupNumber && "分组 " + groupNumber) || keyName || "线路 " + (index + 1)
     const rate = multiplier(item.rate_multiplier) ?? multiplier(item.group?.rate_multiplier) ?? multiplier(record?.rate_multiplier)
     const label = [name, rate === undefined ? "" : rate + "×", keyName === name ? "" : keyName].filter(Boolean).join(" · ")
-    const identity = group ? ["group", group] : ["key", stableId(item.id) || item.key]
+    // Keep the v0.9 group identity for the common one-key group. A group with
+    // several keys needs each key record to remain a separate Magpie account.
+    const identity = group && groupCounts.get(group) === 1
+      ? ["group", group]
+      : ["key", stableId(item.id) || item.key]
     const id = identityHash(identity)
     return { id, name, label, key: item.key, rate }
   })

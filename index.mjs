@@ -111,7 +111,7 @@ export const PirtenPlugin = async (input = {}, options = {}) => {
   const baseUrl = new URL(options.baseUrl ?? API).href.replace(/\/+$/, "")
   const origin = new URL(baseUrl).origin
   const models = async () => modelCatalog(baseUrl)
-  const web = webAccount({ fetchImpl, apiOrigin: origin })
+  const web = webAccount({ fetchImpl, apiOrigin: origin, client: input.client })
 
   function handoffEnabled() {
     const setting = options.auto_handoff ?? input.magpie?.options?.(PROVIDER)?.auto_handoff

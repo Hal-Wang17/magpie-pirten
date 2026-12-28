@@ -92,7 +92,7 @@ test("兼容旧版名称 Map 和分组记录 Map，记录内的零倍率优先",
   assert.equal(free.rate, 0)
   assert.equal(nested.rate, 0)
   assert.equal(fallback.rate, 2)
-  assert.equal(free.id, fallback.id)
+  assert.notEqual(free.id, fallback.id)
 })
 
 test("忽略无效倍率，沿用未分组线路的 ID 和名称", () => {

@@ -1,7 +1,7 @@
 import { createHash } from "node:crypto"
 import { WebError } from "./routes.mjs"
-import { readDashboard } from "./browser.mjs"
-import { startChromeLogin } from "./chrome-login.mjs"
+import { readDashboardPage } from "./browser.mjs"
+import { startChromeImport, startChromeLogin } from "./chrome-login.mjs"
 
 const site = "https://free.pirten.com"
 const dashboardActions = [
@@ -152,10 +152,12 @@ function snapshotCard(card, metadata) {
 }
 
 export function webAccount({
-  fetchImpl = globalThis.fetch, apiOrigin = site, dashboard = readDashboard, chromeOpen = startChromeLogin,
+  fetchImpl = globalThis.fetch, apiOrigin = site, dashboard = readDashboardPage,
+  chromeOpen = startChromeLogin, chromeImport, client,
 } = {}) {
   const readings = new Map()
   const pending = new Map()
+  const primaryByResult = new WeakMap()
 
   // Routes on the same account share statistics, but each has its own plan label.
   function remember(id, result) {
@@ -188,16 +190,80 @@ export function webAccount({
     }
   }
 
+  function connectMany(account, result, routes, keep) {
+    const canonicalPrimary = routes[0]?.id
+    const primaryRoute = account?.metadata?.pirtenPrimaryRoute ?? canonicalPrimary
+    const current = account?.metadata?.pirtenRoute
+    const ordered = current && routes.some(route => route.id === current)
+      ? [routes.find(route => route.id === current), ...routes.filter(route => route.id !== current)]
+      : routes
+    return ordered.map(route => {
+      const saved = connect(account, result, route, keep)
+      if (primaryRoute) saved.metadata.pirtenPrimaryRoute = primaryRoute
+      if (route.id === primaryRoute) primaryByResult.set(saved, true)
+      return saved
+    })
+  }
+
+  function extraSlot(result) {
+    const owner = result.metadata?.pirtenOwner ?? ""
+    const route = result.metadata?.pirtenRoute ?? result.accountId ?? ""
+    const hash = createHash("sha256").update(JSON.stringify([owner, route])).digest("hex")
+    return "pirten#route-" + hash.slice(0, 20)
+  }
+
+  function savedResults(outcome) {
+    if (Array.isArray(outcome)) return outcome
+    if (outcome?.type === "success" && Array.isArray(outcome.results)) return outcome.results
+    if (outcome?.type === "success") return [outcome]
+    return []
+  }
+
+  function finish(outcome) {
+    const results = savedResults(outcome)
+    if (!results.length) return outcome?.type === "failed" ? outcome : { type: "failed", error: "未能读取可用线路，请重新登录" }
+    if (results.length === 1) return results[0]
+    return (async () => {
+      for (const extra of results.slice(1)) {
+        // A sign-in scope cannot address the provider's primary slot from an
+        // extra account. Leave that existing primary account untouched rather
+        // than creating a duplicate; the primary route is updated when the
+        // user re-signs in from that account.
+        if (primaryByResult.get(extra)) continue
+        if (typeof client?.auth?.set !== "function") {
+          return { type: "failed", error: "当前 Magpie 版本不支持自动保存多条线路，请升级 Magpie 后重试" }
+        }
+        try {
+          await client.auth.set({ path: { id: extraSlot(extra) }, body: extra })
+        } catch {
+          return { type: "failed", error: "未能保存全部线路，请重新登录" }
+        }
+      }
+      return results[0]
+    })()
+  }
+
   const chromeMethod = {
     type: "oauth",
-    label: "Chrome 临时身份登录（多账号隔离）",
+    label: "Chrome 临时身份登录（自动导入全部线路）",
     async authorize(_values, { signal, account } = {}) {
       try {
         signal?.throwIfAborted()
-        return await chromeOpen({
+        const capture = chromeImport ?? (chromeOpen !== startChromeLogin ? chromeOpen : startChromeImport)
+        const outcome = await capture({
           signal, account,
-          connect: (result, route, keep) => connect(account, result, route, keep),
+          connect: (result, routes, keep) => Array.isArray(routes)
+            ? connectMany(account, result, routes, keep)
+            : connect(account, result, routes, keep),
         })
+        if (typeof outcome?.callback !== "function") return await finish(outcome)
+        return {
+          ...outcome,
+          callback(code, options = {}) {
+            const result = outcome.callback(code, options)
+            return result && typeof result.then === "function" ? result.then(finish) : finish(result)
+          },
+        }
       } catch (error) {
         return { type: "failed", error: message(error) }
       }

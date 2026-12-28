@@ -5,6 +5,7 @@ import { existsSync } from "node:fs"
 import { lstat, mkdir, rm } from "node:fs/promises"
 import { homedir } from "node:os"
 import { dirname, isAbsolute, join } from "node:path"
+import { attachChromePipe } from "./chrome-pipe.mjs"
 import { WebError } from "./routes.mjs"
 
 export function executable() {
@@ -75,13 +76,18 @@ function requestClose(child) {
   { timeout: 4_000, windowsHide: true }, () => {})
 }
 
-// The interactive phase uses ordinary Chrome. No debugging interface, login
-// automation, browser extension or access to the user's everyday profile.
-export async function openChromeIdentity(url, { directory, signal, program = executable(), start = spawn }) {
+// Ordinary Chrome with an isolated profile. The optional private pipe is used
+// only by the account-capture flow so the same signed-in process can read its
+// own console before it is closed.
+export async function openChromeIdentity(url, { directory, signal, program = executable(), start = spawn, pipe = false }) {
   signal?.throwIfAborted()
   if (!isAbsolute(program) || !isAbsolute(directory)) throw new WebError("Chrome 路径无效")
-  const child = start(program, [...profileArgs(directory), "--new-window", url], {
-    shell: false, windowsHide: false, stdio: "ignore",
+  const args = [...profileArgs(directory)]
+  if (pipe) args.push("--remote-debugging-pipe")
+  args.push("--new-window", url)
+  const child = start(program, args, {
+    shell: false, windowsHide: false,
+    stdio: pipe ? ["ignore", "ignore", "ignore", "pipe", "pipe"] : "ignore",
   })
   const closed = new Promise(resolve => child.once("exit", resolve))
   try {
@@ -89,8 +95,11 @@ export async function openChromeIdentity(url, { directory, signal, program = exe
   } catch {
     throw new WebError("无法启动 Google Chrome，请检查 PIRTEN_CHROME 设置")
   }
+  const channel = pipe
+    ? attachChromePipe(child, signal, { failureMessage: "Chrome 临时窗口已退出，请重新登录" })
+    : undefined
   let forced
-  const close = () => requestClose(child)
+  const close = () => channel ? channel.close().catch(() => {}) : requestClose(child)
   const stop = () => {
     close()
     forced ??= setTimeout(() => child.kill("SIGKILL"), 5_000)
@@ -101,5 +110,5 @@ export async function openChromeIdentity(url, { directory, signal, program = exe
     clearTimeout(forced)
     signal?.removeEventListener("abort", stop)
   })
-  return { closed, close, stop }
+  return { closed, close, stop, pipe: channel }
 }

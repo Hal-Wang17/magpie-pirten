@@ -2,7 +2,7 @@ import { randomUUID } from "node:crypto"
 import { once } from "node:events"
 import { readFileSync } from "node:fs"
 import { createServer } from "node:http"
-import { readDashboard, RetryableReadError } from "./browser.mjs"
+import { readAccountBundle, readDashboard, RetryableReadError } from "./browser.mjs"
 import { createIdentity, openChromeIdentity } from "./chrome-identity.mjs"
 import { availableRoutes, groupChoices, WebError } from "./routes.mjs"
 
@@ -242,6 +242,175 @@ export async function startChromeLogin({
   return {
     method: "auto", url: "", opened: true,
     instructions: "请在 Chrome 临时身份中登录 Pirten，复制所选密钥后返回连接页，点击读取账号和分组并确认绑定。",
+    async callback(_code, { signal } = {}) {
+      if (signal?.aborted) cancel()
+      signal?.addEventListener("abort", cancel, { once: true })
+      try { return await result } finally { signal?.removeEventListener("abort", cancel) }
+    },
+  }
+}
+
+const importInstructions = [
+  '<h1>在 Chrome 登录 Pirten</h1>',
+  '<p>请在这个临时身份中打开官网，完成登录和 Cloudflare 验证，并等待仪表盘加载完成。</p>',
+  '<div class="links"><a href="https://free.pirten.com/dashboard" target="_blank" rel="noreferrer">登录 Pirten ↗</a>',
+  '<a href="https://free.pirten.com/keys" target="_blank" rel="noreferrer">查看 API 密钥 ↗</a></div>',
+  '<p>登录和仪表盘加载完成后无需操作：插件会在同一个 Chrome 身份中自动读取质量、用量、分组和全部线路 API Key，成功后自动关闭此窗口。也可以点击下方按钮立即读取。</p>',
+  '<form method="post"><button name="action" value="read">立即读取全部线路</button></form>',
+  '<small>请在 5 分钟内完成。账号密码和二次验证码只在 free.pirten.com 输入；插件不会记录 API Key 明文。</small>',
+].join("\n")
+
+function importWaiting() {
+  return '<h1>正在等待 Pirten 官网登录</h1><p role="status">登录和 Cloudflare 验证完成后会自动读取账号与全部线路；也可以点击下方按钮立即读取。</p><form method="post"><button name="action" value="read">立即读取全部线路</button></form>'
+}
+
+function importRetry(error) {
+  return [
+    '<h1>线路读取未完成</h1>',
+    '<p role="alert">' + escapeText(error instanceof WebError ? error.message : "读取失败，请重试") + '</p>',
+    '<p>请在当前 Chrome 窗口中确认官网仪表盘已加载、能够打开 API 密钥页；插件会继续自动重试，也可以点击下方按钮立即重试。</p>',
+    '<div class="links"><a href="https://free.pirten.com/dashboard" target="_blank" rel="noreferrer">登录 Pirten ↗</a>',
+    '<a href="https://free.pirten.com/keys" target="_blank" rel="noreferrer">查看 API 密钥 ↗</a></div>',
+    '<form method="post"><button name="action" value="read">重新读取全部线路</button></form>',
+  ].join("\n")
+}
+
+async function showImportWindow({ open, directory, capture, signal }) {
+  signal.throwIfAborted()
+  const controller = new AbortController()
+  const stop = AbortSignal.any([signal, controller.signal])
+  const outcome = Promise.withResolvers()
+  let address, window, phase = "form", lastError, reading = false, settled = false, autoPoll = true, pollTimer
+  const schedulePoll = (ms = 2_500) => {
+    clearTimeout(pollTimer)
+    if (!autoPoll || settled || stop.aborted) return
+    pollTimer = setTimeout(() => runCapture(false), ms)
+  }
+  async function runCapture(manual) {
+    if (reading || settled || stop.aborted) return
+    reading = true
+    phase = "reading"
+    try {
+      const result = await capture(window?.pipe, stop, manual)
+      if (stop.aborted) return
+      settled = true
+      phase = "done"
+      outcome.resolve(result)
+    } catch (error) {
+      if (stop.aborted) return
+      if (!manual && error instanceof RetryableReadError) {
+        phase = "waiting"
+      } else {
+        if (!(error instanceof RetryableReadError)) autoPoll = false
+        lastError = error
+        phase = "error"
+      }
+    } finally {
+      reading = false
+      if (!settled) schedulePoll()
+    }
+  }
+  const server = createServer({ requestTimeout: 10_000, headersTimeout: 10_000 }, async (request, response) => {
+    if (!address || request.headers.host !== address.host || request.url !== address.pathname || stop.aborted) {
+      return respond(response, 404, "本次连接已结束")
+    }
+    if (request.method === "GET") {
+      if (phase === "reading") return respond(response, 200, importWaiting(), true)
+      if (phase === "waiting") return respond(response, 200, importInstructions)
+      if (phase === "error") return respond(response, 200, importRetry(lastError))
+      if (phase === "done") return respond(response, 200, "<h1>已读取</h1><p>正在关闭本次 Chrome 临时窗口。</p>")
+      return respond(response, 200, importInstructions)
+    }
+    if (request.method !== "POST" || request.headers.origin !== address.origin) {
+      return respond(response, 403, "请从本次连接页提交")
+    }
+    try {
+      const values = await readForm(request)
+      if (stop.aborted) return respond(response, 410, "本次连接已结束")
+      if (values?.get("action") !== "read") return respond(response, 400, "提交无效")
+      if (reading) return respond(response, 200, importWaiting(), true)
+      clearTimeout(pollTimer)
+      autoPoll = true
+      respond(response, 200, importWaiting(), true)
+      void runCapture(true)
+    } catch (error) {
+      respond(response, 400, '<p role="alert">' + escapeText(error instanceof WebError ? error.message : "提交失败，请重试") + '</p>' + importInstructions)
+    }
+  })
+  const abort = () => outcome.reject(signal.reason)
+  try {
+    address = await listenLocal(server, stop)
+    window = await open(address.href, { directory, signal: stop, pipe: true })
+    signal.throwIfAborted()
+    signal.addEventListener("abort", abort, { once: true })
+    window.closed.then(() => outcome.reject(new WebError("Chrome 临时窗口已关闭，本次登录已取消")))
+    schedulePoll(1_500)
+    const result = await outcome.promise
+    window.close()
+    await window.closed
+    signal.throwIfAborted()
+    return result
+  } finally {
+    signal.removeEventListener("abort", abort)
+    controller.abort()
+    clearTimeout(pollTimer)
+    server.close()
+    server.closeAllConnections?.()
+    window?.close()
+    await Promise.allSettled([window?.closed])
+  }
+}
+
+export async function startChromeImport({
+  signal, account, connect, open = openChromeIdentity, create = createIdentity,
+  read = readAccountBundle, timeoutMs = 300_000,
+}) {
+  signal?.throwIfAborted()
+  const controller = new AbortController()
+  const cancel = () => controller.abort(new WebError("已取消 Chrome 登录"))
+  signal?.addEventListener("abort", cancel, { once: true })
+  const timer = setTimeout(() => controller.abort(new WebError("Chrome 登录已超时，请在 Magpie 中重新登录")), timeoutMs)
+  const stop = controller.signal
+  async function login() {
+    let identity, keep = false
+    try {
+      identity = await create()
+      stop.throwIfAborted()
+      const result = await showImportWindow({
+        open, directory: identity.directory, signal: stop,
+        capture: async (reader, readSignal, manual) => {
+          const data = await read({
+            profile: identity.profile, owner: account?.metadata?.pirtenOwner,
+            signal: readSignal, reader, keys: true, allowCreate: manual,
+          })
+          if (!data?.owner) throw new WebError("未能确认官网账号，请重新登录")
+          const routes = availableRoutes(data.keys ?? [], data.groups)
+          const saved = await connect({ ...data, profile: identity.profile }, routes, true)
+          if (!Array.isArray(saved) || !saved.length) throw new WebError("未能生成可用线路")
+          return saved
+        },
+      })
+      keep = true
+      return { type: "success", results: result }
+    } catch (error) {
+      const reason = stop.aborted ? stop.reason : error
+      return { type: "failed", error: reason instanceof WebError ? reason.message : "无法完成 Chrome 登录，请检查浏览器及网络" }
+    } finally {
+      clearTimeout(timer)
+      signal?.removeEventListener("abort", cancel)
+      const cleanup = await Promise.allSettled([!keep && identity?.discard()])
+      if (cleanup.some(item => item.status === "rejected") && !keep) {
+        throw new WebError("未能清理 Chrome 临时身份，请关闭该窗口并检查 pirten-browser 目录")
+      }
+    }
+  }
+  const result = login().catch(error => {
+    const reason = stop.aborted ? stop.reason : error
+    return { type: "failed", error: reason instanceof WebError ? reason.message : "无法完成 Chrome 登录，请检查浏览器及网络" }
+  })
+  return {
+    method: "auto", url: "", opened: true,
+    instructions: "请在 Chrome 临时身份中登录 Pirten，等待仪表盘加载完成；插件会自动读取并导入全部线路，成功后自动关闭窗口。",
     async callback(_code, { signal } = {}) {
       if (signal?.aborted) cancel()
       signal?.addEventListener("abort", cancel, { once: true })

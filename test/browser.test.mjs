@@ -4,7 +4,7 @@ import { mkdtemp, readdir, rm } from "node:fs/promises"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
 import { after, before, test } from "node:test"
-import { readDashboard } from "../browser.mjs"
+import { readAccountBundle, readDashboard } from "../browser.mjs"
 import { createIdentity, existingIdentity } from "../chrome-identity.mjs"
 
 const site = "https://free.pirten.com"
@@ -168,4 +168,55 @@ test("取消操作后关闭读取进程，非法或缺失的身份目录无法�
   await one.discard()
   assert.equal(await existingIdentity(two.profile), two.directory)
   await two.discard()
+})
+
+test("交互轮询复用已打开的官网标签页，未登录时不创建后台标签页", async () => {
+  const commands = []
+  const stopped = new AbortController().signal
+  const reader = {
+    stopped,
+    async send(method, params) {
+      commands.push(method)
+      if (method === "Target.getTargets") return { targetInfos: [] }
+      throw new Error("unexpected " + method)
+    },
+    close() {},
+  }
+  await assert.rejects(
+    readAccountBundle({ reader, allowCreate: false, timeoutMs: 500 }),
+    /等待官网登录/,
+  )
+  assert.deepEqual(commands, ["Target.getTargets"])
+
+  commands.length = 0
+  const siteReader = {
+    stopped,
+    async send(method, params) {
+      commands.push(method)
+      if (method === "Target.getTargets") {
+        return { targetInfos: [{ type: "page", targetId: "site-tab", url: site + "/dashboard" }] }
+      }
+      if (method === "Target.attachToTarget") return { sessionId: "site-session" }
+      if (method === "Runtime.evaluate") {
+        if (params.expression.startsWith("({ origin:")) {
+          return { result: { value: { origin: site, ready: "complete" } } }
+        }
+        return { result: { value: {
+          owner: { data: { id: 17 } },
+          quality: { summary: { passed: 1, judged: 2, pass_rate_pct: 50, concurrency: 2, concurrency_max: 32 } },
+          stats: { data: { today_requests: 1, total_requests: 2, average_duration_ms: 100 } },
+          groups: { data: [{ id: 1, name: "线路", status: "active", rate_multiplier: 1 }] },
+          keysStatus: 200, keys: [],
+        } } }
+      }
+      throw new Error("unexpected " + method)
+    },
+    close() {},
+  }
+  const result = await readAccountBundle({ reader: siteReader, allowCreate: false, timeoutMs: 2_000 })
+  assert.equal(result.owner, ownerHash(17))
+  assert.equal(result.quality.passed, 1)
+  assert.ok(commands.includes("Target.attachToTarget"))
+  assert.ok(!commands.includes("Target.createTarget"))
+  assert.ok(!commands.includes("Target.closeTarget"))
 })

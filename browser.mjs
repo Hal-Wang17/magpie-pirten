@@ -1,6 +1,7 @@
 import { spawn } from "node:child_process"
 import { createHash } from "node:crypto"
 import { StringDecoder } from "node:string_decoder"
+import { setTimeout as delay } from "node:timers/promises"
 import { executable, existingIdentity, profileArgs } from "./chrome-identity.mjs"
 import { WebError } from "./routes.mjs"
 
@@ -10,6 +11,7 @@ const paths = {
   quality: "/contribute/quality",
   stats: "/api/v1/usage/dashboard/stats",
   groups: "/api/v1/groups/available",
+  keys: "/api/v1/keys",
 }
 const qualityFields = ["pass_rate_pct", "passed", "judged", "concurrency", "concurrency_max"]
 const statsFields = ["today_requests", "total_requests", "today_actual_cost", "total_actual_cost",
@@ -21,24 +23,48 @@ export class RetryableReadError extends WebError {}
 
 function selectedData(name, body) {
   if (name === "owner") {
-    const id = body?.data?.id
+    const source = body?.data?.user ?? body?.data ?? body?.user ?? body
+    const id = source?.id ?? source?.user_id
     if (!Number.isSafeInteger(id) && !(typeof id === "string" && id.trim())) return
     return createHash("sha256").update("pirten:" + id).digest("hex")
   }
   if (name === "groups") {
-    const items = Array.isArray(body?.data) ? body.data : body?.data?.items
+    const items = Array.isArray(body?.data) ? body.data : body?.data?.items ?? body?.data?.groups ?? body?.groups
     if (!Array.isArray(items)) return
     return items.filter(item => item && typeof item === "object").map(({ id, name, status, rate_multiplier }) =>
       ({ id, name, status, rate_multiplier }))
   }
   const fields = name === "quality" ? qualityFields : statsFields
-  const source = name === "quality" ? body?.summary : body?.data
+  const source = name === "quality" ? (body?.summary ?? body?.data?.summary ?? body?.data) : (body?.data?.stats ?? body?.data ?? body?.stats)
   const result = {}
   for (const field of fields) {
     const value = source?.[field]
     if (Number.isFinite(value) && value >= 0) result[field] = value
   }
   if (Object.keys(result).length) return result
+}
+
+export function selectedKeyItems(items) {
+  if (!Array.isArray(items)) return
+  const result = []
+  const seen = new Set()
+  for (const item of items) {
+    if (!item || typeof item !== "object") continue
+    if (typeof item.key !== "string" || !/^[!-~]{1,512}$/.test(item.key) || /[*]|\.\.\./.test(item.key)) continue
+    const id = item.id ?? item.key
+    const identity = String(id)
+    if (seen.has(identity)) continue
+    seen.add(identity)
+    const group = item.group && typeof item.group === "object"
+      ? (({ id, name, status, rate_multiplier }) => ({ id, name, status, rate_multiplier }))(item.group)
+      : undefined
+    result.push({
+      id, key: item.key, name: item.name, group_id: item.group_id, group,
+      group_name: item.group_name, group_status: item.group_status, status: item.status, expires_at: item.expires_at,
+      quota: item.quota, quota_used: item.quota_used, rate_multiplier: item.rate_multiplier,
+    })
+  }
+  return result
 }
 
 // Chrome speaks its pipe protocol on two inherited handles. The pipe is private
@@ -211,4 +237,225 @@ export async function readDashboard({ profile, owner, signal, groups = false }, 
   } finally {
     await reader.close()
   }
+}
+
+function bundleExpression(origin) {
+  const config = JSON.stringify({ origin, paths: { owner: paths.owner, quality: paths.quality, stats: paths.stats, groups: paths.groups, keys: paths.keys }, pageSize: 100 })
+  return `(async () => {
+    const config = ${config};
+    const storage = window.localStorage;
+    const currentToken = () => storage.getItem("auth_token") || "";
+    let refreshPromise = null;
+    async function refreshAccess(failedToken) {
+      const current = currentToken();
+      if (current && current !== failedToken) return current;
+      if (!refreshPromise) {
+        refreshPromise = (async () => {
+          const refresh = storage.getItem("refresh_token") || "";
+          if (!refresh) return "";
+          try {
+            const refreshed = await fetch(new URL("/api/v1/auth/refresh", config.origin), {
+              method: "POST", credentials: "same-origin",
+              headers: { accept: "application/json", "content-type": "application/json" },
+              body: JSON.stringify({ refresh_token: refresh }),
+            });
+            if (!refreshed.ok) return "";
+            const raw = await refreshed.json();
+            const data = raw && typeof raw === "object" ? (raw.data ?? raw) : {};
+            const access = data.access_token || data.token || data.accessToken;
+            if (typeof access !== "string" || !access) return "";
+            storage.setItem("auth_token", access);
+            if (typeof data.refresh_token === "string" && data.refresh_token) storage.setItem("refresh_token", data.refresh_token);
+            const expires = Number(data.expires_in);
+            if (Number.isFinite(expires)) storage.setItem("token_expires_at", String(Date.now() + expires * 1000));
+            try { window.dispatchEvent(new CustomEvent("pirtencore-auth-token-refresh", { detail: data })); } catch {}
+            return access;
+          } catch {}
+          return "";
+        })().finally(() => { refreshPromise = null; });
+      }
+      return refreshPromise;
+    }
+    async function request(path, params) {
+      const url = new URL(path, config.origin);
+      if (params) for (const [name, value] of Object.entries(params)) url.searchParams.set(name, String(value));
+      let bearer = currentToken();
+      const send = () => fetch(url.href, {
+        credentials: "same-origin",
+        headers: Object.assign({ accept: "application/json" }, bearer ? { authorization: "Bearer " + bearer } : {}),
+      });
+      let response = await send();
+      if (response.status === 401) {
+        const failedToken = bearer;
+        // Another website tab may be rotating the one-time refresh token.
+        // Prefer its committed token before spending the refresh token here.
+        for (let i = 0; i < 12; i++) {
+          await new Promise(resolve => setTimeout(resolve, 80));
+          const current = currentToken();
+          if (current && current !== failedToken) {
+            bearer = current;
+            response = await send();
+            break;
+          }
+        }
+        if (response.status === 401) {
+          const access = await refreshAccess(bearer);
+          if (access) {
+            bearer = access;
+            response = await send();
+          }
+        }
+      }
+      let body = null;
+      try { body = await response.json(); } catch {}
+      return { status: response.status, body };
+    }
+    const me = await request(config.paths.owner);
+    if (me.status !== 200) return { ownerStatus: me.status };
+    const [quality, stats, groups] = await Promise.all([
+      request(config.paths.quality),
+      request(config.paths.stats, { tz: -new Date().getTimezoneOffset() / 60 }),
+      request(config.paths.groups),
+    ]);
+    const items = [];
+    const seen = new Set();
+    let keysStatus = 200;
+    let total = 0;
+    let pages = 1;
+    for (let page = 1; page <= 100; page++) {
+      const r = await request(config.paths.keys, { page, page_size: config.pageSize });
+      if (r.status !== 200) { keysStatus = r.status; break; }
+      const data = r.body?.data ?? r.body;
+      const list = Array.isArray(data) ? data : data?.items ?? r.body?.items;
+      if (!Array.isArray(list)) { keysStatus = 500; break; }
+      for (const item of list) {
+        if (!item || typeof item !== "object") continue;
+        const id = String(item.id ?? item.key ?? "");
+        if (seen.has(id)) continue;
+        seen.add(id);
+        items.push(item);
+      }
+      const count = Number(data?.total ?? data?.total_count ?? data?.pagination?.total ?? 0);
+      if (Number.isFinite(count) && count > 0) total = count;
+      const reported = Number(data?.pages ?? data?.total_pages ?? data?.pagination?.pages ?? 0);
+      if (Number.isFinite(reported) && reported > 0) pages = reported;
+      else if (total) pages = Math.ceil(total / config.pageSize);
+      if (!list.length || (total && items.length >= total) || page >= pages) break;
+    }
+    return {
+      owner: me.body,
+      quality: quality.body, qualityStatus: quality.status,
+      stats: stats.body, statsStatus: stats.status,
+      groups: groups.body, groupsStatus: groups.status,
+      keys: items, keysStatus, keysTotal: total,
+    };
+  })()`
+}
+
+async function waitForOrigin(command, origin, deadline, stopped, control, ready = false) {
+  while (!stopped.aborted && !control?.aborted) {
+    if (Date.now() >= deadline) break
+    try {
+      const current = await command("Runtime.evaluate", {
+        expression: "({ origin: location.origin, ready: document.readyState })", returnByValue: true,
+      })
+      const value = current?.result?.value
+      if (value?.origin === origin && (!ready || value.ready !== "loading")) return
+    } catch {}
+    await delay(80)
+  }
+  if (control?.aborted) throw new RetryableReadError("Chrome 读取控制台超时，请检查网络并重试")
+  stopped.throwIfAborted()
+  throw new RetryableReadError("Chrome 读取控制台超时，请检查网络并重试")
+}
+
+// Read the official console from a page that is already in the signed-in
+// Chrome identity. The page performs the requests with its own localStorage
+// token and refreshes it once on 401, matching the website's axios interceptor.
+// Only the selected public console fields leave the page; tokens and cookies
+// never enter Node's logs or account metadata.
+export async function readAccountBundle({
+  profile, owner, signal, reader, origin = site, timeoutMs = 30_000, keys = true, allowCreate = true,
+} = {}) {
+  signal?.throwIfAborted()
+  const deadlineAt = Date.now() + timeoutMs
+  const deadline = AbortSignal.timeout(timeoutMs)
+  const control = signal ? AbortSignal.any([signal, deadline]) : deadline
+  const ownsReader = !reader
+  const directory = ownsReader ? await existingIdentity(profile) : undefined
+  const pipe = reader ?? startReader(directory, control)
+  let targetId, reusedTarget = false
+  try {
+    // During an interactive sign-in the official site is already open in this
+    // Chrome process. Read from that page instead of opening and navigating a
+    // new tab on every poll, which also keeps Cloudflare's page state intact.
+    const existing = await pipe.send("Target.getTargets").catch(() => null)
+    const sitePage = (existing?.targetInfos ?? [])
+      .filter(target => target.type === "page" && typeof target.url === "string" &&
+        (target.url === origin || target.url.startsWith(origin + "/")))
+      .sort((a, b) => Number(b.url.includes("/dashboard")) - Number(a.url.includes("/dashboard")))[0]
+    if (sitePage) {
+      targetId = sitePage.targetId
+      reusedTarget = true
+    } else {
+      if (!allowCreate) throw new RetryableReadError("等待官网登录")
+      const created = await pipe.send("Target.createTarget", { url: "about:blank", background: true })
+      targetId = created.targetId
+    }
+    const attached = await pipe.send("Target.attachToTarget", { targetId, flatten: true })
+    const command = (method, params) => pipe.send(method, params, attached.sessionId)
+    if (!reusedTarget) {
+      const navigation = await command("Page.navigate", { url: origin + "/dashboard" })
+      if (navigation.errorText) throw new RetryableReadError(unavailable)
+      await waitForOrigin(command, origin, deadlineAt, pipe.stopped, control, true)
+    } else {
+      await waitForOrigin(command, origin, deadlineAt, pipe.stopped, control, true)
+    }
+    const evaluated = await command("Runtime.evaluate", {
+      expression: bundleExpression(origin), awaitPromise: true, returnByValue: true, timeout: Math.max(1, deadlineAt - Date.now()),
+    })
+    if (evaluated.exceptionDetails) throw new RetryableReadError("未能读取 Pirten 控制台，请确认官网页面可以打开后重试")
+    const value = evaluated.result?.value
+    if (!value || typeof value !== "object") throw new RetryableReadError("未能读取 Pirten 控制台，请确认官网页面可以打开后重试")
+    if (value.ownerStatus != null && value.ownerStatus !== 200) {
+      if (value.ownerStatus === 401) throw new RetryableReadError("HTTP 401，" + expired)
+      if (value.ownerStatus === 403) throw new RetryableReadError("HTTP 403，官网要求重新验证访问权限，请在 Chrome 中重新登录")
+      if (value.ownerStatus === 429) throw new RetryableReadError("HTTP 429，访问频率过高，请稍后重试")
+      throw new RetryableReadError("未能核对官网账号，请确认仪表盘和使用记录可以打开")
+    }
+    const result = {
+      owner: selectedData("owner", value.owner),
+      quality: selectedData("quality", value.quality),
+      stats: selectedData("stats", value.stats),
+      groups: selectedData("groups", value.groups),
+    }
+    if (!result.owner) throw new RetryableReadError("未能核对官网账号，请确认仪表盘和使用记录可以打开")
+    if (owner && owner !== result.owner) throw new WebError("控制台账号不一致，请使用原账号重新登录")
+    if (!result.quality && !result.stats) throw new RetryableReadError("控制台暂时未返回统计，请稍后刷新")
+    if (keys) {
+      if (value.keysStatus !== 200 || !Array.isArray(value.keys)) {
+        throw new RetryableReadError("未能读取全部线路，请确认 API 密钥页可以打开后重试")
+      }
+      result.keys = selectedKeyItems(value.keys)
+    }
+    return result
+  } catch (error) {
+    signal?.throwIfAborted()
+    if (deadline.aborted) throw new RetryableReadError("Chrome 读取控制台超时，请检查网络并重试")
+    if (error instanceof WebError) throw error
+    throw new WebError(unavailable)
+  } finally {
+    if (targetId && !reusedTarget) await pipe.send("Target.closeTarget", { targetId }).catch(() => {})
+    if (ownsReader) await pipe.close().catch(() => {})
+  }
+}
+
+// Account cards need only the console statistics. Reuse the same page-context
+// request path (including the site's refresh-on-401 behavior) as the login
+// capture, but do not read API keys for ordinary background refreshes.
+export async function readDashboardPage({ profile, owner, signal, groups = false }, options = {}) {
+  const result = await readAccountBundle({ ...options, profile, owner, signal, keys: false })
+  if (groups) return result
+  const { groups: _groups, ...rest } = result
+  return rest
 }
