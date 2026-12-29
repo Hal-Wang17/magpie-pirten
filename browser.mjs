@@ -18,6 +18,7 @@ const statsFields = ["today_requests", "total_requests", "today_actual_cost", "t
   "today_tokens", "total_tokens", "average_duration_ms"]
 const expired = "官网未确认登录，请重新登录并等待仪表盘加载完成"
 const unavailable = "无法读取控制台，请检查网络或稍后重新登录"
+const signedOut = "本次 Chrome 临时身份没有 Pirten 登录状态。请在插件打开的临时窗口中完成登录；日常 Chrome 的登录状态不会被读取"
 // A static same-origin resource gives the reader access to localStorage without
 // loading the dashboard application or presenting a challenge page to an
 // automated browser.
@@ -243,12 +244,13 @@ export async function readDashboard({ profile, owner, signal, groups = false }, 
   }
 }
 
-function bundleExpression(origin) {
+export function bundleExpression(origin) {
   const config = JSON.stringify({ origin, paths: { owner: paths.owner, quality: paths.quality, stats: paths.stats, groups: paths.groups, keys: paths.keys }, pageSize: 100 })
   return `(async () => {
     const config = ${config};
     const storage = window.localStorage;
     const currentToken = () => storage.getItem("auth_token") || "";
+    if (!currentToken() && !storage.getItem("refresh_token")) return { loginState: "missing" };
     let refreshPromise = null;
     async function refreshAccess(failedToken) {
       const current = currentToken();
@@ -403,6 +405,7 @@ export async function readAccountBundle({
     if (evaluated.exceptionDetails) throw new RetryableReadError("未能读取 Pirten 控制台，请确认官网页面可以打开后重试")
     const value = evaluated.result?.value
     if (!value || typeof value !== "object") throw new RetryableReadError("未能读取 Pirten 控制台，请确认官网页面可以打开后重试")
+    if (value.loginState === "missing") throw new RetryableReadError(signedOut)
     if (value.ownerStatus != null && value.ownerStatus !== 200) {
       if (value.ownerStatus === 401) throw new RetryableReadError("HTTP 401，" + expired)
       if (value.ownerStatus === 403) throw new RetryableReadError("HTTP 403，官网要求重新验证访问权限，请在 Chrome 中重新登录")

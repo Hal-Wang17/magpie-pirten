@@ -14,7 +14,7 @@ magpie plugin login pirten
 magpie codex pirten/gpt-6.3-astra
 ```
 
-供应商名为 **Pirten开发者计划**，模型端点为 `https://free.pirten.com/v1/responses`。v0.10.1 提供两种登录方式，模型请求使用你在官网创建的 API Key。
+供应商名为 **Pirten开发者计划**，模型端点为 `https://free.pirten.com/v1/responses`。v0.10.2 提供两种登录方式，模型请求使用你在官网创建的 API Key。
 
 ### API Key 登录（第 1 项）
 
@@ -28,10 +28,10 @@ magpie codex pirten/gpt-6.3-astra
 magpie plugin login pirten 2
 ```
 
-1. 系统安装的 Google Chrome 会用空白临时身份打开本机连接页。点击 **登录 Pirten**，在 `free.pirten.com` 完成登录和 Cloudflare 验证，等待仪表盘加载。登录阶段是普通 Chrome，不启用调试接口、调试端口、自动化标记或 Playwright。
+1. 系统安装的 Google Chrome 会用空白临时身份打开本机连接页。点击 **在本次临时窗口登录 Pirten**，在本次临时窗口的新标签页中完成登录和 Cloudflare 验证，等待仪表盘加载。不要改用日常 Chrome，那里的登录状态属于另一个身份，不会被本次读取。登录阶段是普通 Chrome，不启用调试接口、调试端口、自动化标记或 Playwright。
 2. 插件只观察 Chrome 的公开窗口标题。仪表盘、API 密钥或使用记录标题连续稳定约 6 秒后，插件正常关闭这个 Chrome 窗口，再用同一临时资料目录启动读取进程。请在触发前保持已登录页面位于当前标签页；手动关闭 Chrome 会取消本次登录。
 3. 读取进程只打开同源静态资源 `/favicon.ico`，不会重新加载仪表盘或 Cloudflare 验证页。它从该来源的 `localStorage` 读取登录态，请求账号标识、质量、用量、可用分组和全部 API Key。
-4. 如果某个接口返回 401，读取页先等待其他官网标签页可能完成的令牌轮换，再读取最新 `refresh_token` 调用 `/api/v1/auth/refresh`，更新 `auth_token`、`refresh_token` 和 `token_expires_at` 后重试一次。它不会把令牌或 Cookie 写入日志、卡片元数据或 Magpie 配置。
+4. 读取页先确认同一临时身份中至少保存了 `auth_token` 或 `refresh_token`。两者都不存在时直接提示“本次 Chrome 临时身份没有 Pirten 登录状态”，不会请求官网接口。如果接口返回 401，读取页先等待其他官网标签页可能完成的令牌轮换，再读取最新 `refresh_token` 调用 `/api/v1/auth/refresh`，更新 `auth_token`、`refresh_token` 和 `token_expires_at` 后重试一次。它不会把令牌或 Cookie 写入日志、卡片元数据或 Magpie 配置。
 5. `/api/v1/keys` 会按页读取，直到拿到接口声明的全部密钥。停用、过期、配额耗尽或掩码显示的密钥不会导入；有效密钥按官网的分组和倍率生成线路。读取失败时插件重新打开普通 Chrome，显示原因并允许在同一身份重试。
 6. 第一条线路留在当前账号；其余线路写入稳定的 `pirten#route-<摘要>` 账号槽。从主线路账号重登时，其他线路更新到各自槽位；从额外线路账号重登时只更新当前线路，保留原主线路账号，不会因为重复登录不断新增。Chrome 临时身份默认保留，用于后续刷新账号统计。
 
@@ -61,12 +61,13 @@ magpie plugin login pirten 2
 
 - 从旧版本更新时，请在 Magpie 更新 `magpie-pirten`。原有模型密钥可继续使用。旧版 Edge、Chromium 账号可通过第 2 项重新绑定 Chrome 身份来恢复账号统计。
 - 插件在常见安装目录查找 Chrome。自定义安装位置可用环境变量 `PIRTEN_CHROME` 指向 Chrome 可执行文件的绝对路径。
+- 提示“本次 Chrome 临时身份没有 Pirten 登录状态”时，说明登录发生在其他 Chrome 身份，或临时窗口在登录完成前已经关闭。请从连接页点击 **在本次临时窗口登录 Pirten**，在插件打开的临时窗口中完成登录并等待仪表盘加载，再返回连接页读取。日常 Chrome 中已经登录的账号不会被导入。
 - 出现 401 时，读取进程会等待官网令牌轮换或自行刷新一次，再重试接口。若仍提示 401，请在重新打开的普通 Chrome 窗口确认官网仪表盘已加载、可以打开「API 密钥」页，然后点击连接页的 **重新读取全部线路**。
 - v0.10.0 的登录窗口从启动时就带调试通道，Chrome 会把 `navigator.webdriver` 设为 `true`。v0.10.1 已在登录阶段移除该通道；它不会尝试绕过 Cloudflare。若仍出现验证失败，请按官网提示检查 Chrome 版本、JavaScript、扩展、VPN 或代理及网络稳定性，并记录验证错误码和 Ray ID。[Cloudflare 验证故障排查](https://developers.cloudflare.com/cloudflare-challenges/troubleshooting/challenge-solve-issues/)
 
 ## 在 Codex 桌面端交接
 
-使用桌面交接时，请使用 **Magpie 的 `magpie-pirten` v0.10.1 和 Codex 的 `pirten-handoff` v0.6.0**。已安装桌面交接插件 v0.6.0 时，只需更新 Magpie 供应商插件。选择 `pirten/gpt-6.3-astra` 开始聊天。达到 **80 次成功生成** 或 **最近一次输入 200,000 tokens** 时，先满足的条件触发交接。
+使用桌面交接时，请使用 **Magpie 的 `magpie-pirten` v0.10.2 和 Codex 的 `pirten-handoff` v0.6.0**。已安装桌面交接插件 v0.6.0 时，只需更新 Magpie 供应商插件。选择 `pirten/gpt-6.3-astra` 开始聊天。达到 **80 次成功生成** 或 **最近一次输入 200,000 tokens** 时，先满足的条件触发交接。
 
 准备 Node.js 22 或更高版本，以及支持 `PostModelRequest` 的 Codex 版本。原聊天换窗还需要内置的 `new_context` 工具。在与桌面端共用配置目录的终端运行以下命令。
 
@@ -138,7 +139,7 @@ Pirten 建议每段至少有 2 轮真实用户交流和 15 轮助手操作，包
 准备 Node.js 22 或更高版本和可从终端调用的 `codex`。在目标项目的根目录运行下列命令，将引号中的任务替换成自己的编程任务。
 
 ```sh
-npx --yes --package="https://github.com/Hal-Wang17/magpie-pirten/releases/download/v0.10.1/magpie-pirten-0.10.1.tgz" pirten-codex "修复当前项目中失败的测试，运行测试并汇报结果"
+npx --yes --package="https://github.com/Hal-Wang17/magpie-pirten/releases/download/v0.10.2/magpie-pirten-0.10.2.tgz" pirten-codex "修复当前项目中失败的测试，运行测试并汇报结果"
 ```
 
 `npx` 从 GitHub Release 获取指定版本的启动器。升级时请同时更新 Magpie 中的 Pirten 插件和上述命令的版本。启动器管理从这条命令开始的任务。
@@ -180,9 +181,9 @@ Pirten 曾对压缩请求返回 HTTP 400，提示“本站不支持上下文压�
 
 ## 开发与验证
 
-在源码目录运行 `npm test`。测试覆盖账号登录、自动读取全部线路、密钥分页、401 令牌刷新、统计格式、账号隔离、开关优先级、请求转发、压缩请求识别、计数边界、文件校验、并发回调、自动续接与验收去重。
+在源码目录运行 `npm test`。测试覆盖账号登录、临时身份未登录识别、自动读取全部线路、密钥分页、401 令牌刷新、统计格式、账号隔离、开关优先级、请求转发、压缩请求识别、计数边界、文件校验、并发回调、自动续接与验收去重。
 
-在 Windows 上使用隔离的 Magpie、系统 Chrome 和本地模拟官网验证了：普通 Chrome 登录窗口不启用调试接口；仪表盘标题稳定后正常退出；读取进程从同一临时身份刷新令牌并重试；跨两页读取三把 API Key；按分组倍率生成线路；读取成功后保留临时身份并刷新账号卡片。隔离 Magpie 0.1.7890 中验证了 `client.auth.set` 能把同一账号的多条线路保存为独立账号槽，并验证从额外线路重登不会重复主线路。测试使用合成账号、令牌和密钥，不调用真实 Pirten 模型。真实 Pirten 登录、Cloudflare 验证、线上密钥列表字段与权限、网页登录持续有效期仍需用户在官网确认。
+在 Windows 上使用隔离的 Magpie、系统 Chrome 和本地模拟官网验证了：普通 Chrome 登录窗口不启用调试接口；仪表盘标题稳定后正常退出；读取进程从同一临时身份刷新令牌并重试；跨两页读取三把 API Key；按分组倍率生成线路；读取成功后保留临时身份并刷新账号卡片；临时身份没有登录令牌时不请求官网并给出可操作提示。隔离 Magpie 0.1.7890 中验证了 `client.auth.set` 能把同一账号的多条线路保存为独立账号槽，并验证从额外线路重登不会重复主线路。测试使用合成账号、令牌和密钥，不调用真实 Pirten 模型。真实 Pirten 登录、Cloudflare 验证、线上密钥列表字段与权限、网页登录持续有效期仍需用户在官网确认。
 
 Windows 上的 Codex 桌面端自带 app-server `0.180.0-alpha.5.1` 配合本机模拟 Responses 服务及 Magpie 供应商插件代码，验证了第 80 次生成、200,000 输入 tokens 两个触发点。测试程序按钩子给出的标记和五节要求生成交接文件，检查了两次连续换窗、默认暂停、全自动续接、待确认问题、临界点完成和验收中使用工具的请求序列。真实 Pirten 测试来自此前临时 20,000 tokens 换窗实验。桌面插件自动指令的线上判卷结果尚未验证。
 

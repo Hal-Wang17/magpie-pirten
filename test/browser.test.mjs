@@ -4,7 +4,8 @@ import { mkdtemp, readdir, rm } from "node:fs/promises"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
 import { after, before, test } from "node:test"
-import { readAccountBundle, readDashboard } from "../browser.mjs"
+import { runInNewContext } from "node:vm"
+import { bundleExpression, readAccountBundle, readDashboard } from "../browser.mjs"
 import { createIdentity, existingIdentity } from "../chrome-identity.mjs"
 
 const site = "https://free.pirten.com"
@@ -209,4 +210,37 @@ test("读取阶段只打开同源静态资源，不加载仪表盘或挑战页",
   assert.ok(commands.includes("Target.createTarget"))
   assert.ok(commands.includes("Target.closeTarget"))
   assert.ok(!commands.includes("Target.getTargets"))
+})
+
+test("临时身份没有登录令牌时不请求官网，并给出明确的未登录提示", async () => {
+  const expression = bundleExpression(site)
+  const missing = await runInNewContext(expression, {
+    window: { localStorage: { getItem: () => null } },
+    fetch: () => { throw new Error("官网请求不应发生") },
+  })
+  assert.equal(missing.loginState, "missing")
+  assert.deepEqual(Object.keys(missing), ["loginState"])
+
+  const commands = []
+  const stopped = new AbortController().signal
+  const reader = {
+    stopped,
+    async send(method, params) {
+      commands.push(method)
+      if (method === "Target.createTarget") return { targetId: "reader-tab" }
+      if (method === "Target.attachToTarget") return { sessionId: "reader-session" }
+      if (method === "Target.closeTarget") return {}
+      if (method === "Page.navigate") return {}
+      if (method === "Runtime.evaluate") {
+        if (params.expression.startsWith("({ origin:")) {
+          return { result: { value: { origin: site, ready: "complete" } } }
+        }
+        return { result: { value: missing } }
+      }
+      throw new Error("unexpected " + method)
+    },
+    close() {},
+  }
+  await assert.rejects(readAccountBundle({ reader, timeoutMs: 2_000 }), /临时身份没有 Pirten 登录状态/)
+  assert.ok(commands.includes("Target.closeTarget"))
 })

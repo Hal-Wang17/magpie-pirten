@@ -3,7 +3,7 @@ import { randomUUID } from "node:crypto"
 import { setTimeout as delay } from "node:timers/promises"
 import test from "node:test"
 import { webAccount } from "../account.mjs"
-import { selectedKeyItems } from "../browser.mjs"
+import { RetryableReadError, selectedKeyItems } from "../browser.mjs"
 import { startChromeImport } from "../chrome-login.mjs"
 
 const routes = [
@@ -87,7 +87,11 @@ test("普通 Chrome 登录窗口确认后正常退出，再读取全部线路并
   assert.equal(flow.method, "auto")
   const session = await opened
   const form = await fetch(session.url)
-  assert.match(await form.text(), /不启用调试接口或自动化标记/)
+  const instructions = await form.text()
+  assert.match(instructions, /不启用调试接口或自动化标记/)
+  assert.match(instructions, /日常 Chrome/)
+  assert.match(instructions, /在本次临时窗口登录 Pirten/)
+  assert.match(instructions, /target="_blank"/)
   const answer = await post(session.url)
   assert.equal(answer.status, 200)
   assert.match(await answer.text(), /正在读取/)
@@ -118,6 +122,27 @@ test("读取失败后重新打开普通 Chrome，并允许在同一身份重试"
   assert.equal(result.type, "success")
   assert.equal(attempts, 2)
   assert.deepEqual(discarded, [])
+})
+
+test("临时身份未登录时明确要求在当前窗口登录，不把它显示成普通 401", async () => {
+  const { flow, opened, waitFor } = await launchImport({
+    read: async () => {
+      throw new RetryableReadError("本次 Chrome 临时身份没有 Pirten 登录状态。请在插件打开的临时窗口中完成登录；日常 Chrome 的登录状态不会被读取")
+    },
+  })
+  const session = await opened
+  assert.equal((await post(session.url)).status, 200)
+  const retrySession = await waitFor(2)
+  const retry = await fetch(retrySession.url)
+  const html = await retry.text()
+  assert.match(html, /临时身份没有 Pirten 登录状态/)
+  assert.match(html, /日常 Chrome 中已经登录的账号不会被导入/)
+  assert.match(html, /在本次临时窗口登录 Pirten/)
+  assert.match(html, /target="_blank"/)
+  assert.doesNotMatch(html, /HTTP 401/)
+  const cancelled = await post(retrySession.url, "cancel")
+  assert.equal(cancelled.status, 200)
+  assert.equal((await flow.callback()).type, "failed")
 })
 
 test("仪表盘窗口标题稳定后自动关闭普通 Chrome 并读取，不需要点击按钮", async () => {

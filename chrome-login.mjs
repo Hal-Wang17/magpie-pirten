@@ -252,9 +252,9 @@ export async function startChromeLogin({
 
 const importInstructions = [
   '<h1>在 Chrome 登录 Pirten</h1>',
-  '<p>请在这个普通 Chrome 临时身份中打开官网，完成登录和 Cloudflare 验证，并等待仪表盘加载完成。</p>',
-  '<div class="links"><a href="https://free.pirten.com/dashboard" target="_blank" rel="noreferrer">登录 Pirten ↗</a>',
-  '<a href="https://free.pirten.com/keys" target="_blank" rel="noreferrer">查看 API 密钥 ↗</a></div>',
+  '<p>请在当前这个普通 Chrome 临时窗口的新标签页中完成登录和 Cloudflare 验证，并等待仪表盘加载完成。不要改用日常 Chrome；那里的登录状态属于另一个身份，不会被本次读取。</p>',
+  '<div class="links"><a href="https://free.pirten.com/dashboard" target="_blank" rel="noreferrer">在本次临时窗口登录 Pirten</a>',
+  '<a href="https://free.pirten.com/keys" target="_blank" rel="noreferrer">在本次临时窗口查看 API 密钥</a></div>',
   '<p>登录阶段不启用调试接口或自动化标记。插件只观察公开窗口标题；确认仪表盘已加载后，会正常关闭 Chrome，再在同一临时身份中读取质量、用量、分组和全部线路 API Key。也可以点击下方按钮立即读取。手动关闭 Chrome 会取消本次登录。</p>',
   '<form method="post"><button name="action" value="read">已登录，读取全部线路</button><button name="action" value="cancel">取消本次登录</button></form>',
   '<small>请在 5 分钟内完成。账号密码和二次验证码只在 free.pirten.com 输入；插件不会记录 API Key 明文。</small>',
@@ -268,9 +268,9 @@ function importRetry(error) {
   return [
     '<h1>线路读取未完成</h1>',
     '<p role="alert">' + escapeText(error instanceof WebError ? error.message : "读取失败，请重试") + '</p>',
-    '<p>请在当前普通 Chrome 窗口中确认官网仪表盘已加载、能够打开 API 密钥页，然后点击下方按钮。登录阶段仍不启用调试接口。</p>',
-    '<div class="links"><a href="https://free.pirten.com/dashboard" target="_blank" rel="noreferrer">登录 Pirten ↗</a>',
-    '<a href="https://free.pirten.com/keys" target="_blank" rel="noreferrer">查看 API 密钥 ↗</a></div>',
+    '<p>请在插件重新打开的临时窗口中确认官网仪表盘已加载、能够打开 API 密钥页，再返回此页点击读取。日常 Chrome 中已经登录的账号不会被导入。</p>',
+    '<div class="links"><a href="https://free.pirten.com/dashboard" target="_blank" rel="noreferrer">在本次临时窗口登录 Pirten</a>',
+    '<a href="https://free.pirten.com/keys" target="_blank" rel="noreferrer">在本次临时窗口查看 API 密钥</a></div>',
     '<form method="post"><button name="action" value="read">重新读取全部线路</button><button name="action" value="cancel">取消本次登录</button></form>',
   ].join("\n")
 }
