@@ -6,7 +6,7 @@ import { bundleExpression, readAccountBundle } from "../browser.mjs"
 
 const origin = "https://free.pirten.com"
 
-async function authenticate({ access = true, refresh = true, renew, rejectNew = false } = {}) {
+async function authenticate({ access = true, refresh = true, renew, rejectNew = false, readerRefresh = true, websiteRotation = false } = {}) {
   const previous = randomUUID()
   const renewed = randomUUID()
   const refreshValue = randomUUID()
@@ -14,7 +14,7 @@ async function authenticate({ access = true, refresh = true, renew, rejectNew = 
   if (access) storage.set("auth_token", previous)
   if (refresh) storage.set("refresh_token", refreshValue)
   const requests = []
-  const value = await runInNewContext(bundleExpression(origin, { keys: false }), {
+  const value = await runInNewContext(bundleExpression(origin, { keys: false, refresh: readerRefresh }), {
     URL,
     setTimeout: callback => queueMicrotask(callback),
     window: {
@@ -36,6 +36,7 @@ async function authenticate({ access = true, refresh = true, renew, rejectNew = 
       if (url.pathname === "/api/v1/auth/me") {
         const accepted = (renew === undefined && access && bearer === "Bearer " + previous) ||
           (!rejectNew && bearer === "Bearer " + renewed)
+        if (!accepted && websiteRotation) storage.set("auth_token", renewed)
         return Response.json(accepted ? { data: { id: 17 } } : { error: randomUUID() }, { status: accepted ? 200 : 401 })
       }
       if (url.pathname === "/contribute/quality") return Response.json({ summary: { passed: 1, judged: 2 } })
@@ -134,4 +135,16 @@ test("刷新成功而新令牌仍返回 401 时报告二次核验失败", async 
   assert.equal(result.value.auth.refreshStatus, 200)
   assert.equal(result.requests.filter(request => request.path === "/api/v1/auth/refresh").length, 1)
   assert.match(await accountError(result.value), /使用新令牌核验账号仍被拒绝/)
+})
+
+test("交互登录阶段等待官网轮换令牌，读取器不抢用刷新令牌", async () => {
+  const waiting = await authenticate({ readerRefresh: false, renew: () => assert.fail("读取器不应刷新") })
+  assert.equal(waiting.value.ownerStatus, 401)
+  assert.equal(waiting.requests.some(request => request.path === "/api/v1/auth/refresh"), false)
+  const rotated = await authenticate({
+    readerRefresh: false, websiteRotation: true, renew: () => assert.fail("官网已完成令牌轮换"),
+  })
+  assert.equal(rotated.value.owner.data.id, 17)
+  assert.equal(rotated.requests.filter(request => request.path === "/api/v1/auth/me").length, 2)
+  assert.equal(rotated.requests.some(request => request.path === "/api/v1/auth/refresh"), false)
 })

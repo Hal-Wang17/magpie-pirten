@@ -2,8 +2,10 @@ import { randomUUID } from "node:crypto"
 import { once } from "node:events"
 import { readFileSync } from "node:fs"
 import { createServer } from "node:http"
-import { readAccountBundle, readDashboard, RetryableReadError } from "./browser.mjs"
-import { createIdentity, openChromeIdentity, watchSignedInWindow } from "./chrome-identity.mjs"
+import { setTimeout as delay } from "node:timers/promises"
+import { readAccountBundle, readDashboard, RetryableReadError, SignInPendingError } from "./browser.mjs"
+import { createIdentity, openChromeIdentity } from "./chrome-identity.mjs"
+import { openChromeSession } from "./chrome-session.mjs"
 import { availableRoutes, groupChoices, WebError } from "./routes.mjs"
 
 const page = readFileSync(new URL("./login.html", import.meta.url), "utf8")
@@ -252,92 +254,61 @@ export async function startChromeLogin({
 
 const importInstructions = [
   '<h1>在 Chrome 登录 Pirten</h1>',
-  '<p>请在当前这个普通 Chrome 临时窗口的新标签页中完成登录和 Cloudflare 验证，并等待仪表盘加载完成。不要改用日常 Chrome；那里的登录状态属于另一个身份，不会被本次读取。</p>',
+  '<p>在本次 Chrome 临时身份的新标签页中登录官网并完成验证。插件会等待官网确认账号，随后自动导入全部有效线路。</p>',
   '<div class="links"><a href="https://free.pirten.com/dashboard" target="_blank" rel="noreferrer">在本次临时窗口登录 Pirten</a>',
   '<a href="https://free.pirten.com/keys" target="_blank" rel="noreferrer">在本次临时窗口查看 API 密钥</a></div>',
-  '<p>登录阶段不启用调试接口或自动化标记。插件只观察公开窗口标题；确认仪表盘已加载后，会正常关闭 Chrome，再在同一临时身份中读取质量、用量、分组和全部线路 API Key。也可以点击下方按钮立即读取。手动关闭 Chrome 会取消本次登录。</p>',
+  '<p>请保持本次 Chrome 窗口打开。插件通过仅监听本机的 CDP 连接，在已登录的官网标签页中读取质量、用量、分组和线路，成功后自动关闭窗口。关闭窗口会取消本次登录。</p>',
   '<form method="post"><button name="action" value="read">已登录，读取全部线路</button><button name="action" value="cancel">取消本次登录</button></form>',
   '<small>请在 5 分钟内完成。账号密码和二次验证码只在 free.pirten.com 输入；插件不会记录 API Key 明文。</small>',
 ].join("\n")
 
 function importWaiting() {
-  return '<h1>正在读取 Pirten 线路</h1><p role="status">登录窗口已正常关闭，正在同一临时身份中读取账号与全部线路，请稍候。</p>'
+  return '<h1>正在读取 Pirten 线路</h1><p role="status">正在当前 Chrome 会话中核验账号并读取全部线路，请保持官网标签页打开。</p>'
 }
 
 function importRetry(error) {
   return [
     '<h1>线路读取未完成</h1>',
     '<p role="alert">' + escapeText(error instanceof WebError ? error.message : "读取失败，请重试") + '</p>',
-    '<p>请在插件重新打开的临时窗口中确认官网仪表盘已加载、能够打开 API 密钥页，再返回此页点击读取。日常 Chrome 中已经登录的账号不会被导入。</p>',
+    '<p>本次登录窗口保持打开。请确认官网仪表盘和 API 密钥页可以访问，再点击重新读取。</p>',
     '<div class="links"><a href="https://free.pirten.com/dashboard" target="_blank" rel="noreferrer">在本次临时窗口登录 Pirten</a>',
     '<a href="https://free.pirten.com/keys" target="_blank" rel="noreferrer">在本次临时窗口查看 API 密钥</a></div>',
     '<form method="post"><button name="action" value="read">重新读取全部线路</button><button name="action" value="cancel">取消本次登录</button></form>',
   ].join("\n")
 }
 
-async function showImportWindow({ open, directory, capture, signal, watch }) {
+async function showImportWindow({ open, directory, capture, signal, pollMs }) {
   signal.throwIfAborted()
   const controller = new AbortController()
   const stop = AbortSignal.any([signal, controller.signal])
   const outcome = Promise.withResolvers()
-  let address, current, phase = "form", lastError, reading = false, settled = false, closing = false
-  let stopWatching, attempts = 0
+  outcome.promise.catch(() => {})
+  let address, window, polling, captureTask, phase = "form", lastError, reading = false, settled = false
 
-  function install(session, automatic) {
-    const state = { session, exited: false }
-    current = state
-    session.closed.then(() => {
-      state.exited = true
-      if (current === state && !closing && !settled && !stop.aborted) {
-        controller.abort(new WebError("Chrome 临时窗口已关闭，本次登录已取消"))
-      }
-    })
-    if (automatic) {
-      stopWatching = watch(session, () => void begin("title"), stop)
-    }
-  }
-
-  async function shutdown(state) {
-    if (!state || state.exited) return
-    closing = true
-    try {
-      if (typeof state.session.shutdown === "function") await state.session.shutdown()
-      else {
-        state.session.close()
-        await state.session.closed
-      }
-    } finally {
-      closing = false
-      if (current === state) current = undefined
-    }
-  }
-
-  async function begin(_source) {
+  async function begin(manual = false) {
     if (reading || settled || stop.aborted) return
     reading = true
-    phase = "reading"
-    stopWatching?.()
-    stopWatching = undefined
-    const state = current
+    if (manual) phase = "reading"
     try {
-      await shutdown(state)
-      stop.throwIfAborted()
-      attempts++
-      const result = await capture(stop)
+      captureTask = capture(stop, window.reader)
+      const result = await captureTask
       if (stop.aborted) return
       settled = true
       phase = "done"
       outcome.resolve(result)
     } catch (error) {
       if (stop.aborted) return
+      if (window.reader?.stopped.aborted) {
+        settled = true
+        outcome.reject(error)
+        return
+      }
+      if (error instanceof SignInPendingError && !manual) {
+        phase = "form"
+        return
+      }
       lastError = error
       phase = "error"
-      try {
-        install(await open(address.href, { directory, signal: stop }), attempts < 2)
-      } catch (openError) {
-        settled = true
-        outcome.reject(openError)
-      }
     } finally {
       reading = false
     }
@@ -360,43 +331,51 @@ async function showImportWindow({ open, directory, capture, signal, watch }) {
       if (stop.aborted) return respond(response, 410, "本次连接已结束")
       const action = values?.get("action")
       if (action !== "read" && action !== "cancel") return respond(response, 400, "提交无效")
-      if (reading) return respond(response, 200, importWaiting(), true)
       if (action === "cancel") {
         respond(response, 200, "<h1>已取消</h1><p>正在关闭本次 Chrome 临时窗口。</p>")
         controller.abort(new WebError("已取消 Chrome 登录"))
         return
       }
+      if (reading) return respond(response, 200, importWaiting(), true)
       respond(response, 200, importWaiting(), true)
-      void begin("manual")
+      void begin(true)
     } catch (error) {
       respond(response, 400, '<p role="alert">' + escapeText(error instanceof WebError ? error.message : "提交失败，请重试") + '</p>' + importInstructions)
     }
   })
   const abort = () => outcome.reject(stop.reason ?? signal.reason)
   try {
-    address = await listenLocal(server, stop)
-    install(await open(address.href, { directory, signal: stop }), true)
-    signal.throwIfAborted()
     stop.addEventListener("abort", abort, { once: true })
+    address = await listenLocal(server, stop)
+    window = await open(address.href, { directory, signal: stop })
+    window.closed.then(() => {
+      if (!settled && !stop.aborted) controller.abort(new WebError("Chrome 临时窗口已关闭，本次登录已取消"))
+    })
+    stop.throwIfAborted()
+    polling = (async () => {
+      while (!settled && !stop.aborted && phase !== "error") {
+        await begin()
+        if (settled || stop.aborted || phase === "error") break
+        await delay(pollMs, undefined, { signal: stop }).catch(() => {})
+      }
+    })()
     const result = await outcome.promise
     signal.throwIfAborted()
     return result
   } finally {
     stop.removeEventListener("abort", abort)
-    stopWatching?.()
     controller.abort()
     server.close()
     server.closeAllConnections?.()
-    if (current && !current.exited) {
-      current.session.close()
-      await Promise.allSettled([current.session.closed])
-    }
+    if (window?.shutdown) await window.shutdown()
+    else window?.close()
+    await Promise.allSettled([polling, captureTask, window?.closed])
   }
 }
 
 export async function startChromeImport({
-  signal, account, connect, open = openChromeIdentity, create = createIdentity,
-  read = readAccountBundle, watch = watchSignedInWindow, timeoutMs = 300_000,
+  signal, account, connect, open = openChromeSession, create = createIdentity,
+  read = readAccountBundle, pollMs = 2_000, timeoutMs = 300_000,
 }) {
   signal?.throwIfAborted()
   const controller = new AbortController()
@@ -410,12 +389,13 @@ export async function startChromeImport({
       identity = await create()
       stop.throwIfAborted()
       const result = await showImportWindow({
-        open, directory: identity.directory, signal: stop, watch,
-        capture: async readSignal => {
+        open, directory: identity.directory, signal: stop, pollMs,
+        capture: async (readSignal, reader) => {
           const data = await read({
             profile: identity.profile, owner: account?.metadata?.pirtenOwner,
-            signal: readSignal, keys: true,
+            signal: readSignal, reader, keys: true,
           })
+          readSignal.throwIfAborted()
           if (!data?.owner) throw new WebError("未能确认官网账号，请重新登录")
           const routes = availableRoutes(data.keys ?? [], data.groups)
           const saved = await connect({ ...data, profile: identity.profile }, routes, true)
@@ -443,7 +423,7 @@ export async function startChromeImport({
   })
   return {
     method: "auto", url: "", opened: true,
-    instructions: "请在普通 Chrome 临时身份中登录 Pirten 并等待仪表盘加载；插件会自动正常关闭窗口，再在同一临时身份中读取并导入全部线路。",
+    instructions: "请在本次 Chrome 临时身份中登录 Pirten，保留官网标签页。插件确认登录并自动导入全部线路后会关闭窗口。",
     async callback(_code, { signal } = {}) {
       if (signal?.aborted) cancel()
       signal?.addEventListener("abort", cancel, { once: true })

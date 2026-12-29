@@ -5,7 +5,7 @@ import { tmpdir } from "node:os"
 import { join } from "node:path"
 import { after, before, test } from "node:test"
 import { runInNewContext } from "node:vm"
-import { bundleExpression, readAccountBundle, readDashboard } from "../browser.mjs"
+import { bundleExpression, readAccountBundle, readDashboard, SignInPendingError } from "../browser.mjs"
 import { createIdentity, existingIdentity } from "../chrome-identity.mjs"
 
 const site = "https://free.pirten.com"
@@ -241,6 +241,103 @@ test("临时身份没有登录令牌时不请求官网，并给出明确的未�
     },
     close() {},
   }
-  await assert.rejects(readAccountBundle({ reader, timeoutMs: 2_000 }), /临时身份没有 Pirten 登录状态/)
+  await assert.rejects(readAccountBundle({ reader, timeoutMs: 2_000 }), /暂未取得 Pirten 登录状态/)
   assert.ok(commands.includes("Target.closeTarget"))
+})
+
+function liveReader(value, failure) {
+  const commands = []
+  const reader = {
+    live: true, stopped: new AbortController().signal,
+    async send(method, params, sessionId) {
+      commands.push({ method, params, sessionId })
+      if (method === "Target.getTargets") return { targetInfos: [
+        { type: "page", targetId: "unrelated", url: "https://example.org/dashboard" },
+        { type: "service_worker", targetId: "worker", url: site + "/worker.js" },
+        { type: "page", targetId: "signed-in", url: site + "/dashboard" },
+      ] }
+      if (method === "Target.attachToTarget") return { sessionId: "existing-session" }
+      if (method === "Target.detachFromTarget") return {}
+      if (method === "Runtime.evaluate") {
+        assert.equal(sessionId, "existing-session")
+        if (params.expression.startsWith("({ origin:")) return { result: { value: { origin: site, ready: "complete" } } }
+        if (failure) throw failure
+        assert.match(params.expression, /"refresh":false/)
+        return { result: { value } }
+      }
+      throw new Error("登录读取不应导航或关闭现有页面")
+    },
+  }
+  return { reader, commands }
+}
+
+test("原生登录直接读取现有官网标签页，结束后仅解除附着", async () => {
+  const mock = liveReader({
+    owner: { data: { id: 17 } },
+    quality: { summary: { passed: 1, judged: 2 } },
+    stats: { data: { total_requests: 5 } },
+    keysStatus: 200, keys: [],
+  })
+  const result = await readAccountBundle({ reader: mock.reader })
+  assert.equal(result.owner, ownerHash(17))
+  assert.equal(result.stats.total_requests, 5)
+  assert.deepEqual(mock.commands.map(command => command.method), [
+    "Target.getTargets", "Target.attachToTarget", "Runtime.evaluate", "Runtime.evaluate", "Target.detachFromTarget",
+  ])
+  assert.equal(mock.commands[1].params.targetId, "signed-in")
+  assert.equal(mock.commands.at(-1).params.sessionId, "existing-session")
+})
+
+test("现有官网页面缺少令牌、核验 401 或导航切换时继续等待登录", async () => {
+  for (const value of [{ loginState: "missing" }, { ownerStatus: 401 }]) {
+    const mock = liveReader(value)
+    await assert.rejects(readAccountBundle({ reader: mock.reader }), SignInPendingError)
+    assert.equal(mock.commands.at(-1).method, "Target.detachFromTarget")
+  }
+  const navigation = Object.assign(new Error("private navigation diagnostic"), { pageChanged: true })
+  const mock = liveReader(undefined, navigation)
+  await assert.rejects(readAccountBundle({ reader: mock.reader }), error => {
+    assert.ok(error instanceof SignInPendingError)
+    assert.doesNotMatch(error.message, /private navigation/)
+    return true
+  })
+  assert.equal(mock.commands.at(-1).method, "Target.detachFromTarget")
+})
+
+test("官网标签页尚未打开时不会附着其他来源或创建新页面", async () => {
+  const commands = []
+  const reader = {
+    live: true, stopped: new AbortController().signal,
+    async send(method) {
+      commands.push(method)
+      return { targetInfos: [{ type: "page", targetId: "connection", url: "http://127.0.0.1:3000/connection" }] }
+    },
+  }
+  await assert.rejects(readAccountBundle({ reader }), SignInPendingError)
+  assert.deepEqual(commands, ["Target.getTargets"])
+})
+
+test("官网标签页还在初始 about:blank 或加载中时先等来源和文档就绪", async () => {
+  const mock = liveReader({
+    owner: { data: { id: 17 } }, quality: { summary: { passed: 1 } }, keysStatus: 200, keys: [],
+  })
+  const original = mock.reader.send
+  let readiness = 0, captured = false
+  mock.reader.send = async (method, params, sessionId) => {
+    if (method === "Runtime.evaluate") {
+      if (params.expression.startsWith("({ origin:")) {
+        readiness++
+        if (readiness === 1) return { result: { value: { origin: "null", ready: "complete" } } }
+        if (readiness === 2) return { result: { value: { origin: site, ready: "loading" } } }
+      } else {
+        assert.equal(readiness, 3)
+        captured = true
+      }
+    }
+    return original(method, params, sessionId)
+  }
+  const result = await readAccountBundle({ reader: mock.reader, timeoutMs: 2_000 })
+  assert.equal(result.owner, ownerHash(17))
+  assert.equal(captured, true)
+  assert.equal(readiness, 3)
 })

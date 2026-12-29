@@ -18,13 +18,14 @@ const statsFields = ["today_requests", "total_requests", "today_actual_cost", "t
   "today_tokens", "total_tokens", "average_duration_ms"]
 const expired = "官网未确认登录，请重新登录并等待仪表盘加载完成"
 const unavailable = "无法读取控制台，请检查网络或稍后重新登录"
-const signedOut = "本次 Chrome 临时身份没有 Pirten 登录状态。请在插件打开的临时窗口中完成登录；日常 Chrome 的登录状态不会被读取"
+const signedOut = "读取页面暂未取得 Pirten 登录状态，请保留登录窗口并等待官网完成账号核验"
 // A static same-origin resource gives the reader access to localStorage without
 // loading the dashboard application or presenting a challenge page to an
 // automated browser.
 const consolePage = "/favicon.ico"
 
 export class RetryableReadError extends WebError {}
+export class SignInPendingError extends RetryableReadError {}
 
 function authFailure(auth) {
   if (!auth || typeof auth !== "object") return "HTTP 401，" + expired
@@ -263,8 +264,8 @@ export async function readDashboard({ profile, owner, signal, groups = false }, 
   }
 }
 
-export function bundleExpression(origin, { keys = true } = {}) {
-  const config = JSON.stringify({ origin, paths: { owner: paths.owner, quality: paths.quality, stats: paths.stats, groups: paths.groups, keys: paths.keys }, pageSize: 100, keys })
+export function bundleExpression(origin, { keys = true, refresh = true } = {}) {
+  const config = JSON.stringify({ origin, paths: { owner: paths.owner, quality: paths.quality, stats: paths.stats, groups: paths.groups, keys: paths.keys }, pageSize: 100, keys, refresh })
   return `(async () => {
     const config = ${config};
     const storage = window.localStorage;
@@ -336,7 +337,7 @@ export function bundleExpression(origin, { keys = true } = {}) {
             break;
           }
         }
-        if (response.status === 401) {
+        if (response.status === 401 && config.refresh) {
           const access = await refreshAccess(bearer);
           if (access) {
             bearer = access;
@@ -407,11 +408,10 @@ async function waitForOrigin(command, origin, deadline, stopped, control, ready 
   throw new RetryableReadError("Chrome 读取控制台超时，请检查网络并重试")
 }
 
-// Read the official console from a page that is already in the signed-in
-// Chrome identity. The page performs the requests with its own localStorage
-// token and refreshes it once on 401, matching the website's axios interceptor.
-// Only the selected public console fields leave the page; tokens and cookies
-// never enter Node's logs or account metadata.
+// Interactive sign-in reads the existing website page and lets the website
+// rotate its token. Background refresh uses a static same-origin page and may
+// renew once on 401. Login tokens stay in the page. Responses are filtered into
+// account statistics and the selected API keys before saving account results.
 export async function readAccountBundle({
   profile, owner, signal, reader, origin = site, timeoutMs = 30_000, keys = true,
 } = {}) {
@@ -422,23 +422,38 @@ export async function readAccountBundle({
   const ownsReader = !reader
   const directory = ownsReader ? await existingIdentity(profile) : undefined
   const pipe = reader ?? startReader(directory, control)
-  let targetId
+  let targetId, sessionId
   try {
-    const created = await pipe.send("Target.createTarget", { url: "about:blank", background: true })
-    targetId = created.targetId
-    const attached = await pipe.send("Target.attachToTarget", { targetId, flatten: true })
-    const command = (method, params) => pipe.send(method, params, attached.sessionId)
-    const navigation = await command("Page.navigate", { url: origin + consolePage })
-    if (navigation.errorText) throw new RetryableReadError(unavailable)
+    if (pipe.live) {
+      const targets = await pipe.send("Target.getTargets")
+      const page = targets.targetInfos?.find(target => {
+        if (target.type !== "page") return false
+        try { return new URL(target.url).origin === origin } catch { return false }
+      })
+      if (!page) throw new SignInPendingError(signedOut)
+      const attached = await pipe.send("Target.attachToTarget", { targetId: page.targetId, flatten: true })
+      sessionId = attached.sessionId
+    } else {
+      const created = await pipe.send("Target.createTarget", { url: "about:blank", background: true })
+      targetId = created.targetId
+      const attached = await pipe.send("Target.attachToTarget", { targetId, flatten: true })
+      sessionId = attached.sessionId
+    }
+    const command = (method, params) => pipe.send(method, params, sessionId)
+    if (!pipe.live) {
+      const navigation = await command("Page.navigate", { url: origin + consolePage })
+      if (navigation.errorText) throw new RetryableReadError(unavailable)
+    }
     await waitForOrigin(command, origin, deadlineAt, pipe.stopped, control, true)
     const evaluated = await command("Runtime.evaluate", {
-      expression: bundleExpression(origin, { keys }), awaitPromise: true, returnByValue: true, timeout: Math.max(1, deadlineAt - Date.now()),
+      expression: bundleExpression(origin, { keys, refresh: !pipe.live }), awaitPromise: true, returnByValue: true, timeout: Math.max(1, deadlineAt - Date.now()),
     })
     if (evaluated.exceptionDetails) throw new RetryableReadError("未能读取 Pirten 控制台，请确认官网页面可以打开后重试")
     const value = evaluated.result?.value
     if (!value || typeof value !== "object") throw new RetryableReadError("未能读取 Pirten 控制台，请确认官网页面可以打开后重试")
-    if (value.loginState === "missing") throw new RetryableReadError(signedOut)
+    if (value.loginState === "missing") throw new SignInPendingError(signedOut)
     if (value.ownerStatus != null && value.ownerStatus !== 200) {
+      if (pipe.live && value.ownerStatus === 401) throw new SignInPendingError("官网账号核验尚未完成，请等待仪表盘加载")
       if (value.ownerStatus === 401) throw new RetryableReadError(authFailure(value.auth))
       if (value.ownerStatus === 403) throw new RetryableReadError("HTTP 403，官网要求重新验证访问权限，请在 Chrome 中重新登录")
       if (value.ownerStatus === 429) throw new RetryableReadError("HTTP 429，访问频率过高，请稍后重试")
@@ -463,10 +478,12 @@ export async function readAccountBundle({
   } catch (error) {
     signal?.throwIfAborted()
     if (deadline.aborted) throw new RetryableReadError("Chrome 读取控制台超时，请检查网络并重试")
+    if (pipe.live && error.pageChanged) throw new SignInPendingError("官网登录页面正在切换，请等待仪表盘加载")
     if (error instanceof WebError) throw error
     throw new WebError(unavailable)
   } finally {
     if (targetId) await pipe.send("Target.closeTarget", { targetId }).catch(() => {})
+    if (pipe.live && sessionId) await pipe.send("Target.detachFromTarget", { sessionId }).catch(() => {})
     if (ownsReader) await pipe.close().catch(() => {})
   }
 }
