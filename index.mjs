@@ -1,6 +1,6 @@
 import { isDesktopMessage } from "./plugins/pirten-handoff/messages.mjs"
 import { webAccount } from "./account.mjs"
-import { checkClient, discoverModels, nativeCatalog, routingStamp, savedRoutes, selectedRoute } from "./models.mjs"
+import { checkClient, discoverModels, matchStatusModels, nativeCatalog, routingStamp, savedRoutes, selectedRoute } from "./models.mjs"
 
 export const PROVIDER = "pirten"
 export const CONTEXT_WINDOW = 250_000
@@ -113,26 +113,55 @@ export const PirtenPlugin = async (input = {}, options = {}) => {
   const origin = new URL(baseUrl).origin
   const directories = new Map()
   const discovered = new Map()
+  async function saveDirectory(auth, directory) {
+    if (typeof input.client?.auth?.set !== "function") return
+    const pirten = { ...auth.pirten, version: 1, ...directory }
+    await input.client.auth.set({ path: { id: PROVIDER }, body: { ...auth, pirten } })
+  }
+
+  async function singleKeyModels(auth, signal, refresh) {
+    const key = keyOf(auth)
+    if (!key) return modelCatalog(baseUrl)
+    let route = { id: "single", name: "API Key", key, models: auth.pirten?.models, modelSource: auth.pirten?.modelSource }
+    if (refresh) {
+      const [listed] = await discoverModels([route], baseUrl, fetchImpl, signal)
+      if (listed !== route) await saveDirectory(auth, { models: listed.models, modelSource: listed.modelSource })
+      route = listed
+    }
+    if (route.modelSource === "denied") return {}
+    return route.models?.length ? nativeCatalog([route], baseUrl) : modelCatalog(baseUrl)
+  }
+
   async function models(_provider, { auth, signal, local, refresh } = {}) {
     const routes = savedRoutes(auth)
-    if (!routes.length) return modelCatalog(baseUrl)
+    if (!routes.length) return singleKeyModels(auth, signal, refresh && !local)
     const stamp = routingStamp(routes)
     const cached = directories.get(stamp)
-    if (local) return nativeCatalog(routes, baseUrl)
-    if (!refresh && routes.every(route => route.models?.length)) return nativeCatalog(routes, baseUrl)
+    if (local) return nativeCatalog(discovered.get(stamp) ?? routes, baseUrl)
     if (!refresh && cached && Date.now() - cached.at < 300_000) return cached.models
-    const listed = await discoverModels(routes, baseUrl, fetchImpl, signal)
+    if (!refresh && routes.every(route => route.models?.length)) return nativeCatalog(routes, baseUrl)
+    let listed = await discoverModels(routes, baseUrl, fetchImpl, signal)
+    if (listed.some(route => route.modelSource === "status" || (!route.models?.length && route.modelSource !== "denied"))) {
+      listed = matchStatusModels(listed, await web.modelStatus(auth, signal))
+    }
+    signal?.throwIfAborted()
     const catalog = nativeCatalog(listed, baseUrl)
-    if (!Object.keys(catalog).length) throw new Error("未能获取当前账号的模型目录，请在 Magpie 刷新模型或重新登录")
+    if (!Object.keys(catalog).length && !listed.some(route => route.modelSource === "denied")) {
+      throw new Error("未能获取当前账号的模型目录，请在 Magpie 刷新模型或重新登录")
+    }
+    const nextStamp = routingStamp(listed)
+    if (nextStamp !== stamp) {
+      await saveDirectory(auth, { routes: listed })
+      // Restoring an earlier catalog can reuse a stamp that cached a denial.
+      discovered.delete(nextStamp)
+      directories.delete(nextStamp)
+    }
     discovered.set(stamp, listed)
     directories.set(stamp, { models: catalog, at: Date.now() })
-    if (routingStamp(listed) !== stamp && typeof input.client?.auth?.set === "function") {
-      await input.client.auth.set({ path: { id: PROVIDER }, body: { ...auth, pirten: { version: 1, routes: listed } } })
-    }
     return catalog
   }
   const web = webAccount({
-    fetchImpl, apiOrigin: origin,
+    fetchImpl, apiOrigin: origin, dashboard: options.dashboard,
     discover: (routes, signal) => discoverModels(routes, baseUrl, fetchImpl, signal),
   })
 

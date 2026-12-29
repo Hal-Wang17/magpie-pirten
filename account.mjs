@@ -2,11 +2,12 @@ import { createHash } from "node:crypto"
 import { WebError } from "./routes.mjs"
 import { readDashboardPage } from "./browser.mjs"
 import { startChromeImport, startChromeLogin } from "./chrome-login.mjs"
-import { savedRoutes } from "./models.mjs"
+import { matchStatusModels, modelRoutes, publicModels, savedRoutes } from "./models.mjs"
 
 const site = "https://free.pirten.com"
 const dashboardActions = [
   { id: "quality", label: "查看会话质量" },
+  { id: "model-status", label: "查看模型状态" },
   { id: "dashboard", label: "打开控制台" },
 ]
 
@@ -39,15 +40,58 @@ function complete(source, fields) {
   return Object.entries(fields).every(([name, valid]) => valid(source?.[name]))
 }
 
+function duration(ms) {
+  if (!nonnegative(ms)) return "—"
+  return ms < 1000 ? Math.round(ms) + " ms" : (ms / 1000).toFixed(2) + " s"
+}
+
 function usageRows(stats) {
-  const pair = (today, total) => "今日 " + today + " · 累计 " + total
-  const duration = stats.average_duration_ms
   return [
-    row("请求", pair(count(stats.today_requests), count(stats.total_requests))),
-    row("消费", pair(cost(stats.today_actual_cost), cost(stats.total_actual_cost))),
-    row("Token", pair(count(stats.today_tokens), count(stats.total_tokens))),
-    row("平均响应", nonnegative(duration) ? count(Math.round(duration)) + " ms" : "—"),
+    row("今日请求", count(stats.today_requests)), row("累计请求", count(stats.total_requests)),
+    row("今日消费", cost(stats.today_actual_cost)), row("累计消费", cost(stats.total_actual_cost)),
+    row("今日 Token", count(stats.today_tokens)), row("累计 Token", count(stats.total_tokens)),
   ]
+}
+
+const states = { healthy: "正常", unstable: "波动", degraded: "降级", unhealthy: "异常", offline: "离线", down: "离线" }
+const protocols = { openai: "Responses", gemini: "Gemini", anthropic: "Messages" }
+
+function hourRate(value, samples) {
+  if (samples === 0 || !nonnegative(value) || value > 1) return "—"
+  if (value > 0 && value < 0.001) return "<0.1%"
+  return (value * 100).toFixed(1) + "%"
+}
+
+function modelRows(routes, metrics = [], singleKey = false) {
+  const models = new Map()
+  for (const entry of modelRoutes(matchStatusModels(routes, metrics)).values()) {
+    const id = entry.model.id
+    if (routes.some(route => route.key && id.includes(route.key))) continue
+    if (!models.has(id) || entry.route.modelSource !== "status") models.set(id, entry)
+  }
+  if (!models.size) {
+    const denied = routes.every(route => route.modelSource === "denied")
+    return [row("可用模型", denied ? "目录授权被拒绝" : "请刷新模型目录")]
+  }
+  const inferred = [...models.values()].filter(entry => entry.route.modelSource === "status").length
+  const source = inferred === 0 ? "密钥目录" : inferred === models.size ? "官网分组匹配" : "密钥目录 + 分组匹配"
+  const windows = [row("可用模型", models.size + " 个")]
+  if (!singleKey) windows.push(row("目录来源", source))
+  for (const [id, entry] of models) {
+    const data = metrics.find(item => item.id === id)
+    if (!data) {
+      windows.push(row(id, protocols[entry.protocol]), row("全站 1h 降智率", "暂无数据"))
+      continue
+    }
+    const speed = nonnegative(data.speed) ? data.speed.toFixed(1) + " t/s" : "—"
+    const degraded = data.samples === 0 ? "暂无样本" : hourRate(data.degraded_1h, data.samples)
+    const normal = hourRate(data.normal_1h, data.samples)
+    windows.push(
+      row(id, states[data.status] ?? "暂无状态"), row("首字 / 速度", duration(data.ttft_ms) + " · " + speed),
+      row("全站 1h 降智率", degraded), row("正常率·样本", normal + " · " + count(data.samples)),
+    )
+  }
+  return windows
 }
 
 export function usageCard(source, missing = "暂时无法获取，请刷新") {
@@ -65,7 +109,7 @@ export function usageCard(source, missing = "暂时无法获取，请刷新") {
     windows.push(row("会话质量", missing))
   }
   if (Object.keys(stats).length) {
-    windows.push(...usageRows(stats))
+    windows.push(row("平均响应", duration(stats.average_duration_ms)), ...usageRows(stats))
   } else {
     windows.push(row("用量", missing))
   }
@@ -102,7 +146,7 @@ async function keyUsage(fetchImpl, key, signal) {
       average_duration_ms: usage?.average_duration_ms,
     }
     if (!Object.values(stats).some(nonnegative)) return unavailable
-    return { ...card, windows: usageRows(stats) }
+    return { ...card, windows: [...usageRows(stats), row("平均响应", duration(stats.average_duration_ms))] }
   } catch {
     signal?.throwIfAborted()
     return unavailable
@@ -153,16 +197,38 @@ export function webAccount({
 } = {}) {
   const readings = new Map()
   const pending = new Map()
+  let publicReading
+
+  async function keyMetrics(signal, asked) {
+    if (!asked && publicReading && Date.now() - publicReading.time < 60_000) return publicReading.metrics
+    const timeout = AbortSignal.timeout(3_000)
+    try {
+      const response = await fetchImpl(site + "/contribute/model-status", {
+        method: "GET", credentials: "omit", redirect: "error",
+        signal: signal ? AbortSignal.any([signal, timeout]) : timeout,
+      })
+      if (!response.ok) {
+        await response.body?.cancel()
+        return []
+      }
+      const metrics = publicModels((await response.json())?.models)
+      publicReading = { metrics, time: Date.now() }
+      return metrics
+    } catch {
+      signal?.throwIfAborted()
+      return []
+    }
+  }
 
   // One website account owns all of its model routes and one statistics card.
   function remember(id, result) {
-    const card = usageCard(result)
+    const reading = { card: usageCard(result), metrics: result.modelMetrics ?? [], time: Date.now() }
     if (complete(result.quality, qualityFields) && complete(result.stats, statsFields)) {
-      readings.set(id, { card, time: Date.now() })
+      readings.set(id, reading)
     } else {
       readings.delete(id)
     }
-    return card
+    return reading
   }
 
   function connect(account, result, route, keep) {
@@ -189,7 +255,7 @@ export function webAccount({
     if (account?.metadata?.pirtenOwner && account.metadata.pirtenOwner !== result.owner) {
       throw new WebError("登录账号与原账号不同，请在 Magpie 中单独添加账号")
     }
-    const verified = await discover(routes, signal)
+    const verified = matchStatusModels(await discover(routes, signal), result.modelMetrics)
     signal?.throwIfAborted()
     if (!verified.length) throw new WebError("未能读取可用线路，请重新登录")
     const primary = verified.find(route => route.id === account?.metadata?.pirtenRoute)
@@ -255,8 +321,26 @@ export function webAccount({
     } catch (error) {
       readings.delete(id)
       // A lost website session says nothing about the model API key.
-      return { plan: "Pirten 开发者计划", signIn: "kept", windows: [row("质量与用量", message(error))] }
+      signal?.throwIfAborted()
+      return { card: { signIn: "kept", windows: [row("质量与用量", message(error))] }, metrics: [] }
     }
+  }
+
+  function readAccount(profile, owner, signal, asked) {
+    const id = JSON.stringify([profile, owner])
+    const cached = readings.get(id)
+    if (!asked && cached && Date.now() - cached.time < 60_000) return cached
+    if (!pending.has(id)) {
+      pending.set(id, refresh(id, profile, owner, signal).finally(() => pending.delete(id)))
+    }
+    return pending.get(id)
+  }
+
+  async function modelStatus(auth, signal) {
+    const { pirtenProfile: profile, pirtenOwner: owner, pirtenLogin } = auth.metadata ?? {}
+    if (!profile || !owner || pirtenLogin !== "chrome-account" || apiOrigin !== site) return []
+    const reading = await readAccount(profile, owner, signal, false)
+    return reading.metrics
   }
 
   async function usage(getAuth, _provider, { signal, asked } = {}) {
@@ -276,19 +360,16 @@ export function webAccount({
         card.windows.unshift(row("账号统计", "请通过 Chrome 临时身份重新登录"))
         card.signIn = "kept"
       }
-      return metadata.pirtenLogin === "chrome-temporary" ? snapshotCard(card, metadata) : card
-    }
-    const id = JSON.stringify([profile, owner])
-    const cached = readings.get(id)
-    let card
-    if (!asked && cached && Date.now() - cached.time < 60_000) {
-      card = cached.card
-    } else {
-      if (!pending.has(id)) {
-        pending.set(id, refresh(id, profile, owner, signal).finally(() => pending.delete(id)))
+      if (metadata.pirtenLogin === "chrome-temporary") return snapshotCard(card, metadata)
+      if (apiOrigin === site && !needsChrome) {
+        const models = Array.isArray(auth.pirten?.models) ? auth.pirten.models : []
+        const key = auth.key || auth.access
+        const metrics = models.length ? await keyMetrics(signal, asked) : []
+        card.windows.push(...modelRows([{ id: "single", key, models, modelSource: auth.pirten?.modelSource }], metrics, true))
       }
-      card = await pending.get(id)
+      return card
     }
+    const { card, metrics } = await readAccount(profile, owner, signal, asked)
     let windows = card.windows
     if (card.signIn === "kept" && metadata.pirtenSnapshot) {
       let saved
@@ -297,6 +378,8 @@ export function webAccount({
         windows = [...card.windows, row("登录时快照", new Date(saved.at).toLocaleString("zh-CN", { hour12: false })), ...usageCard(saved).windows]
       }
     }
+    const routes = savedRoutes(auth)
+    if (routes.length) windows = [...windows, ...modelRows(routes, metrics)]
     return { ...card, plan: "Pirten · 账号统计", windows, actions: dashboardActions }
   }
 
@@ -325,5 +408,5 @@ export function webAccount({
     return { url: site + "/" + id }
   }
 
-  return { chromeMethod, usage, same, action }
+  return { chromeMethod, usage, same, action, modelStatus }
 }

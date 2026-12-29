@@ -10,12 +10,63 @@ export function savedRoutes(auth) {
   return routes.filter(route => route && typeof route.id === "string" && typeof route.key === "string" && route.key)
 }
 
-export function protocolOf(model, route = {}) {
-  const id = String(model?.id ?? model ?? "").replace(/^models\//, "").toLowerCase()
+// A group's marketing name can be the only protocol hint on older logins.
+function groupProtocol(route) {
+  const label = String(route.name ?? "")
+  if (/gemini|\bneon\b/i.test(label)) return "gemini"
+  if (/anthropic|claude/i.test(label)) return "anthropic"
+  if (/openai|\bgpt\b/i.test(label)) return "openai"
   const platform = String(route.platform ?? "").toLowerCase()
-  if (/^(?:google\/)?gemini/.test(id) || /gemini|google/.test(platform)) return "gemini"
-  if (/^(?:anthropic\/)?claude/.test(id) || /anthropic|claude/.test(platform)) return "anthropic"
-  return "openai"
+  if (platform === "google") return "gemini"
+  return Object.hasOwn(sdk, platform) ? platform : undefined
+}
+
+function modelProtocol(id) {
+  if (/^(?:google\/)?gemini/i.test(id)) return "gemini"
+  if (/^(?:anthropic\/)?claude/i.test(id)) return "anthropic"
+  if (/^(?:openai\/)?(?:gpt-|o\d)/i.test(id)) return "openai"
+}
+
+export function protocolOf(model, route = {}) {
+  const id = String(model?.id ?? model ?? "").replace(/^models\//, "")
+  return modelProtocol(id) ?? groupProtocol(route) ?? "openai"
+}
+
+export function publicModels(items) {
+  if (!Array.isArray(items)) return []
+  const models = new Map()
+  for (const item of items) {
+    const id = item?.name
+    if (typeof id !== "string" || !allowedModel.test(id) || !modelProtocol(id)) continue
+    const model = { id }
+    if (["healthy", "unstable", "degraded", "unhealthy", "offline", "down"].includes(item.status)) model.status = item.status
+    for (const field of ["ttft_ms", "speed"]) {
+      if (Number.isFinite(item[field]) && item[field] >= 0) model[field] = item[field]
+    }
+    for (const field of ["degraded_1h", "normal_1h"]) {
+      const ratio = item[field]
+      if (Number.isFinite(ratio) && ratio >= 0 && ratio <= 1) model[field] = ratio
+    }
+    if (Number.isSafeInteger(item.samples) && item.samples >= 0) model.samples = item.samples
+    models.set(id, model)
+  }
+  return [...models.values()]
+}
+
+// A public health reading is a candidate only for an imported matching group.
+// Never expand a key's explicit allowlist or infer access for an unknown group.
+export function matchStatusModels(routes, metrics = []) {
+  if (!metrics.length) return routes
+  return routes.map(route => {
+    if (route.modelSource === "denied" || (route.models?.length && route.modelSource !== "status")) return route
+    const protocol = groupProtocol(route)
+    if (!protocol) return route
+    const neon = protocol === "gemini" && /\bneon\b/i.test(route.name)
+    const models = metrics.filter(({ id }) => modelProtocol(id) === protocol &&
+      (!neon || /(?:^|-)neon(?:-|$)/i.test(id)) && !id.includes(route.key)).map(({ id }) => ({ id }))
+    if (!models.length) return route
+    return { ...route, models, modelSource: "status" }
+  })
 }
 
 export function clientRestrictions(route) {
@@ -31,56 +82,79 @@ export function clientRestrictions(route) {
   return clients
 }
 
-function selectedModels(body, key) {
-  const items = body?.data ?? body?.models
+function selectedModels(body, route) {
+  const data = body?.data ?? body
+  const items = Array.isArray(data) ? data : data?.models ?? data?.items
   if (!Array.isArray(items)) return []
-  return items.flatMap(item => {
-    const id = String(item?.id ?? item?.name ?? "").replace(/^models\//, "")
-    if (!allowedModel.test(id) || id.includes(key)) return []
-    const result = { id }
+  const protocol = groupProtocol(route)
+  const models = new Map()
+  for (const item of items) {
+    const id = String(typeof item === "string" ? item : item?.id ?? item?.name ?? "").replace(/^models\//, "")
+    if (!allowedModel.test(id) || id.includes(route.key)) continue
+    const family = modelProtocol(id)
+    if (protocol && family && family !== protocol) continue
+    const model = { id }
     for (const field of ["context_window", "max_output_tokens", "inputTokenLimit", "outputTokenLimit"]) {
-      if (Number.isSafeInteger(item[field]) && item[field] > 0) result[field] = item[field]
+      if (Number.isSafeInteger(item[field]) && item[field] > 0) model[field] = item[field]
     }
-    return [result]
-  })
+    models.set(id, model)
+  }
+  return [...models.values()]
+}
+
+async function discoverRoute(route, baseUrl, fetchImpl, signal) {
+  const common = baseUrl.replace(/\/$/, "") + "/models"
+  const google = new URL("/v1beta/models", baseUrl).href
+  const protocol = groupProtocol(route)
+  const endpoints = protocol === "gemini" ? [google, common] : route.id === "single" ? [common, google] : [common]
+  const headers = { authorization: "Bearer " + route.key, accept: "application/json" }
+  for (const url of endpoints) {
+    signal?.throwIfAborted()
+    const timeout = AbortSignal.timeout(4_000)
+    const stop = signal ? AbortSignal.any([signal, timeout]) : timeout
+    try {
+      const response = await fetchImpl(url, {
+        headers: url === google ? { ...headers, "x-goog-api-key": route.key } : headers,
+        signal: stop, redirect: "manual", credentials: "omit",
+      })
+      if (!response.ok) {
+        await response.body?.cancel()
+        if (response.status === 401 || (response.status === 403 && response.headers.get("content-type")?.includes("json"))) {
+          return { ...route, models: [], modelSource: "denied" }
+        }
+        if (response.status === 429) break
+        continue
+      }
+      const models = selectedModels(await response.json(), route)
+      if (models.length) {
+        const { modelSource, ...rest } = route
+        return { ...rest, models }
+      }
+    } catch {
+      signal?.throwIfAborted()
+    }
+  }
+  // A short outage must not erase a previously verified directory.
+  return route
 }
 
 export async function discoverModels(routes, baseUrl, fetchImpl, signal) {
-  const result = []
-  for (const route of routes) {
-    signal?.throwIfAborted()
-    const timeout = AbortSignal.timeout(8_000)
-    const stop = signal ? AbortSignal.any([signal, timeout]) : timeout
-    try {
-      const headers = { authorization: "Bearer " + route.key, accept: "application/json" }
-      let response = await fetchImpl(baseUrl.replace(/\/$/, "") + "/models", { headers, signal: stop, redirect: "manual" })
-      if ([404, 405].includes(response.status) && protocolOf("", route) === "gemini") {
-        await response.body?.cancel()
-        response = await fetchImpl(new URL("/v1beta/models", baseUrl), {
-          headers: { ...headers, "x-goog-api-key": route.key }, signal: stop, redirect: "manual",
-        })
-      }
-      if (!response.ok) {
-        await response.body?.cancel()
-        throw new WebError("模型目录暂时不可用")
-      }
-      const models = selectedModels(await response.json(), route.key)
-      if (!models.length) throw new WebError("线路没有返回可用模型")
-      result.push({ ...route, models })
-    } catch {
-      signal?.throwIfAborted()
-      // Keep a previously verified directory across a temporary listing error.
-      result.push(route)
-    }
+  const listed = []
+  // Keep listing requests within the default account concurrency of two.
+  for (let i = 0; i < routes.length; i += 2) {
+    const pair = routes.slice(i, i + 2).map(route => discoverRoute(route, baseUrl, fetchImpl, signal))
+    listed.push(...await Promise.all(pair))
   }
-  return result
+  signal?.throwIfAborted()
+  return listed
 }
 
 export function modelRoutes(routes) {
   const entries = new Map()
   for (const route of routes) {
-    for (const model of route.models ?? []) {
-      if (!allowedModel.test(model?.id)) continue
+    if (route.modelSource === "denied" || !Array.isArray(route.models)) continue
+    for (const model of route.models) {
+      if (typeof model?.id !== "string" || !allowedModel.test(model.id)) continue
       const alias = entries.has(model.id) ? model.id + "@" + route.id.slice(0, 12) : model.id
       entries.set(alias, { model, route, id: alias, protocol: protocolOf(model, route) })
     }

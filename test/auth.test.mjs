@@ -6,7 +6,7 @@ import { bundleExpression, readAccountBundle } from "../browser.mjs"
 
 const origin = "https://free.pirten.com"
 
-async function authenticate({ access = true, refresh = true, renew, rejectNew = false, readerRefresh = true, websiteRotation = false } = {}) {
+async function authenticate({ access = true, refresh = true, renew, rejectNew = false, readerRefresh = true, websiteRotation = false, modelStatus } = {}) {
   const previous = randomUUID()
   const renewed = randomUUID()
   const refreshValue = randomUUID()
@@ -15,7 +15,7 @@ async function authenticate({ access = true, refresh = true, renew, rejectNew = 
   if (refresh) storage.set("refresh_token", refreshValue)
   const requests = []
   const value = await runInNewContext(bundleExpression(origin, { keys: false, refresh: readerRefresh }), {
-    URL,
+    URL, AbortSignal,
     setTimeout: callback => queueMicrotask(callback),
     window: {
       localStorage: {
@@ -25,6 +25,7 @@ async function authenticate({ access = true, refresh = true, renew, rejectNew = 
     },
     async fetch(target, options) {
       const url = new URL(target)
+      if (url.pathname === "/contribute/model-status") return modelStatus?.(options) ?? Response.json({ models: [] })
       const bearer = options.headers.authorization
       requests.push({ path: url.pathname, method: options.method ?? "GET" })
       if (url.pathname === "/api/v1/auth/refresh") {
@@ -75,6 +76,26 @@ test("有效登录读取统计时不会请求 API Key 列表", async () => {
   assert.equal(result.value.owner.data.id, 17)
   assert.equal(result.requests.some(request => request.path === "/api/v1/keys"), false)
   assert.equal(result.requests.some(request => request.path === "/api/v1/auth/refresh"), false)
+})
+
+test("官网模型状态通过独立公开请求读取，过滤趋势数据，接口失效时仍显示账号统计", async () => {
+  let settings
+  const { value } = await authenticate({ modelStatus(options) {
+    settings = options
+    return Response.json({ models: [{ name: "gemini-4-neon-high", status: "healthy", speed: 81.6, ttft_ms: 6493,
+      degraded_1h: 0, normal_1h: 1, samples: 65, trend: [1, 2] }] })
+  } })
+  assert.equal(settings.credentials, "omit")
+  assert.equal(settings.headers, undefined)
+  assert.equal(settings.redirect, "error")
+  assert.deepEqual(value.modelMetrics, [{ name: "gemini-4-neon-high", status: "healthy", speed: 81.6, ttft_ms: 6493,
+    degraded_1h: 0, normal_1h: 1, samples: 65 }])
+  for (const modelStatus of [() => { throw new Error("offline") }, () => new Response("", { status: 503 })]) {
+    const failed = await authenticate({ modelStatus })
+    assert.equal(failed.value.modelMetrics, undefined)
+    assert.equal(failed.value.stats.data.total_requests, 5)
+    assert.equal(failed.value.quality.summary.passed, 1)
+  }
 })
 
 test("两种令牌都缺失时保留未登录分类且不发出请求", async () => {

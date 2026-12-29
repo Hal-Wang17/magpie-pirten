@@ -4,6 +4,7 @@ import { StringDecoder } from "node:string_decoder"
 import { setTimeout as delay } from "node:timers/promises"
 import { executable, existingIdentity, profileArgs, withIdentityRead } from "./chrome-identity.mjs"
 import { openChromeSession } from "./chrome-session.mjs"
+import { publicModels } from "./models.mjs"
 import { WebError } from "./routes.mjs"
 
 const site = "https://free.pirten.com"
@@ -369,10 +370,25 @@ export function bundleExpression(origin, { keys = true, refresh = true } = {}) {
     }
     const me = await request(config.paths.owner);
     if (me.status !== 200) return { ownerStatus: me.status, auth };
-    const [quality, stats, groups] = await Promise.all([
+    // This feed is site-wide. Keep account authorization out of the request
+    // and let the dashboard finish even if the optional metrics are offline.
+    async function modelStatus() {
+      try {
+        const response = await fetch(new URL("/contribute/model-status", config.origin), {
+          credentials: "omit", redirect: "error", signal: AbortSignal.timeout(3000),
+        });
+        if (!response.ok) return;
+        const body = await response.json();
+        if (!Array.isArray(body?.models)) return;
+        return body.models.map(({ name, status, ttft_ms, speed, degraded_1h, normal_1h, samples }) =>
+          ({ name, status, ttft_ms, speed, degraded_1h, normal_1h, samples }));
+      } catch {}
+    }
+    const [quality, stats, groups, modelMetrics] = await Promise.all([
       request(config.paths.quality),
       request(config.paths.stats, { tz: -new Date().getTimezoneOffset() / 60 }),
       request(config.paths.groups),
+      modelStatus(),
     ]);
     const items = [];
     const seen = new Set();
@@ -404,6 +420,7 @@ export function bundleExpression(origin, { keys = true, refresh = true } = {}) {
       quality: quality.body, qualityStatus: quality.status,
       stats: stats.body, statsStatus: stats.status,
       groups: groups.body, groupsStatus: groups.status,
+      modelMetrics,
       keys: items, keysStatus, keysTotal: total,
     };
   })()`
@@ -502,6 +519,7 @@ export async function readAccountBundle({
       quality: selectedData("quality", value.quality),
       stats: selectedData("stats", value.stats),
       groups: selectedData("groups", value.groups),
+      modelMetrics: publicModels(value.modelMetrics),
     }
     if (!result.owner) throw new RetryableReadError("未能核对官网账号，请确认仪表盘和使用记录可以打开")
     if (owner && owner !== result.owner) throw new WebError("控制台账号不一致，请使用原账号重新登录")
