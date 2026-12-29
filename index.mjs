@@ -1,5 +1,6 @@
 import { isDesktopMessage } from "./plugins/pirten-handoff/messages.mjs"
 import { webAccount } from "./account.mjs"
+import { accountLabel, publishModels } from "./model-panel.mjs"
 import { checkClient, discoverModels, matchStatusModels, nativeCatalog, routingStamp, savedRoutes, selectedRoute } from "./models.mjs"
 
 export const PROVIDER = "pirten"
@@ -162,6 +163,11 @@ export const PirtenPlugin = async (input = {}, options = {}) => {
   }
   const web = webAccount({
     fetchImpl, apiOrigin: origin, dashboard: options.dashboard,
+    reportModels: input.magpie?.account && ((owner, directory) => {
+      const slot = input.magpie.account(PROVIDER)
+      return publishModels(slot, owner, directory)
+    }),
+    keyLabel: input.magpie?.account && (() => accountLabel(input.magpie.account(PROVIDER))),
     discover: (routes, signal) => discoverModels(routes, baseUrl, fetchImpl, signal),
   })
 

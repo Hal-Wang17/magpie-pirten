@@ -14,7 +14,7 @@ magpie plugin login pirten
 magpie codex pirten/gpt-6.3-astra
 ```
 
-供应商名为 **Pirten开发者计划**，模型端点为 `https://free.pirten.com/v1/responses`。v0.13.0 提供两种登录方式，模型请求使用你在官网创建的 API Key。
+供应商名为 **Pirten开发者计划**，模型端点为 `https://free.pirten.com/v1/responses`。v0.14.0 提供两种登录方式，模型请求使用你在官网创建的 API Key。
 
 ### API Key 登录（第 1 项）
 
@@ -71,24 +71,20 @@ magpie provider refresh pirten
 
 ### 账号统计和身份保留
 
-在 Magpie 账号卡片或 `magpie quota pirten --json` 查看数据。多个分组的账号统计使用同一账号的汇总口径，合计时只计算一次。[Pirten 控制台](https://free.pirten.com/dashboard)
+在 **供应商 → Pirten开发者计划** 打开账号列表。网页账号摘要显示通过率、合格 / 已判会话、并发上限和平均响应。独立 API Key 显示该密钥的平均响应。多个分组共享一个网页账号的统计。[Pirten 控制台](https://free.pirten.com/dashboard)
 
-| 登录方式 | 卡片数据 |
+**可用模型** 位于供应商编辑页的账号列表下方。Magpie 0.1.7926 将插件面板放在“高级”之前。面板按账号分组，同一账号下相同模型 ID 合并为一行。每行展示模型名称、状态、首字延迟、输出速度、降智率、正常率和样本量。窄窗口可横向滚动。点击 **查看模型状态** 可查看官网分时趋势。[Pirten 模型状态](https://free.pirten.com/model-status)
+
+降智率和正常率来自公开接口 `/contribute/model-status`，统计范围为 Pirten 全站最近一小时。样本量为零时显示“暂无样本”，有样本且降智率为零时显示 `0.0%`，缺失值显示“—”。账号通过率采用官网的个人会话判卷数据。
+
+**用量卡片** 在底部显示“今日”和“累计”两个链接，每个链接依次显示请求次数、美元消费和 Token 数。点击可打开官网使用记录。使用命令 `magpie quota pirten --json` 时，这两项位于 `actions` 中。Magpie 将按钮文字限制为 40 个字符，数值较长时使用缩写。[Pirten 使用记录](https://free.pirten.com/usage)
+
+| 登录方式 | 统计来源 |
 | --- | --- |
-| Chrome 自动导入 | 通过保留的 Chrome 身份读取账号质量、并发和总用量。同一账号下的模型在卡片上按模型 ID 去重。完整统计缓存 60 秒，手动刷新时重新读取 |
-| API Key 登录 | 通过 `GET /v1/usage` 查询当前密钥的请求、消费、Token 和平均响应。刷新模型目录后可查看对应的模型状态 |
+| Chrome 自动导入 | 通过保留的 Chrome 身份读取账号质量、并发和总用量。完整统计缓存 60 秒，手动刷新时重新读取 |
+| API Key 登录 | 通过 `GET /v1/usage` 查询当前密钥的请求、消费、Token 和平均响应。刷新模型目录后可查看该密钥对应的模型 |
 
-| 卡片字段 | 数据口径 |
-| --- | --- |
-| 通过率、合格 / 已判会话 | 使用官网质量统计，尚无通过率时显示“统计中” |
-| 并发上限 | 官网当前账号上限 / 计划最高上限。Magpie 本地默认并发为 2，路由设置由用户控制 |
-| 请求、消费、Token | 左列为今日数据，右列为累计数据，金额按官网口径以美元显示 |
-| 平均响应 | 官网统计的请求平均耗时，满 1 秒时换算为秒 |
-| 可用模型、目录来源 | 列出模型数量，网页账号同时标出目录来源 |
-| 模型状态、首字 / 速度 | 官网当前状态、首字延迟和每秒输出的 Token 数 |
-| 全站 1h 降智率、正常率·样本 | Pirten 全站最近一小时内该模型的降智率、正常率和样本量，与账号的会话通过率分别统计 |
-
-模型状态来自公开接口 `/contribute/model-status`。样本量为零时显示“暂无样本”，有样本且降智率为零时显示 `0.0%`，缺失值显示“—”。状态接口暂时不可用时，卡片仍显示账号用量和已保存的模型。点击 **查看模型状态** 可查看官网分时趋势。[Pirten 模型状态](https://free.pirten.com/model-status)
+更新后点击账号旁的刷新按钮，或运行 `magpie quota refresh pirten`。刷新时插件将账号摘要标识和各模型的显示数据写入插件目录下的 `panel/readings.css`，面板每 5 秒检查一次本地更新。超过 10 分钟的记录会从面板隐藏，并在下次写入时清理。模型表格需要插件目录可写。
 
 登录时，系统 Chrome 使用独立资料目录，验证和登录由官网完成。插件通过仅本机可连接的 CDP，在同一个官网页面中读取 `/api/v1/auth/me`、`/contribute/quality`、`/api/v1/usage/dashboard/stats`、`/api/v1/groups/available` 和 `/api/v1/keys`。账号标识在本地计算摘要，API Key 只在导入时进入内存并写入 Magpie 账号。日志、错误提示和卡片元数据只包含必要的状态及统计。网站密码和二次验证码只在官网输入。
 
@@ -114,7 +110,7 @@ magpie provider refresh pirten
 
 ## 在 Codex 桌面端交接
 
-使用桌面交接时，请使用 **Magpie 的 `magpie-pirten` v0.13.0 和 Codex 的 `pirten-handoff` v0.6.0**。已安装桌面交接插件 v0.6.0 时，只需更新 Magpie 供应商插件。选择 `pirten/gpt-6.3-astra` 开始聊天。达到 **80 次成功生成** 或 **最近一次输入 200,000 tokens** 时，先满足的条件触发交接。
+使用桌面交接时，请使用 **Magpie 的 `magpie-pirten` v0.14.0 和 Codex 的 `pirten-handoff` v0.6.0**。已安装桌面交接插件 v0.6.0 时，只需更新 Magpie 供应商插件。选择 `pirten/gpt-6.3-astra` 开始聊天。达到 **80 次成功生成** 或 **最近一次输入 200,000 tokens** 时，先满足的条件触发交接。
 
 准备 Node.js 22 或更高版本，以及支持 `PostModelRequest` 的 Codex 版本。原聊天换窗还需要内置的 `new_context` 工具。在与桌面端共用配置目录的终端运行以下命令。
 
@@ -186,7 +182,7 @@ Pirten 建议每段至少有 2 轮真实用户交流和 15 轮助手操作，包
 准备 Node.js 22 或更高版本和可从终端调用的 `codex`。在目标项目的根目录运行下列命令，将引号中的任务替换成自己的编程任务。
 
 ```sh
-npx --yes --package="https://github.com/Hal-Wang17/magpie-pirten/archive/refs/tags/v0.13.0.tar.gz" pirten-codex "修复当前项目中失败的测试，运行测试并汇报结果"
+npx --yes --package="https://github.com/Hal-Wang17/magpie-pirten/archive/refs/tags/v0.14.0.tar.gz" pirten-codex "修复当前项目中失败的测试，运行测试并汇报结果"
 ```
 
 `npx` 从 GitHub 版本标签的源码包 获取指定版本的启动器。升级时请同时更新 Magpie 中的 Pirten 插件和上述命令的版本。启动器管理从这条命令开始的任务。
@@ -228,9 +224,9 @@ Pirten 曾对压缩请求返回 HTTP 400，提示“本站不支持上下文压�
 
 ## 开发与验证
 
-在源码目录运行 `npm test`。v0.13.0 的 165 项测试全部通过，覆盖账号与密钥并存、用量卡片、全站模型统计、模型目录刷新与恢复、原生协议、客户端限制和 Codex 会话交接。
+在源码目录运行 `npm test`。v0.14.0 的 169 项测试全部通过，覆盖账号与密钥并存、用量卡片、全站模型统计、模型目录刷新与恢复、原生协议、客户端限制和 Codex 会话交接。
 
-用隔离的 Magpie 0.1.7926、系统 Chrome 和本地模拟官网验证了旧账号的模型发现。模拟密钥目录临时不可用时，已导入 OpenAI 和 Gemini 4 Neon 分组的账号能列出 Astra、Sol 和 Neon High。卡片分别展示三个模型的延迟、速度、降智率、正常率和样本量。
+用隔离的 Magpie 0.1.7926、系统 Chrome 和本地模拟官网验证了旧账号的模型发现与界面。密钥目录临时不可用时，已导入 OpenAI 和 Gemini 4 Neon 分组的账号能匹配 Astra、Sol 和 Neon High。在 Magpie Web 中验证了两个模拟账号的模型分组、用量卡片和刷新行为。712 像素宽时七列对齐，370 像素宽时可横向滚动。
 
 Windows 真实 Chrome 配合本地模拟官网，连续完成 6 次统计刷新和 1 次缓存读取，144 次进程窗口采样中可见窗口数均为 0。另用 3 个新 Node 进程验证了 2 次刷新令牌轮换、账号接口 User-Agent 一致和并发读取串行完成。隔离 Magpie 0.1.7926 验证了旧线路合并、旧版覆盖后的恢复、先后两种登录顺序、重复密钥去重，以及一张账号统计卡与多张单密钥用量卡并存。测试使用合成账号和本地模拟接口。真实 Pirten 的会话绑定规则、登录续期和线上模型目录权限仍以实际账号为准。
 

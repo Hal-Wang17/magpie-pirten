@@ -172,31 +172,19 @@ test("公开状态只补足对应分组，保留密钥明确清单和拒绝状�
   assert.deepEqual(fresh[0].models, [{ id: "gemini-4-neon-high" }])
 })
 
-test("独立密钥手动刷新目录后，卡片显示这把密钥的模型", async () => {
+test("独立密钥手动刷新目录后只在供应商面板展示对应模型", async () => {
   const auth = { key: randomUUID(), type: "api" }
   let saved
   const hooks = await plugin({ client: { auth: { set: async ({ body }) => { saved = body } } } }, {
-    fetch: async (url, options) => {
+    fetch: async url => {
       if (String(url).endsWith("/usage")) return Response.json({ usage: { today: { requests: 0 } } })
-      if (String(url).endsWith("/model-status")) {
-        assert.equal(options.credentials, "omit")
-        assert.equal(options.headers, undefined)
-        return Response.json({ models: [
-          { name: "gpt-6.2-sol", degraded_1h: 0.078, normal_1h: 0.922, samples: 7376 },
-          { name: "gemini-4-neon-high", samples: 5 },
-        ] })
-      }
       return Response.json({ data: [{ id: "gpt-6.2-sol" }] })
     },
   })
   assert.deepEqual(Object.keys(await hooks.provider.models({}, { auth, refresh: true })), ["gpt-6.2-sol"])
   assert.deepEqual(saved.pirten.models, [{ id: "gpt-6.2-sol" }])
   const card = await hooks.auth.usage(() => saved)
-  assert.equal(card.windows.find(item => item.name === "可用模型").display, "1 个")
-  assert.equal(card.windows.at(-4).name, "gpt-6.2-sol")
-  assert.equal(card.windows.at(-2).display, "7.8%")
-  assert.equal(card.windows.at(-1).display, "92.2% · 7,376")
-  assert.ok(!JSON.stringify(card).includes("gemini"))
+  assert.doesNotMatch(JSON.stringify(card), /可用模型|gpt-6.2-sol|降智|gemini/)
   assert.ok(!JSON.stringify(card).includes(auth.key))
 })
 
