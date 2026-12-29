@@ -1,0 +1,137 @@
+import assert from "node:assert/strict"
+import { randomUUID } from "node:crypto"
+import { runInNewContext } from "node:vm"
+import test from "node:test"
+import { bundleExpression, readAccountBundle } from "../browser.mjs"
+
+const origin = "https://free.pirten.com"
+
+async function authenticate({ access = true, refresh = true, renew, rejectNew = false } = {}) {
+  const previous = randomUUID()
+  const renewed = randomUUID()
+  const refreshValue = randomUUID()
+  const storage = new Map()
+  if (access) storage.set("auth_token", previous)
+  if (refresh) storage.set("refresh_token", refreshValue)
+  const requests = []
+  const value = await runInNewContext(bundleExpression(origin, { keys: false }), {
+    URL,
+    setTimeout: callback => queueMicrotask(callback),
+    window: {
+      localStorage: {
+        getItem: name => storage.get(name) ?? null,
+        setItem: (name, value) => storage.set(name, value),
+      },
+    },
+    async fetch(target, options) {
+      const url = new URL(target)
+      const bearer = options.headers.authorization
+      requests.push({ path: url.pathname, method: options.method ?? "GET" })
+      if (url.pathname === "/api/v1/auth/refresh") {
+        assert.equal(options.method, "POST")
+        assert.equal(JSON.parse(options.body).refresh_token, refreshValue)
+        if (renew) return renew({ renewed, refreshValue, storage })
+        return Response.json({ code: 0, data: { access_token: renewed, refresh_token: randomUUID(), expires_in: 3600 } })
+      }
+      if (url.pathname === "/api/v1/auth/me") {
+        const accepted = (renew === undefined && access && bearer === "Bearer " + previous) ||
+          (!rejectNew && bearer === "Bearer " + renewed)
+        return Response.json(accepted ? { data: { id: 17 } } : { error: randomUUID() }, { status: accepted ? 200 : 401 })
+      }
+      if (url.pathname === "/contribute/quality") return Response.json({ summary: { passed: 1, judged: 2 } })
+      if (url.pathname === "/api/v1/usage/dashboard/stats") return Response.json({ data: { total_requests: 5 } })
+      if (url.pathname === "/api/v1/groups/available") return Response.json({ data: [] })
+      throw new Error("unexpected endpoint " + url.pathname)
+    },
+  })
+  return { value: JSON.parse(JSON.stringify(value)), requests, storage, previous, renewed, refreshValue }
+}
+
+async function accountError(value) {
+  let message
+  const reader = {
+    stopped: new AbortController().signal,
+    async send(method, params) {
+      if (method === "Target.createTarget") return { targetId: "auth-tab" }
+      if (method === "Target.attachToTarget") return { sessionId: "auth-session" }
+      if (method === "Target.closeTarget" || method === "Page.navigate") return {}
+      if (method === "Runtime.evaluate") {
+        return { result: { value: params.expression.startsWith("({ origin:") ? { origin, ready: "complete" } : value } }
+      }
+      throw new Error("unexpected command " + method)
+    },
+  }
+  await assert.rejects(readAccountBundle({ reader, keys: false, timeoutMs: 1000 }), error => {
+    assert.equal(error.name, "Error")
+    message = error.message
+    return true
+  })
+  return message
+}
+
+test("有效登录读取统计时不会请求 API Key 列表", async () => {
+  const result = await authenticate()
+  assert.equal(result.value.owner.data.id, 17)
+  assert.equal(result.requests.some(request => request.path === "/api/v1/keys"), false)
+  assert.equal(result.requests.some(request => request.path === "/api/v1/auth/refresh"), false)
+})
+
+test("两种令牌都缺失时保留未登录分类且不发出请求", async () => {
+  const result = await authenticate({ access: false, refresh: false })
+  assert.deepEqual(result.value, { loginState: "missing" })
+  assert.deepEqual(result.requests, [])
+})
+
+test("仅保留刷新令牌时可以续期后重新核验账号", async () => {
+  const result = await authenticate({ access: false })
+  assert.equal(result.value.owner.data.id, 17)
+  assert.equal(result.storage.get("auth_token"), result.renewed)
+  assert.equal(result.requests.filter(request => request.path === "/api/v1/auth/me").length, 2)
+})
+
+test("初次核验 401 后刷新返回 403 会明确显示刷新阶段与状态", async () => {
+  const result = await authenticate({ renew: () => new Response("blocked", { status: 403 }) })
+  assert.equal(result.value.ownerStatus, 401)
+  assert.deepEqual(result.value.auth, { accessPresent: true, refreshPresent: true, refreshResult: "rejected", refreshStatus: 403 })
+  const message = await accountError(result.value)
+  assert.match(message, /刷新登录请求被官网拒绝/)
+  assert.match(message, /刷新接口 HTTP 403/)
+  for (const secret of [result.previous, result.renewed, result.refreshValue]) assert.equal(message.includes(secret), false)
+})
+
+test("刷新令牌缺失与刷新网络异常分别报告且隐藏异常正文", async () => {
+  const missing = await authenticate({ refresh: false, renew: () => { throw new Error("not reached") } })
+  assert.equal(missing.value.auth.refreshResult, "missing")
+  assert.match(await accountError(missing.value), /未保存刷新令牌/)
+  const sensitive = randomUUID()
+  const failed = await authenticate({ renew: () => { throw new Error(sensitive) } })
+  assert.equal(failed.value.auth.refreshResult, "network")
+  const message = await accountError(failed.value)
+  assert.match(message, /网络错误/)
+  assert.equal(message.includes(sensitive), false)
+  assert.equal(JSON.stringify(failed.value).includes(sensitive), false)
+})
+
+test("刷新接口的无效 JSON、缺少令牌和应用层失败均不会冒充刷新成功", async () => {
+  for (const [renew, expected] of [
+    [() => new Response("invalid response"), "invalid"],
+    [() => Response.json({ code: 0, data: {} }), "invalid"],
+    [({ renewed }) => Response.json({ code: 401, data: { access_token: renewed } }), "application"],
+  ]) {
+    const result = await authenticate({ renew })
+    assert.equal(result.value.auth.refreshResult, expected)
+    assert.equal(result.storage.get("auth_token"), result.previous)
+    assert.match(await accountError(result.value), /刷新接口/)
+  }
+})
+
+test("刷新成功而新令牌仍返回 401 时报告二次核验失败", async () => {
+  const result = await authenticate({
+    rejectNew: true,
+    renew: ({ renewed }) => Response.json({ code: 0, data: { access_token: renewed } }),
+  })
+  assert.equal(result.value.auth.refreshResult, "accepted")
+  assert.equal(result.value.auth.refreshStatus, 200)
+  assert.equal(result.requests.filter(request => request.path === "/api/v1/auth/refresh").length, 1)
+  assert.match(await accountError(result.value), /使用新令牌核验账号仍被拒绝/)
+})

@@ -26,6 +26,25 @@ const consolePage = "/favicon.ico"
 
 export class RetryableReadError extends WebError {}
 
+function authFailure(auth) {
+  if (!auth || typeof auth !== "object") return "HTTP 401，" + expired
+  const reasons = {
+    missing: "未保存刷新令牌，无法续期登录",
+    rejected: "刷新登录请求被官网拒绝",
+    invalid: "刷新接口未返回有效登录令牌",
+    application: "刷新接口报告登录续期失败",
+    network: "刷新登录请求发生网络错误",
+    accepted: "登录刷新已完成，使用新令牌核验账号仍被拒绝",
+  }
+  let detail = reasons[auth.refreshResult] ?? "登录凭据未通过官网核验"
+  if (Number.isInteger(auth.refreshStatus) && auth.refreshStatus >= 100 && auth.refreshStatus <= 599) {
+    detail += "（刷新接口 HTTP " + auth.refreshStatus + "）"
+  }
+  const access = auth.accessPresent === true ? "存在" : "缺失"
+  const refresh = auth.refreshPresent === true ? "存在" : "缺失"
+  return "HTTP 401，账号核验未通过。" + detail + "。访问令牌" + access + "，刷新令牌" + refresh + "。"
+}
+
 function selectedData(name, body) {
   if (name === "owner") {
     const source = body?.data?.user ?? body?.data ?? body?.user ?? body
@@ -244,13 +263,18 @@ export async function readDashboard({ profile, owner, signal, groups = false }, 
   }
 }
 
-export function bundleExpression(origin) {
-  const config = JSON.stringify({ origin, paths: { owner: paths.owner, quality: paths.quality, stats: paths.stats, groups: paths.groups, keys: paths.keys }, pageSize: 100 })
+export function bundleExpression(origin, { keys = true } = {}) {
+  const config = JSON.stringify({ origin, paths: { owner: paths.owner, quality: paths.quality, stats: paths.stats, groups: paths.groups, keys: paths.keys }, pageSize: 100, keys })
   return `(async () => {
     const config = ${config};
     const storage = window.localStorage;
     const currentToken = () => storage.getItem("auth_token") || "";
     if (!currentToken() && !storage.getItem("refresh_token")) return { loginState: "missing" };
+    const auth = {
+      accessPresent: Boolean(currentToken()),
+      refreshPresent: Boolean(storage.getItem("refresh_token")),
+      refreshResult: "not-attempted",
+    };
     let refreshPromise = null;
     async function refreshAccess(failedToken) {
       const current = currentToken();
@@ -258,25 +282,33 @@ export function bundleExpression(origin) {
       if (!refreshPromise) {
         refreshPromise = (async () => {
           const refresh = storage.getItem("refresh_token") || "";
-          if (!refresh) return "";
+          if (!refresh) { auth.refreshResult = "missing"; return ""; }
           try {
             const refreshed = await fetch(new URL("/api/v1/auth/refresh", config.origin), {
               method: "POST", credentials: "same-origin",
               headers: { accept: "application/json", "content-type": "application/json" },
               body: JSON.stringify({ refresh_token: refresh }),
             });
-            if (!refreshed.ok) return "";
-            const raw = await refreshed.json();
+            auth.refreshStatus = refreshed.status;
+            if (!refreshed.ok) { auth.refreshResult = "rejected"; return ""; }
+            let raw;
+            try { raw = await refreshed.json(); }
+            catch { auth.refreshResult = "invalid"; return ""; }
+            if (raw && typeof raw === "object" && "code" in raw && raw.code !== 0) {
+              auth.refreshResult = "application";
+              return "";
+            }
             const data = raw && typeof raw === "object" ? (raw.data ?? raw) : {};
             const access = data.access_token || data.token || data.accessToken;
-            if (typeof access !== "string" || !access) return "";
+            if (typeof access !== "string" || !access) { auth.refreshResult = "invalid"; return ""; }
             storage.setItem("auth_token", access);
             if (typeof data.refresh_token === "string" && data.refresh_token) storage.setItem("refresh_token", data.refresh_token);
             const expires = Number(data.expires_in);
             if (Number.isFinite(expires)) storage.setItem("token_expires_at", String(Date.now() + expires * 1000));
             try { window.dispatchEvent(new CustomEvent("pirtencore-auth-token-refresh", { detail: data })); } catch {}
+            auth.refreshResult = "accepted";
             return access;
-          } catch {}
+          } catch { auth.refreshResult = "network"; }
           return "";
         })().finally(() => { refreshPromise = null; });
       }
@@ -317,7 +349,7 @@ export function bundleExpression(origin) {
       return { status: response.status, body };
     }
     const me = await request(config.paths.owner);
-    if (me.status !== 200) return { ownerStatus: me.status };
+    if (me.status !== 200) return { ownerStatus: me.status, auth };
     const [quality, stats, groups] = await Promise.all([
       request(config.paths.quality),
       request(config.paths.stats, { tz: -new Date().getTimezoneOffset() / 60 }),
@@ -328,7 +360,7 @@ export function bundleExpression(origin) {
     let keysStatus = 200;
     let total = 0;
     let pages = 1;
-    for (let page = 1; page <= 100; page++) {
+    for (let page = 1; config.keys && page <= 100; page++) {
       const r = await request(config.paths.keys, { page, page_size: config.pageSize });
       if (r.status !== 200) { keysStatus = r.status; break; }
       const data = r.body?.data ?? r.body;
@@ -400,14 +432,14 @@ export async function readAccountBundle({
     if (navigation.errorText) throw new RetryableReadError(unavailable)
     await waitForOrigin(command, origin, deadlineAt, pipe.stopped, control, true)
     const evaluated = await command("Runtime.evaluate", {
-      expression: bundleExpression(origin), awaitPromise: true, returnByValue: true, timeout: Math.max(1, deadlineAt - Date.now()),
+      expression: bundleExpression(origin, { keys }), awaitPromise: true, returnByValue: true, timeout: Math.max(1, deadlineAt - Date.now()),
     })
     if (evaluated.exceptionDetails) throw new RetryableReadError("未能读取 Pirten 控制台，请确认官网页面可以打开后重试")
     const value = evaluated.result?.value
     if (!value || typeof value !== "object") throw new RetryableReadError("未能读取 Pirten 控制台，请确认官网页面可以打开后重试")
     if (value.loginState === "missing") throw new RetryableReadError(signedOut)
     if (value.ownerStatus != null && value.ownerStatus !== 200) {
-      if (value.ownerStatus === 401) throw new RetryableReadError("HTTP 401，" + expired)
+      if (value.ownerStatus === 401) throw new RetryableReadError(authFailure(value.auth))
       if (value.ownerStatus === 403) throw new RetryableReadError("HTTP 403，官网要求重新验证访问权限，请在 Chrome 中重新登录")
       if (value.ownerStatus === 429) throw new RetryableReadError("HTTP 429，访问频率过高，请稍后重试")
       throw new RetryableReadError("未能核对官网账号，请确认仪表盘和使用记录可以打开")
