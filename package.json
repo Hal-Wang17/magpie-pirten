@@ -1,7 +1,7 @@
 {
   "name": "magpie-pirten",
-  "version": "0.11.0",
-  "description": "Pirten 开发者计划的 Magpie 供应商插件，支持 GPT-6.3 Astra、Responses 和 Codex 自动会话交接。",
+  "version": "0.12.0",
+  "description": "Pirten 开发者计划的 Magpie 供应商插件，支持单账号多线路、原生协议、质量用量与 Codex 自动会话交接。",
   "repository": {
     "type": "git",
     "url": "git+https://github.com/Hal-Wang17/magpie-pirten.git"
@@ -29,6 +29,7 @@
     "chrome-session.mjs",
     "chrome-login.mjs",
     "routes.mjs",
+    "models.mjs",
     "account.mjs",
     "login.html",
     "pirten-codex.mjs",

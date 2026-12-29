@@ -2,6 +2,7 @@ import { createHash } from "node:crypto"
 import { WebError } from "./routes.mjs"
 import { readDashboardPage } from "./browser.mjs"
 import { startChromeImport, startChromeLogin } from "./chrome-login.mjs"
+import { savedRoutes } from "./models.mjs"
 
 const site = "https://free.pirten.com"
 const dashboardActions = [
@@ -153,13 +154,12 @@ function snapshotCard(card, metadata) {
 
 export function webAccount({
   fetchImpl = globalThis.fetch, apiOrigin = site, dashboard = readDashboardPage,
-  chromeOpen = startChromeLogin, chromeImport, client,
+  chromeOpen = startChromeLogin, chromeImport, discover = async routes => routes,
 } = {}) {
   const readings = new Map()
   const pending = new Map()
-  const primaryByResult = new WeakMap()
 
-  // Routes on the same account share statistics, but each has its own plan label.
+  // One website account owns all of its model routes and one statistics card.
   function remember(id, result) {
     const card = usageCard(result)
     if (complete(result.quality, qualityFields) && complete(result.stats, statsFields)) {
@@ -190,26 +190,26 @@ export function webAccount({
     }
   }
 
-  function connectMany(account, result, routes, keep) {
-    const canonicalPrimary = routes[0]?.id
-    const primaryRoute = account?.metadata?.pirtenPrimaryRoute ?? canonicalPrimary
-    const current = account?.metadata?.pirtenRoute
-    const ordered = current && routes.some(route => route.id === current)
-      ? [routes.find(route => route.id === current), ...routes.filter(route => route.id !== current)]
-      : routes
-    return ordered.map(route => {
-      const saved = connect(account, result, route, keep)
-      if (primaryRoute) saved.metadata.pirtenPrimaryRoute = primaryRoute
-      if (route.id === primaryRoute) primaryByResult.set(saved, true)
-      return saved
-    })
-  }
-
-  function extraSlot(result) {
-    const owner = result.metadata?.pirtenOwner ?? ""
-    const route = result.metadata?.pirtenRoute ?? result.accountId ?? ""
-    const hash = createHash("sha256").update(JSON.stringify([owner, route])).digest("hex")
-    return "pirten#route-" + hash.slice(0, 20)
+  async function connectMany(account, result, routes, keep, signal) {
+    if (account?.metadata?.pirtenOwner && account.metadata.pirtenOwner !== result.owner) {
+      throw new WebError("登录账号与原账号不同，请在 Magpie 中单独添加账号")
+    }
+    const verified = await discover(routes, signal)
+    signal?.throwIfAborted()
+    if (!verified.length) throw new WebError("未能读取可用线路，请重新登录")
+    const primary = verified.find(route => route.id === account?.metadata?.pirtenRoute)
+      ?? verified.find(route => route.key === (account?.key ?? account?.access)) ?? verified[0]
+    const metadata = {
+      pirtenLogin: "chrome-account", pirtenOwner: result.owner,
+      pirtenRouteCount: String(verified.length), plan: "Pirten · " + verified.length + " 条线路",
+      pirtenSnapshot: snapshot(result), ...(keep ? { pirtenProfile: result.profile } : {}),
+    }
+    if (keep) remember(JSON.stringify([result.profile, result.owner]), result)
+    return [{
+      type: "success", access: primary.key, refresh: "",
+      accountId: "Pirten · 账号 " + result.owner.slice(0, 12), metadata,
+      pirten: { version: 1, routes: verified },
+    }]
   }
 
   function savedResults(outcome) {
@@ -222,25 +222,7 @@ export function webAccount({
   function finish(outcome) {
     const results = savedResults(outcome)
     if (!results.length) return outcome?.type === "failed" ? outcome : { type: "failed", error: "未能读取可用线路，请重新登录" }
-    if (results.length === 1) return results[0]
-    return (async () => {
-      for (const extra of results.slice(1)) {
-        // A sign-in scope cannot address the provider's primary slot from an
-        // extra account. Leave that existing primary account untouched rather
-        // than creating a duplicate; the primary route is updated when the
-        // user re-signs in from that account.
-        if (primaryByResult.get(extra)) continue
-        if (typeof client?.auth?.set !== "function") {
-          return { type: "failed", error: "当前 Magpie 版本不支持自动保存多条线路，请升级 Magpie 后重试" }
-        }
-        try {
-          await client.auth.set({ path: { id: extraSlot(extra) }, body: extra })
-        } catch {
-          return { type: "failed", error: "未能保存全部线路，请重新登录" }
-        }
-      }
-      return results[0]
-    })()
+    return results[0]
   }
 
   const chromeMethod = {
@@ -253,7 +235,7 @@ export function webAccount({
         const outcome = await capture({
           signal, account,
           connect: (result, routes, keep) => Array.isArray(routes)
-            ? connectMany(account, result, routes, keep)
+            ? connectMany(account, result, routes, keep, signal)
             : connect(account, result, routes, keep),
         })
         if (typeof outcome?.callback !== "function") return await finish(outcome)
@@ -313,8 +295,19 @@ export function webAccount({
       }
       card = await pending.get(id)
     }
-    const plan = metadata.pirtenRouteName ? routePlan(metadata, "账号统计") : card.plan
-    return { ...card, plan, actions: dashboardActions }
+    const routes = savedRoutes(auth)
+    const plan = routes.length ? "Pirten · " + routes.length + " 条线路 · 账号统计"
+      : metadata.pirtenRouteName ? routePlan(metadata, "账号统计") : card.plan
+    let windows = card.windows
+    if (routes.length && card.signIn === "kept" && metadata.pirtenSnapshot) {
+      let saved
+      try { saved = JSON.parse(metadata.pirtenSnapshot) } catch {}
+      if (Number.isSafeInteger(saved?.at)) {
+        windows = [...card.windows, row("登录时快照", new Date(saved.at).toLocaleString("zh-CN", { hour12: false })), ...usageCard(saved).windows]
+      }
+    }
+    if (routes.length) windows = [...windows, row("线路", routes.map(route => route.label ?? route.name).join(" / "))]
+    return { ...card, plan, windows, actions: dashboardActions }
   }
 
   function same(a, b) {
@@ -325,6 +318,10 @@ export function webAccount({
     const owner = a?.metadata?.pirtenOwner
     const otherOwner = b?.metadata?.pirtenOwner
     if (owner && otherOwner && owner !== otherOwner) return false
+    if (owner && owner === otherOwner && (savedRoutes(a).length || savedRoutes(b).length)) return true
+    if (!owner || !otherOwner) {
+      if (savedRoutes(a).some(route => route.key === second) || savedRoutes(b).some(route => route.key === first)) return true
+    }
     if (route && otherRoute) return Boolean(owner && owner === otherOwner && route === otherRoute)
     if (first && first === second) return true
     if (route || otherRoute || owner || otherOwner) return false

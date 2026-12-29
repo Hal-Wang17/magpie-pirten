@@ -144,3 +144,14 @@ test("外部取消会关闭当前 Chrome 并拒绝尚未返回的命令", async 
   assert.equal(session.reader.stopped.aborted, true)
   await session.shutdown()
 })
+
+test("统计读取使用同一原生 Chrome 的无启动窗口模式，保持原生 User-Agent", async () => {
+  const mock = fixture()
+  const session = await openChromeSession("about:blank", { ...mock.options, background: true })
+  assert.equal(session.reader.live, false)
+  const args = mock.starts[0].args
+  assert.ok(args.includes("--no-startup-window"))
+  assert.ok(!args.includes("--new-window"))
+  assert.ok(!args.some(arg => /headless|user-agent|automation|debugging-pipe/.test(arg)))
+  await session.shutdown()
+})

@@ -13,6 +13,33 @@ const stats = {
 const fields = card => Object.fromEntries(card.windows.map(w => [w.name, w.display]))
 const account = () => ({ access: randomUUID(), metadata: { pirtenProfile: randomUUID(), pirtenOwner: randomUUID() } })
 
+test("合并账号只有一张汇总卡，统计失败时保留带时间的快照和全部模型凭据", async () => {
+  const data = fixture()
+  let fail = false
+  const web = webAccount({
+    chromeImport: loginWith(data, data.routes, true),
+    dashboard: async ({ owner }) => {
+      if (fail) throw new WebError("HTTP 401，刷新令牌已过期")
+      return { owner, quality, stats }
+    },
+  })
+  const saved = await (await web.chromeMethod.authorize()).callback()
+  const before = JSON.stringify(saved)
+  const card = await web.usage(() => saved)
+  assert.match(card.plan, /2 条线路.*账号统计/)
+  assert.equal(card.windows.filter(item => item.name === "通过率").length, 1)
+  assert.equal(fields(card)["合格 / 已判会话"], "4 / 6")
+  assert.match(fields(card).线路, /线路 A.*线路 B/)
+  for (const route of data.routes) assert.equal(JSON.stringify(card).includes(route.key), false)
+  fail = true
+  const expired = await web.usage(() => saved, null, { asked: true })
+  assert.equal(expired.signIn, "kept")
+  assert.match(fields(expired)["质量与用量"], /401/)
+  assert.ok(fields(expired)["登录时快照"])
+  assert.equal(fields(expired)["合格 / 已判会话"], "4 / 6")
+  assert.equal(JSON.stringify(saved), before)
+})
+
 test("七项账号统计使用实际消费和官网通过率，均为信息项，不触发配额耗尽", () => {
   const card = usageCard({ quality, stats })
   assert.deepEqual(fields(card), {

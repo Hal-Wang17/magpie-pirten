@@ -1,5 +1,6 @@
 import { isDesktopMessage } from "./plugins/pirten-handoff/messages.mjs"
 import { webAccount } from "./account.mjs"
+import { checkClient, discoverModels, nativeCatalog, routingStamp, savedRoutes, selectedRoute } from "./models.mjs"
 
 export const PROVIDER = "pirten"
 export const CONTEXT_WINDOW = 250_000
@@ -110,8 +111,30 @@ export const PirtenPlugin = async (input = {}, options = {}) => {
   const fetchImpl = options.fetch ?? input.fetch ?? globalThis.fetch
   const baseUrl = new URL(options.baseUrl ?? API).href.replace(/\/+$/, "")
   const origin = new URL(baseUrl).origin
-  const models = async () => modelCatalog(baseUrl)
-  const web = webAccount({ fetchImpl, apiOrigin: origin, client: input.client })
+  const directories = new Map()
+  const discovered = new Map()
+  async function models(_provider, { auth, signal, local, refresh } = {}) {
+    const routes = savedRoutes(auth)
+    if (!routes.length) return modelCatalog(baseUrl)
+    const stamp = routingStamp(routes)
+    const cached = directories.get(stamp)
+    if (local) return nativeCatalog(routes, baseUrl)
+    if (!refresh && routes.every(route => route.models?.length)) return nativeCatalog(routes, baseUrl)
+    if (!refresh && cached && Date.now() - cached.at < 300_000) return cached.models
+    const listed = await discoverModels(routes, baseUrl, fetchImpl, signal)
+    const catalog = nativeCatalog(listed, baseUrl)
+    if (!Object.keys(catalog).length) throw new Error("未能获取当前账号的模型目录，请在 Magpie 刷新模型或重新登录")
+    discovered.set(stamp, listed)
+    directories.set(stamp, { models: catalog, at: Date.now() })
+    if (routingStamp(listed) !== stamp && typeof input.client?.auth?.set === "function") {
+      await input.client.auth.set({ path: { id: PROVIDER }, body: { ...auth, pirten: { version: 1, routes: listed } } })
+    }
+    return catalog
+  }
+  const web = webAccount({
+    fetchImpl, apiOrigin: origin,
+    discover: (routes, signal) => discoverModels(routes, baseUrl, fetchImpl, signal),
+  })
 
   function handoffEnabled() {
     const setting = options.auto_handoff ?? input.magpie?.options?.(PROVIDER)?.auto_handoff
@@ -128,16 +151,44 @@ export const PirtenPlugin = async (input = {}, options = {}) => {
         const request = target instanceof Request ? target : undefined
         const url = new URL(request?.url ?? String(target), baseUrl + "/")
         if (url.origin !== origin) throw new Error("Pirten API Key 只能用于指定的 API 站点")
-        const key = keyOf(await getAuth())
+        const auth = await getAuth()
+        let key = keyOf(auth)
         if (!key) throw new Error("请重新登录 Pirten开发者计划")
         const headers = new Headers(init.headers ?? request?.headers)
         for (const name of ["x-api-key", "x-goog-api-key", "cookie", "new-api-user", "content-length"]) headers.delete(name)
-        headers.set("authorization", "Bearer " + key)
         const signal = init.signal ?? request?.signal
         const method = init.method ?? request?.method ?? (init.body == null ? "GET" : "POST")
         signal?.throwIfAborted()
         const post = method.toUpperCase() === "POST"
         if (post && /\/responses\/compact\/?$/.test(url.pathname)) return unsupportedCompaction()
+        if (post && savedRoutes(auth).length) {
+          let source = init.body ?? request?.clone().body
+          if (source instanceof ReadableStream) {
+            const stream = signal ? source.pipeThrough(new TransformStream(), { signal }) : source
+            source = new Uint8Array(await new Response(stream).arrayBuffer())
+            init = { ...init, body: source }
+          }
+          if (source instanceof Blob) source = await source.text()
+          if (source instanceof ArrayBuffer || ArrayBuffer.isView(source)) source = new TextDecoder().decode(source)
+          const data = typeof source === "string" ? parseJson(source) : undefined
+          const pathModel = url.pathname.match(/\/models\/(.+):(?:streamGenerateContent|generateContent|countTokens)$/)?.[1]
+          const model = data?.model ?? (pathModel ? decodeURIComponent(pathModel) : undefined)
+          const route = selectedRoute(auth, model, url.pathname, discovered.get(routingStamp(savedRoutes(auth))) ?? savedRoutes(auth))
+          checkClient(route.route, headers)
+          key = route.route.key
+          if (model !== route.model.id) {
+            if (pathModel) url.pathname = url.pathname.replace(pathModel, encodeURIComponent(route.model.id))
+            if (data?.model) init = { ...init, body: JSON.stringify({ ...data, model: route.model.id }) }
+          }
+        }
+        url.searchParams.delete("key")
+        headers.set("authorization", "Bearer " + key)
+        if (/\/messages\/?$/.test(url.pathname)) {
+          headers.set("x-api-key", key)
+          if (!headers.has("anthropic-version")) headers.set("anthropic-version", "2023-06-01")
+        } else if (/\/models\/.+:(?:streamGenerateContent|generateContent|countTokens)$/.test(url.pathname)) {
+          headers.set("x-goog-api-key", key)
+        }
         if (post && /\/responses\/?$/.test(url.pathname)) {
           if (!headers.has("content-type") && (init.body != null || request?.body) &&
               !(init.body instanceof FormData) && !(init.body instanceof URLSearchParams)) {
@@ -148,7 +199,9 @@ export const PirtenPlugin = async (input = {}, options = {}) => {
           if (prepared instanceof Response) return prepared
           init = prepared
         }
-        return fetchImpl(request ?? url, { ...init, method, signal, headers, redirect: "manual" })
+        const changedUrl = request && request.url !== url.href
+        const outgoing = changedUrl ? new Request(url, request.clone()) : request ?? url
+        return fetchImpl(outgoing, { ...init, method, signal, headers, redirect: "manual" })
       },
     }
   }
@@ -163,6 +216,7 @@ export const PirtenPlugin = async (input = {}, options = {}) => {
         keysUrl: KEYS_URL,
         npm: SDK,
         api: baseUrl,
+        passthrough: true,
         models: await models(),
       }
     },

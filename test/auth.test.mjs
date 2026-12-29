@@ -148,3 +148,19 @@ test("交互登录阶段等待官网轮换令牌，读取器不抢用刷新令�
   assert.equal(rotated.requests.filter(request => request.path === "/api/v1/auth/me").length, 2)
   assert.equal(rotated.requests.some(request => request.path === "/api/v1/auth/refresh"), false)
 })
+
+test("刷新 401 只接受固定服务端错误码，敏感原文留在本机", async () => {
+  for (const [code, expected] of [
+    ["REFRESH_TOKEN_INVALID", /无效或已被轮换/],
+    ["SESSION_BINDING_MISMATCH", /登录环境发生变化/],
+    ["REFRESH_TOKEN_EXPIRED", /刷新令牌已过期/],
+    ["untrusted-code", /刷新登录请求被官网拒绝/],
+  ]) {
+    const secret = randomUUID()
+    const result = await authenticate({ renew: () => Response.json({ code, message: secret }, { status: 401 }) })
+    const message = await accountError(result.value)
+    assert.match(message, expected)
+    assert.equal(message.includes(secret), false)
+    assert.equal(message.includes("untrusted-code"), false)
+  }
+})

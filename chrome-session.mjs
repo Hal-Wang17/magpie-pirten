@@ -24,6 +24,7 @@ export async function openChromeSession(url, {
   directory, signal, program = executable(), start = spawn,
   port: allocatePort = unusedPort, fetchImpl = globalThis.fetch,
   Socket = globalThis.WebSocket, timeoutMs = 15_000,
+  background = false,
 } = {}) {
   signal?.throwIfAborted()
   if (!isAbsolute(program) || !isAbsolute(directory)) throw new WebError("Chrome 路径无效")
@@ -34,7 +35,7 @@ export async function openChromeSession(url, {
   const child = start(program, [
     ...profileArgs(directory),
     "--remote-debugging-address=127.0.0.1", "--remote-debugging-port=" + port,
-    "--new-window", url,
+    ...(background ? ["--no-startup-window"] : ["--new-window", url]),
   ], { shell: false, windowsHide: false, stdio: "ignore" })
   const exited = Promise.withResolvers()
   const ended = new AbortController()
@@ -125,7 +126,7 @@ export async function openChromeSession(url, {
     stop.throwIfAborted()
     return {
       pid: child.pid, closed: exited.promise, close: abort, stop: abort, shutdown: close,
-      reader: { send, stopped: ended.signal, live: true },
+      reader: { send, stopped: ended.signal, live: !background },
     }
   } catch (error) {
     await close()

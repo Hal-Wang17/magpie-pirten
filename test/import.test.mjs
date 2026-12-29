@@ -209,7 +209,7 @@ test("等待官网确认登录超时后清理身份", async () => {
   assert.equal(context.discarded.length, 1)
 })
 
-test("Chrome 登录回调把第一条线路留在当前账号，其余线路写入稳定独立槽位", async () => {
+test("Chrome 登录回调把全部线路保存在同一个官网账号中", async () => {
   const extras = []
   const web = webAccount({
     chromeImport: async ({ connect }) => ({
@@ -223,15 +223,17 @@ test("Chrome 登录回调把第一条线路留在当前账号，其余线路写�
   const first = await flow.callback()
   assert.equal(first.type, "success")
   assert.equal(first.access, "key-aaaa")
-  assert.equal(extras.length, 1)
-  assert.equal(extras[0].path.id.startsWith("pirten#route-"), true)
-  assert.equal(extras[0].body.access, "fixture-key-route-b")
+  assert.equal(extras.length, 0)
+  assert.equal(first.pirten.routes.length, 2)
+  assert.deepEqual(first.pirten.routes.map(route => route.key), routes.map(route => route.key))
+  assert.equal(first.metadata.pirtenLogin, "chrome-account")
+  assert.equal(first.metadata.pirtenRouteCount, "2")
   assert.ok(!JSON.stringify(first.metadata).includes("key-aaaa"))
-  assert.ok(!JSON.stringify(extras[0].body.metadata).includes("fixture-key-route-b"))
-  assert.ok(!extras[0].path.id.includes("fixture-key-route-b"))
+  assert.ok(!JSON.stringify(first.metadata).includes(routes[1].key))
+  assert.equal(web.same(first, { metadata: { pirtenOwner: data.owner, pirtenRoute: routes[1].id } }), true)
 })
 
-test("从额外线路账号重登时不会把主线路重复写入新槽位", async () => {
+test("从旧版额外线路重登后合并账号，保留全部线路并按 owner 去重", async () => {
   const extras = []
   let order = routes
   const web = webAccount({
@@ -246,6 +248,7 @@ test("从额外线路账号重登时不会把主线路重复写入新槽位", as
   }
   const first = await (await web.chromeMethod.authorize({}, { account })).callback()
   assert.equal(first.access, "fixture-key-route-b")
+  assert.equal(first.pirten.routes.length, 2)
   assert.deepEqual(extras, [])
 
   order = routes.slice().reverse()
@@ -259,6 +262,9 @@ test("从额外线路账号重登时不会把主线路重复写入新槽位", as
     },
   })).callback()
   assert.equal(second.access, "fixture-key-route-b")
+  assert.equal(second.accountId, first.accountId)
+  assert.equal(web.same(first, second), true)
+  assert.equal(web.same(first, { ...second, metadata: { ...second.metadata, pirtenOwner: randomUUID() } }), false)
   assert.deepEqual(extras, [])
 })
 

@@ -98,12 +98,19 @@ export function availableRoutes(items, groups) {
     const name = groupName || (groupNumber && "分组 " + groupNumber) || keyName || "线路 " + (index + 1)
     const rate = multiplier(item.rate_multiplier) ?? multiplier(item.group?.rate_multiplier) ?? multiplier(record?.rate_multiplier)
     const label = [name, rate === undefined ? "" : rate + "×", keyName === name ? "" : keyName].filter(Boolean).join(" · ")
-    // Keep the v0.9 group identity for the common one-key group. A group with
-    // several keys needs each key record to remain a separate Magpie account.
+    // Keep stable route identities independently from the account that owns them.
     const identity = group && groupCounts.get(group) === 1
       ? ["group", group]
       : ["key", stableId(item.id) || item.key]
     const id = identityHash(identity)
-    return { id, name, label, key: item.key, rate }
+    const platform = item.group?.platform ?? record?.platform
+    const sourceClients = item.group?.supported_clients ?? record?.supported_clients
+    const clients = Array.isArray(sourceClients)
+      ? sourceClients.filter(client => ["gemini", "opencode", "claude", "codex"].includes(client)) : []
+    return {
+      id, name, label, key: item.key, rate,
+      ...(["openai", "anthropic", "gemini", "google"].includes(platform) ? { platform } : {}),
+      ...(clients.length ? { clients } : {}),
+    }
   })
 }

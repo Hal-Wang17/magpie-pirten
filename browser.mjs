@@ -2,7 +2,8 @@ import { spawn } from "node:child_process"
 import { createHash } from "node:crypto"
 import { StringDecoder } from "node:string_decoder"
 import { setTimeout as delay } from "node:timers/promises"
-import { executable, existingIdentity, profileArgs } from "./chrome-identity.mjs"
+import { executable, existingIdentity, profileArgs, withIdentityRead } from "./chrome-identity.mjs"
+import { openChromeSession } from "./chrome-session.mjs"
 import { WebError } from "./routes.mjs"
 
 const site = "https://free.pirten.com"
@@ -38,6 +39,15 @@ function authFailure(auth) {
     accepted: "登录刷新已完成，使用新令牌核验账号仍被拒绝",
   }
   let detail = reasons[auth.refreshResult] ?? "登录凭据未通过官网核验"
+  const serverReasons = {
+    REFRESH_TOKEN_INVALID: "刷新令牌无效或已被轮换",
+    REFRESH_TOKEN_EXPIRED: "刷新令牌已过期",
+    REFRESH_TOKEN_REUSED: "刷新令牌已被使用",
+    SESSION_BINDING_MISMATCH: "官网登录环境发生变化，服务端已撤销此登录",
+    TOKEN_REVOKED: "官网已撤销此登录",
+    USER_NOT_ACTIVE: "官网账号当前不可用",
+  }
+  if (serverReasons[auth.refreshCode]) detail += "，" + serverReasons[auth.refreshCode]
   if (Number.isInteger(auth.refreshStatus) && auth.refreshStatus >= 100 && auth.refreshStatus <= 599) {
     detail += "（刷新接口 HTTP " + auth.refreshStatus + "）"
   }
@@ -56,8 +66,8 @@ function selectedData(name, body) {
   if (name === "groups") {
     const items = Array.isArray(body?.data) ? body.data : body?.data?.items ?? body?.data?.groups ?? body?.groups
     if (!Array.isArray(items)) return
-    return items.filter(item => item && typeof item === "object").map(({ id, name, status, rate_multiplier }) =>
-      ({ id, name, status, rate_multiplier }))
+    return items.filter(item => item && typeof item === "object").map(({ id, name, status, rate_multiplier, platform, supported_clients }) =>
+      ({ id, name, status, rate_multiplier, ...(platform ? { platform } : {}), ...(Array.isArray(supported_clients) ? { supported_clients } : {}) }))
   }
   const fields = name === "quality" ? qualityFields : statsFields
   const source = name === "quality" ? (body?.summary ?? body?.data?.summary ?? body?.data) : (body?.data?.stats ?? body?.data ?? body?.stats)
@@ -81,7 +91,9 @@ export function selectedKeyItems(items) {
     if (seen.has(identity)) continue
     seen.add(identity)
     const group = item.group && typeof item.group === "object"
-      ? (({ id, name, status, rate_multiplier }) => ({ id, name, status, rate_multiplier }))(item.group)
+      ? (({ id, name, status, rate_multiplier, platform, supported_clients }) => ({
+        id, name, status, rate_multiplier, ...(platform ? { platform } : {}), ...(Array.isArray(supported_clients) ? { supported_clients } : {}),
+      }))(item.group)
       : undefined
     result.push({
       id, key: item.key, name: item.name, group_id: item.group_id, group,
@@ -276,6 +288,10 @@ export function bundleExpression(origin, { keys = true, refresh = true } = {}) {
       refreshPresent: Boolean(storage.getItem("refresh_token")),
       refreshResult: "not-attempted",
     };
+    const errorCode = body => {
+      const code = body?.code ?? body?.error?.code;
+      return ["REFRESH_TOKEN_INVALID", "REFRESH_TOKEN_EXPIRED", "REFRESH_TOKEN_REUSED", "SESSION_BINDING_MISMATCH", "TOKEN_REVOKED", "USER_NOT_ACTIVE"].includes(code) ? code : undefined;
+    };
     let refreshPromise = null;
     async function refreshAccess(failedToken) {
       const current = currentToken();
@@ -291,10 +307,12 @@ export function bundleExpression(origin, { keys = true, refresh = true } = {}) {
               body: JSON.stringify({ refresh_token: refresh }),
             });
             auth.refreshStatus = refreshed.status;
-            if (!refreshed.ok) { auth.refreshResult = "rejected"; return ""; }
             let raw;
             try { raw = await refreshed.json(); }
-            catch { auth.refreshResult = "invalid"; return ""; }
+            catch { auth.refreshResult = refreshed.ok ? "invalid" : "rejected"; return ""; }
+            const code = errorCode(raw);
+            if (code) auth.refreshCode = code;
+            if (!refreshed.ok) { auth.refreshResult = "rejected"; return ""; }
             if (raw && typeof raw === "object" && "code" in raw && raw.code !== 0) {
               auth.refreshResult = "application";
               return "";
@@ -419,9 +437,19 @@ export async function readAccountBundle({
   const deadlineAt = Date.now() + timeoutMs
   const deadline = AbortSignal.timeout(timeoutMs)
   const control = signal ? AbortSignal.any([signal, deadline]) : deadline
-  const ownsReader = !reader
-  const directory = ownsReader ? await existingIdentity(profile) : undefined
-  const pipe = reader ?? startReader(directory, control)
+  if (!reader) {
+    const directory = await existingIdentity(profile)
+    return withIdentityRead(directory, control, async () => {
+      const session = await openChromeSession("about:blank", { directory, signal: control, background: true })
+      try {
+        return await readAccountBundle({ profile, owner, signal: control, reader: session.reader, origin, keys,
+          timeoutMs: Math.max(1, deadlineAt - Date.now()) })
+      } finally {
+        await session.shutdown()
+      }
+    })
+  }
+  const pipe = reader
   let targetId, sessionId
   try {
     if (pipe.live) {
@@ -484,7 +512,6 @@ export async function readAccountBundle({
   } finally {
     if (targetId) await pipe.send("Target.closeTarget", { targetId }).catch(() => {})
     if (pipe.live && sessionId) await pipe.send("Target.detachFromTarget", { sessionId }).catch(() => {})
-    if (ownsReader) await pipe.close().catch(() => {})
   }
 }
 
