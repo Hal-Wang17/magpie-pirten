@@ -26,16 +26,19 @@ test("合并账号只有一张汇总卡，统计失败时保留带时间的快�
   const saved = await (await web.chromeMethod.authorize()).callback()
   const before = JSON.stringify(saved)
   const card = await web.usage(() => saved)
-  assert.match(card.plan, /2 条线路.*账号统计/)
+  assert.equal(card.plan, "Pirten · 账号统计")
+  assert.equal(saved.metadata.plan, card.plan)
+  assert.equal(card.windows.length, 7)
   assert.equal(card.windows.filter(item => item.name === "通过率").length, 1)
   assert.equal(fields(card)["合格 / 已判会话"], "4 / 6")
-  assert.match(fields(card).线路, /线路 A.*线路 B/)
+  assert.doesNotMatch(JSON.stringify(card), /线路|倍率|×/)
   for (const route of data.routes) assert.equal(JSON.stringify(card).includes(route.key), false)
   fail = true
   const expired = await web.usage(() => saved, null, { asked: true })
   assert.equal(expired.signIn, "kept")
   assert.match(fields(expired)["质量与用量"], /401/)
   assert.ok(fields(expired)["登录时快照"])
+  assert.doesNotMatch(JSON.stringify(expired), /线路|倍率|×/)
   assert.equal(fields(expired)["合格 / 已判会话"], "4 / 6")
   assert.equal(JSON.stringify(saved), before)
 })
@@ -103,7 +106,7 @@ function loginWith(result, route, keep) {
   return async ({ connect }) => ({ method: "auto", callback: () => connect(result, route, keep) })
 }
 
-test("Chrome 只保存所选模型密钥，保留身份时展示分组、零倍率与七项账号统计", async t => {
+test("旧版单线路身份保留分组和零倍率，卡片只展示账号统计", async t => {
   const data = fixture()
   const [other, selected] = data.routes
   const previous = { key: selected.key }
@@ -127,17 +130,17 @@ test("Chrome 只保存所选模型密钥，保留身份时展示分组、零倍�
   assert.equal(saved.type, "success")
   assert.equal(saved.access, selected.key)
   assert.equal(saved.refresh, "")
-  assert.match(saved.accountId, /线路 B/)
+  assert.doesNotMatch(saved.accountId, /线路 B/)
   assert.deepEqual(saved.metadata, {
     pirtenLogin: "chrome-temporary", pirtenProfile: data.profile, pirtenOwner: data.owner,
     pirtenRoute: selected.id, pirtenRouteName: selected.name, pirtenRate: "0",
   })
   assert.ok(!JSON.stringify(saved).includes(other.key))
-  assert.equal(web.same(saved, previous), true)
+  assert.equal(web.same(saved, previous), false)
   now += 59_999
   const card = await web.usage(() => saved)
   assert.equal(calls, 0)
-  assert.match(card.plan, /线路 B.*0×.*账号统计/)
+  assert.equal(card.plan, "Pirten · 账号统计")
   assert.deepEqual(card.windows, usageCard(data).windows)
   assert.deepEqual(await web.action(() => saved, null, { id: "quality" }), { url: "https://free.pirten.com/quality" })
   now++
@@ -162,13 +165,37 @@ test("账号与线路共同确定身份，换密钥、配置或保存方式可�
   assert.equal(renewed.accountId, old.accountId)
   const { same } = webAccount()
   assert.equal(same(old, renewed), true)
-  assert.equal(same(renewed, { key: rotated.key }), true)
+  assert.equal(same(renewed, { key: rotated.key }), false)
   const second = await login(data, { ...other, key: route.key })
   const third = await login({ ...data, owner: randomUUID() }, route)
   for (const different of [second, third]) {
     assert.notEqual(different.accountId, first.accountId)
     assert.equal(same(first, different), false)
   }
+})
+
+test("手动密钥与官网账号分别保存，主密钥和其他线路均不会覆盖账号", async () => {
+  const data = fixture()
+  const web = webAccount({ chromeImport: loginWith(data, data.routes, true) })
+  const website = await (await web.chromeMethod.authorize()).callback()
+  const { auth } = await plugin()
+  assert.match(website.accountId, /^Pirten · 网页账号 /)
+  const overwritten = { type: "api", key: website.access, accountId: "Pirten · 账号 " + data.owner.slice(0, 12) }
+  assert.notEqual(overwritten.accountId, website.accountId)
+  assert.equal(auth.same(overwritten, website), false)
+  const keys = []
+  for (const route of data.routes) {
+    const login = await auth.methods[0].authorize({ apiKey: route.key })
+    const stored = { type: "api", key: login.key }
+    for (const manual of [login, stored, { access: login.key, metadata: { pirtenLogin: "system-browser" } }]) {
+      assert.equal(auth.same(website, manual), false)
+      assert.equal(auth.same(manual, website), false)
+      assert.equal(auth.same(manual, stored), true)
+    }
+    keys.push(stored)
+  }
+  assert.ok(!auth.same(keys[0], keys[1]))
+  assert.equal(auth.same(website, { ...website, access: keys[1].key }), true)
 })
 
 test("旧记录缺少线路 ID 时按密钥匹配，同账号不同密钥各自保留", () => {
@@ -214,7 +241,7 @@ test("关闭身份后仅保留带时间的数字快照，实时密钥用量独�
   })
   for (const n of [1, 2]) {
     const card = await web.usage(() => saved, null, { asked: n === 2 })
-    assert.match(card.plan, /线路 A.*1\.5×.*快照/)
+    assert.equal(card.plan, "Pirten · 账号快照与当前密钥")
     const display = fields(card)
     assert.equal(display.账号快照, new Date(snapshot.at).toLocaleString("zh-CN", { hour12: false }))
     for (const item of usageCard(data).windows) assert.equal(display["账号 · " + item.name], item.display)
@@ -257,7 +284,7 @@ test("快照丢弃非数值字段，损坏的快照仍可读取当前密钥用�
   for (const corrupt of ["{", JSON.stringify({ at: snapshot.at, fields: { 请求: selected.key } })]) {
     saved.metadata.pirtenSnapshot = corrupt
     const card = await web.usage(() => saved)
-    assert.match(card.plan, /线路 B.*0×.*当前密钥/)
+    assert.equal(card.plan, "Pirten · 当前 API Key")
     assert.equal(fields(card).请求, "今日 — · 累计 8")
     assert.ok(!JSON.stringify(card).includes(selected.key))
   }
@@ -331,7 +358,7 @@ test("v0.8 身份读取时校验账号，过期或账号不符仍保留线路、
   } })
   const original = await web.usage(() => saved, null, { signal: t.signal })
   assert.deepEqual(reads[0], { profile, owner, signal: t.signal })
-  assert.match(original.plan, /原分组.*账号统计/)
+  assert.equal(original.plan, "Pirten · 账号统计")
   assert.deepEqual(original.windows, usageCard({ quality, stats }).windows)
   for (const [asked, expected] of [[true, /账号不一致/], [false, /失效/]]) {
     const card = await web.usage(() => saved, null, { asked })
@@ -356,7 +383,7 @@ test("旧版其他浏览器的身份由原浏览器保管，原线路仍能查�
   const card = await web.usage(() => saved)
   assert.equal(reads, 0)
   assert.equal(card.signIn, "kept")
-  assert.match(card.plan, /原线路/)
+  assert.equal(card.plan, "Pirten · 当前 API Key")
   assert.match(fields(card).账号统计, /Chrome/)
   assert.match(fields(card).请求, /今日 6/)
 })
@@ -387,7 +414,7 @@ test("只缓存完整统计，手动刷新得到部分数据后下次重读，�
   assert.equal(reads, 4)
 })
 
-test("并行读取按配置和账号合并，线路标签独立，手动刷新绕过缓存", async () => {
+test("并行读取按配置和账号合并，卡片隐藏线路标签，手动刷新绕过缓存", async () => {
   const one = account()
   const two = account()
   const shared = { ...one, metadata: { ...one.metadata, pirtenOwner: two.metadata.pirtenOwner } }
@@ -401,7 +428,8 @@ test("并行读取按配置和账号合并，线路标签独立，手动刷新�
   const read = saved => web.usage(() => saved)
   const [first, duplicate, another, reused] = await Promise.all([read(one), read(otherRoute), read(two), read(shared)])
   assert.deepEqual(first.windows, duplicate.windows)
-  assert.match(duplicate.plan, /同账号其他线路.*2×/)
+  assert.equal(duplicate.plan, first.plan)
+  assert.doesNotMatch(JSON.stringify(duplicate), /线路|倍率|×/)
   assert.match(fields(first).请求, /今日 12 /)
   assert.match(fields(another).请求, /今日 22 /)
   assert.match(fields(reused).请求, /今日 32 /)

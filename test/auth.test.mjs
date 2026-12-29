@@ -53,9 +53,9 @@ async function accountError(value) {
   const reader = {
     stopped: new AbortController().signal,
     async send(method, params) {
-      if (method === "Target.createTarget") return { targetId: "auth-tab" }
+      if (method === "Target.getTargets") return { targetInfos: [{ type: "page", targetId: "auth-tab", url: "about:blank" }] }
       if (method === "Target.attachToTarget") return { sessionId: "auth-session" }
-      if (method === "Target.closeTarget" || method === "Page.navigate") return {}
+      if (method === "Target.detachFromTarget" || method === "Page.navigate") return {}
       if (method === "Runtime.evaluate") {
         return { result: { value: params.expression.startsWith("({ origin:") ? { origin, ready: "complete" } : value } }
       }

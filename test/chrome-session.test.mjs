@@ -47,12 +47,16 @@ function fixture({ endpoint, packetError, startupError, socketError } = {}) {
     port: async () => 31555, Socket,
     start(program, args, settings) {
       starts.push({ program, args, settings })
+      child.exitCode = null
       queueMicrotask(() => child.emit(startupError ? "error" : "spawn", startupError))
       return child
     },
     fetchImpl: async (url, settings) => {
       visits.push({ url, settings })
-      return { ok: true, json: async () => ({ webSocketDebuggerUrl: endpoint ?? "ws://127.0.0.1:31555/devtools/browser/abc-123" }) }
+      return { ok: true, json: async () => ({
+        webSocketDebuggerUrl: endpoint ?? "ws://127.0.0.1:31555/devtools/browser/abc-123",
+        "User-Agent": starts.at(-1).args.includes("--headless") ? "HeadlessChrome fixture" : "Chrome fixture",
+      }) }
     },
   }
   return { options, child, commands, starts, visits, connections, socket: () => socket }
@@ -145,13 +149,35 @@ test("外部取消会关闭当前 Chrome 并拒绝尚未返回的命令", async 
   await session.shutdown()
 })
 
-test("统计读取使用同一原生 Chrome 的无启动窗口模式，保持原生 User-Agent", async () => {
+test("宿主重启后只在首次查询时读取本机 Chrome 版本，每次统计使用无界面进程", async () => {
   const mock = fixture()
-  const session = await openChromeSession("about:blank", { ...mock.options, background: true })
-  assert.equal(session.reader.live, false)
-  const args = mock.starts[0].args
-  assert.ok(args.includes("--no-startup-window"))
-  assert.ok(!args.includes("--new-window"))
-  assert.ok(!args.some(arg => /headless|user-agent|automation|debugging-pipe/.test(arg)))
-  await session.shutdown()
+  for (let i = 0; i < 2; i++) {
+    const session = await openChromeSession("about:blank", {
+      ...mock.options, program: resolve("mock-chrome-background"), background: true,
+    })
+    assert.equal(session.reader.live, false)
+    assert.equal(session.reader.accountAgent, "Chrome fixture")
+    await session.shutdown()
+  }
+  assert.equal(mock.starts.length, 3)
+  assert.ok(mock.starts[0].args.includes("--no-startup-window"))
+  for (const { args, settings } of mock.starts) {
+    assert.equal(settings.windowsHide, true)
+    assert.ok(!args.includes("--new-window"))
+    assert.ok(!args.some(arg => /user-agent|automation|debugging-pipe|favicon/.test(arg)))
+  }
+  for (const { args } of mock.starts.slice(1)) assert.deepEqual(args.slice(-2), ["--headless", "about:blank"])
+  assert.deepEqual(mock.commands.map(command => command.method), Array(3).fill("Browser.close"))
+})
+
+test("刚完成交互登录时，统计沿用该程序的 HTTP 客户端标识并直接无界面启动", async () => {
+  const mock = fixture()
+  const options = { ...mock.options, program: resolve("mock-chrome-interactive") }
+  await (await openChromeSession("about:blank", options)).shutdown()
+  const refresh = await openChromeSession("about:blank", { ...options, background: true })
+  assert.equal(mock.starts.length, 2)
+  assert.ok(mock.starts[0].args.includes("--new-window"))
+  assert.ok(mock.starts[1].args.includes("--headless"))
+  assert.equal(refresh.reader.accountAgent, "Chrome fixture")
+  await refresh.shutdown()
 })

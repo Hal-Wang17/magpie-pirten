@@ -17,11 +17,27 @@ async function unusedPort() {
   }
 }
 
-// Keep the account capture in the ordinary Chrome process where the user signs
-// in. The loopback CDP port is nonzero. Chrome supplies its native browser
-// properties, with no automation switches, injected overrides or Playwright.
-export async function openChromeSession(url, {
-  directory, signal, program = executable(), start = spawn,
+// Use the installed browser's own HTTP client identifier for the account API.
+// After a host restart, query Chrome without ever creating a window or a tab.
+const browserAgents = new Map()
+
+export async function openChromeSession(url, options = {}) {
+  const program = options.program ?? executable()
+  const settings = { ...options, program }
+  if (!options.background) return launchChrome(["--new-window", url], settings)
+  if (!browserAgents.has(program)) {
+    const version = await launchChrome(["--no-startup-window"], settings)
+    await version.shutdown()
+  }
+  const agent = browserAgents.get(program)
+  if (!agent) throw new WebError("无法确认 Chrome 版本，请更新 Chrome 后刷新账号统计")
+  const session = await launchChrome(["--headless", "about:blank"], settings)
+  session.reader.accountAgent = agent
+  return session
+}
+
+async function launchChrome(args, {
+  directory, signal, program, start = spawn,
   port: allocatePort = unusedPort, fetchImpl = globalThis.fetch,
   Socket = globalThis.WebSocket, timeoutMs = 15_000,
   background = false,
@@ -35,8 +51,8 @@ export async function openChromeSession(url, {
   const child = start(program, [
     ...profileArgs(directory),
     "--remote-debugging-address=127.0.0.1", "--remote-debugging-port=" + port,
-    ...(background ? ["--no-startup-window"] : ["--new-window", url]),
-  ], { shell: false, windowsHide: false, stdio: "ignore" })
+    ...args,
+  ], { shell: false, windowsHide: background, stdio: "ignore" })
   const exited = Promise.withResolvers()
   const ended = new AbortController()
   const pending = new Map()
@@ -86,7 +102,7 @@ export async function openChromeSession(url, {
     if (signal?.aborted) throw signal.reason
     const deadline = AbortSignal.timeout(timeoutMs)
     const stop = signal ? AbortSignal.any([signal, ended.signal, deadline]) : AbortSignal.any([ended.signal, deadline])
-    let endpoint
+    let endpoint, agent
     while (!stop.aborted) {
       try {
         const response = await fetchImpl("http://127.0.0.1:" + port + "/json/version", {
@@ -99,6 +115,7 @@ export async function openChromeSession(url, {
               address.port === String(port) && /^\/devtools\/browser\/[a-f0-9-]+$/i.test(address.pathname) &&
               !address.username && !address.password && !address.search && !address.hash) {
             endpoint = address.href
+            agent = version["User-Agent"]
             break
           }
         }
@@ -124,6 +141,9 @@ export async function openChromeSession(url, {
     socket.addEventListener("error", fail)
     await once(socket, "open", { signal: stop })
     stop.throwIfAborted()
+    if (!args.includes("--headless") && typeof agent === "string" && /^[ -~]{1,512}$/.test(agent)) {
+      browserAgents.set(program, agent)
+    }
     return {
       pid: child.pid, closed: exited.promise, close: abort, stop: abort, shutdown: close,
       reader: { send, stopped: ended.signal, live: !background },

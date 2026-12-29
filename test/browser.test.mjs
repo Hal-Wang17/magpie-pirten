@@ -171,17 +171,27 @@ test("取消操作后关闭读取进程，非法或缺失的身份目录无法�
   await two.discard()
 })
 
-test("读取阶段只打开同源静态资源，不加载仪表盘或挑战页", async () => {
+test("后台统计只复用无界面进程的空白页，核实来源后沿用账号 API 的 HTTP 客户端标识", async () => {
   const commands = []
   const navigations = []
   const stopped = new AbortController().signal
   const reader = {
-    stopped,
+    stopped, accountAgent: "Chrome fixture",
     async send(method, params) {
       commands.push(method)
-      if (method === "Target.createTarget") return { targetId: "reader-tab" }
-      if (method === "Target.attachToTarget") return { sessionId: "reader-session" }
-      if (method === "Target.closeTarget") return {}
+      if (method === "Target.getTargets") return { targetInfos: [
+        { type: "page", targetId: "other-tab", url: site + "/dashboard" },
+        { type: "page", targetId: "reader-tab", url: "about:blank" },
+      ] }
+      if (method === "Target.attachToTarget") {
+        assert.equal(params.targetId, "reader-tab")
+        return { sessionId: "reader-session" }
+      }
+      if (method === "Target.detachFromTarget" || method === "Network.enable") return {}
+      if (method === "Network.setExtraHTTPHeaders") {
+        assert.deepEqual(params, { headers: { "User-Agent": "Chrome fixture" } })
+        return {}
+      }
       if (method === "Page.navigate") {
         navigations.push(params.url)
         return {}
@@ -206,10 +216,25 @@ test("读取阶段只打开同源静态资源，不加载仪表盘或挑战页",
   assert.equal(result.owner, ownerHash(17))
   assert.equal(result.quality.passed, 1)
   assert.deepEqual(navigations, [site + "/favicon.ico"])
-  assert.ok(commands.includes("Target.attachToTarget"))
-  assert.ok(commands.includes("Target.createTarget"))
-  assert.ok(commands.includes("Target.closeTarget"))
-  assert.ok(!commands.includes("Target.getTargets"))
+  assert.deepEqual(commands, [
+    "Target.getTargets", "Target.attachToTarget", "Page.navigate", "Runtime.evaluate",
+    "Network.enable", "Network.setExtraHTTPHeaders", "Runtime.evaluate", "Target.detachFromTarget",
+  ])
+})
+
+test("后台空白页未就绪时等待或取消，始终不创建标签页", async () => {
+  const commands = []
+  const controller = new AbortController()
+  const reader = {
+    stopped: new AbortController().signal,
+    async send(method) {
+      commands.push(method)
+      if (commands.length === 2) controller.abort()
+      return { targetInfos: [{ type: "page", targetId: "unrelated", url: site + "/dashboard" }] }
+    },
+  }
+  await assert.rejects(readAccountBundle({ reader, signal: controller.signal }), { name: "AbortError" })
+  assert.deepEqual(commands, ["Target.getTargets", "Target.getTargets"])
 })
 
 test("临时身份没有登录令牌时不请求官网，并给出明确的未登录提示", async () => {
@@ -227,9 +252,9 @@ test("临时身份没有登录令牌时不请求官网，并给出明确的未�
     stopped,
     async send(method, params) {
       commands.push(method)
-      if (method === "Target.createTarget") return { targetId: "reader-tab" }
+      if (method === "Target.getTargets") return { targetInfos: [{ type: "page", targetId: "reader-tab", url: "about:blank" }] }
       if (method === "Target.attachToTarget") return { sessionId: "reader-session" }
-      if (method === "Target.closeTarget") return {}
+      if (method === "Target.detachFromTarget") return {}
       if (method === "Page.navigate") return {}
       if (method === "Runtime.evaluate") {
         if (params.expression.startsWith("({ origin:")) {
@@ -242,7 +267,7 @@ test("临时身份没有登录令牌时不请求官网，并给出明确的未�
     close() {},
   }
   await assert.rejects(readAccountBundle({ reader, timeoutMs: 2_000 }), /暂未取得 Pirten 登录状态/)
-  assert.ok(commands.includes("Target.closeTarget"))
+  assert.ok(commands.includes("Target.detachFromTarget"))
 })
 
 function liveReader(value, failure) {

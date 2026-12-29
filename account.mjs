@@ -117,11 +117,6 @@ function snapshot({ quality, stats }) {
   })
 }
 
-function routePlan({ pirtenRouteName: name, pirtenRate: rate }, source) {
-  const value = typeof rate === "string" && rate.trim() ? Number(rate) : rate
-  return ["Pirten", name, nonnegative(value) ? value + "×" : "", source].filter(Boolean).join(" · ")
-}
-
 function accountId(account, owner, route) {
   const previous = account?.accountId
   const metadata = account?.metadata
@@ -132,7 +127,7 @@ function accountId(account, owner, route) {
     return previous
   }
   const hash = createHash("sha256").update(JSON.stringify([owner, route.id])).digest("hex")
-  return "Pirten · " + route.name + " · " + hash.slice(0, 24)
+  return "Pirten · 网页账号 " + hash.slice(0, 12)
 }
 
 function snapshotCard(card, metadata) {
@@ -143,13 +138,13 @@ function snapshotCard(card, metadata) {
     // A damaged snapshot doesn't affect the current key's usage.
   }
   if (!Number.isSafeInteger(saved?.at) || !Number.isFinite(new Date(saved.at).getTime()) || !(saved.quality || saved.stats)) {
-    return { ...card, plan: routePlan(metadata, "当前密钥") }
+    return card
   }
   const windows = [row("账号快照", new Date(saved.at).toLocaleString("zh-CN", { hour12: false }))]
   const snapshot = usageCard(saved, "登录时未获取此项数据，请重新登录以更新快照")
   for (const item of snapshot.windows) windows.push(row("账号 · " + item.name, item.display))
   for (const item of card.windows) windows.push(row("当前密钥 · " + item.name, item.display))
-  return { ...card, plan: routePlan(metadata, "账号快照与当前密钥"), windows }
+  return { ...card, plan: "Pirten · 账号快照与当前密钥", windows }
 }
 
 export function webAccount({
@@ -201,13 +196,13 @@ export function webAccount({
       ?? verified.find(route => route.key === (account?.key ?? account?.access)) ?? verified[0]
     const metadata = {
       pirtenLogin: "chrome-account", pirtenOwner: result.owner,
-      pirtenRouteCount: String(verified.length), plan: "Pirten · " + verified.length + " 条线路",
+      pirtenRouteCount: String(verified.length), plan: "Pirten · 账号统计",
       pirtenSnapshot: snapshot(result), ...(keep ? { pirtenProfile: result.profile } : {}),
     }
     if (keep) remember(JSON.stringify([result.profile, result.owner]), result)
     return [{
       type: "success", access: primary.key, refresh: "",
-      accountId: "Pirten · 账号 " + result.owner.slice(0, 12), metadata,
+      accountId: "Pirten · 网页账号 " + result.owner.slice(0, 12), metadata,
       pirten: { version: 1, routes: verified },
     }]
   }
@@ -278,7 +273,6 @@ export function webAccount({
         ? await keyUsage(fetchImpl, auth.key || auth.access, signal)
         : { plan: "Pirten API Key", windows: [row("用量", "请在自定义网关查看")] }
       if (needsChrome) {
-        card.plan = routePlan(metadata, "当前密钥")
         card.windows.unshift(row("账号统计", "请通过 Chrome 临时身份重新登录"))
         card.signIn = "kept"
       }
@@ -295,19 +289,15 @@ export function webAccount({
       }
       card = await pending.get(id)
     }
-    const routes = savedRoutes(auth)
-    const plan = routes.length ? "Pirten · " + routes.length + " 条线路 · 账号统计"
-      : metadata.pirtenRouteName ? routePlan(metadata, "账号统计") : card.plan
     let windows = card.windows
-    if (routes.length && card.signIn === "kept" && metadata.pirtenSnapshot) {
+    if (card.signIn === "kept" && metadata.pirtenSnapshot) {
       let saved
       try { saved = JSON.parse(metadata.pirtenSnapshot) } catch {}
       if (Number.isSafeInteger(saved?.at)) {
         windows = [...card.windows, row("登录时快照", new Date(saved.at).toLocaleString("zh-CN", { hour12: false })), ...usageCard(saved).windows]
       }
     }
-    if (routes.length) windows = [...windows, row("线路", routes.map(route => route.label ?? route.name).join(" / "))]
-    return { ...card, plan, windows, actions: dashboardActions }
+    return { ...card, plan: "Pirten · 账号统计", windows, actions: dashboardActions }
   }
 
   function same(a, b) {
@@ -317,14 +307,13 @@ export function webAccount({
     const otherRoute = b?.metadata?.pirtenRoute
     const owner = a?.metadata?.pirtenOwner
     const otherOwner = b?.metadata?.pirtenOwner
-    if (owner && otherOwner && owner !== otherOwner) return false
-    if (owner && owner === otherOwner && (savedRoutes(a).length || savedRoutes(b).length)) return true
-    if (!owner || !otherOwner) {
-      if (savedRoutes(a).some(route => route.key === second) || savedRoutes(b).some(route => route.key === first)) return true
-    }
-    if (route && otherRoute) return Boolean(owner && owner === otherOwner && route === otherRoute)
+    // A key-only login has its own usage scope, even if it is a website
+    // account's primary key. Magpie replaces the matched record on sign-in.
+    if (owner !== otherOwner) return false
+    if (savedRoutes(a).length || savedRoutes(b).length) return Boolean(owner)
+    if (route && otherRoute) return Boolean(owner && route === otherRoute)
     if (first && first === second) return true
-    if (route || otherRoute || owner || otherOwner) return false
+    if (route || otherRoute || owner) return false
     return undefined
   }
 

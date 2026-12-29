@@ -302,7 +302,7 @@ export function bundleExpression(origin, { keys = true, refresh = true } = {}) {
           if (!refresh) { auth.refreshResult = "missing"; return ""; }
           try {
             const refreshed = await fetch(new URL("/api/v1/auth/refresh", config.origin), {
-              method: "POST", credentials: "same-origin",
+              method: "POST", credentials: "same-origin", redirect: "error",
               headers: { accept: "application/json", "content-type": "application/json" },
               body: JSON.stringify({ refresh_token: refresh }),
             });
@@ -338,7 +338,7 @@ export function bundleExpression(origin, { keys = true, refresh = true } = {}) {
       if (params) for (const [name, value] of Object.entries(params)) url.searchParams.set(name, String(value));
       let bearer = currentToken();
       const send = () => fetch(url.href, {
-        credentials: "same-origin",
+        credentials: "same-origin", redirect: "error",
         headers: Object.assign({ accept: "application/json" }, bearer ? { authorization: "Bearer " + bearer } : {}),
       });
       let response = await send();
@@ -426,6 +426,23 @@ async function waitForOrigin(command, origin, deadline, stopped, control, ready 
   throw new RetryableReadError("Chrome 读取控制台超时，请检查网络并重试")
 }
 
+async function accountPage(reader, origin, signal) {
+  const readyBy = Date.now() + 3_000
+  do {
+    signal.throwIfAborted()
+    const { targetInfos } = await reader.send("Target.getTargets")
+    const page = targetInfos?.find(target => {
+      if (target.type !== "page") return false
+      if (!reader.live) return target.url === "about:blank"
+      try { return new URL(target.url).origin === origin } catch { return false }
+    })
+    if (page) return page.targetId
+    if (reader.live) throw new SignInPendingError(signedOut)
+    await delay(100, undefined, { signal })
+  } while (Date.now() < readyBy)
+  throw new RetryableReadError("Chrome 后台统计页面未就绪，请稍后刷新")
+}
+
 // Interactive sign-in reads the existing website page and lets the website
 // rotate its token. Background refresh uses a static same-origin page and may
 // renew once on 401. Login tokens stay in the page. Responses are filtered into
@@ -450,29 +467,22 @@ export async function readAccountBundle({
     })
   }
   const pipe = reader
-  let targetId, sessionId
+  let sessionId
   try {
-    if (pipe.live) {
-      const targets = await pipe.send("Target.getTargets")
-      const page = targets.targetInfos?.find(target => {
-        if (target.type !== "page") return false
-        try { return new URL(target.url).origin === origin } catch { return false }
-      })
-      if (!page) throw new SignInPendingError(signedOut)
-      const attached = await pipe.send("Target.attachToTarget", { targetId: page.targetId, flatten: true })
-      sessionId = attached.sessionId
-    } else {
-      const created = await pipe.send("Target.createTarget", { url: "about:blank", background: true })
-      targetId = created.targetId
-      const attached = await pipe.send("Target.attachToTarget", { targetId, flatten: true })
-      sessionId = attached.sessionId
-    }
+    const targetId = await accountPage(pipe, origin, control)
+    const attached = await pipe.send("Target.attachToTarget", { targetId, flatten: true })
+    sessionId = attached.sessionId
     const command = (method, params) => pipe.send(method, params, sessionId)
     if (!pipe.live) {
       const navigation = await command("Page.navigate", { url: origin + consolePage })
       if (navigation.errorText) throw new RetryableReadError(unavailable)
     }
     await waitForOrigin(command, origin, deadlineAt, pipe.stopped, control, true)
+    if (!pipe.live && pipe.accountAgent) {
+      // Keep the session's HTTP client identifier on the account API requests.
+      await command("Network.enable")
+      await command("Network.setExtraHTTPHeaders", { headers: { "User-Agent": pipe.accountAgent } })
+    }
     const evaluated = await command("Runtime.evaluate", {
       expression: bundleExpression(origin, { keys, refresh: !pipe.live }), awaitPromise: true, returnByValue: true, timeout: Math.max(1, deadlineAt - Date.now()),
     })
@@ -510,8 +520,7 @@ export async function readAccountBundle({
     if (error instanceof WebError) throw error
     throw new WebError(unavailable)
   } finally {
-    if (targetId) await pipe.send("Target.closeTarget", { targetId }).catch(() => {})
-    if (pipe.live && sessionId) await pipe.send("Target.detachFromTarget", { sessionId }).catch(() => {})
+    if (sessionId) await pipe.send("Target.detachFromTarget", { sessionId }).catch(() => {})
   }
 }
 
