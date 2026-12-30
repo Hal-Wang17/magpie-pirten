@@ -163,6 +163,8 @@ export function nativeCatalog(routes, baseUrl) {
       id, name: model.id + " · " + route.name + rate,
       api: { id, url, npm }, provider: { api: url, npm },
       limit: { context: CONTEXT_WINDOW, output }, reasoning: true, tool_call: true,
+      // Codex V1 sends subagent tasks as text across Pirten routes.
+      multiAgentVersion: "v1",
       modalities: { input: ["text"], output: ["text"] },
       capabilities: { reasoning: true, toolcall: true, input: { text: true }, output: { text: true } },
       ...(Number.isFinite(route.rate) ? { rate: route.rate } : {}),

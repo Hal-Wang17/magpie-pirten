@@ -30,11 +30,12 @@ test("所有线路默认使用 250K 上下文，各模型保留原生协议、�
   assert.equal(catalog["gemini-4-neon"].rate, 0.5)
   assert.equal(catalog["claude-sonnet-4"].api.npm, "@ai-sdk/anthropic")
   assert.equal(catalog["claude-sonnet-4"].limit.context, 250_000)
+  for (const model of Object.values(catalog)) assert.equal(model.multiAgentVersion, "v1")
   assert.equal(protocolOf("models/gemini-4-neon"), "gemini")
   for (const route of data) assert.equal(JSON.stringify(catalog).includes(route.key), false)
 })
 
-test("旧账号缓存中的新模型和同名线路别名都采用 250K 上下文", async () => {
+test("旧账号缓存中的新模型和同名线路别名都采用 250K 上下文和 Codex 多代理 V1", async () => {
   const data = routes().slice(0, 2)
   for (const route of data) {
     route.models = [{ id: "future-model", context_window: 922_000, max_output_tokens: 32_000 }]
@@ -45,6 +46,7 @@ test("旧账号缓存中的新模型和同名线路别名都采用 250K 上下�
   assert.deepEqual(Object.keys(catalog), ["future-model", "future-model@gemini-002"])
   for (const model of Object.values(catalog)) {
     assert.deepEqual(model.limit, { context: 250_000, output: 32_000 })
+    assert.equal(model.multiAgentVersion, "v1")
   }
 })
 
@@ -174,6 +176,7 @@ test("旧账号的分组推测不能用于目录或路由，只有实际查询�
   available = true
   const catalog = await hooks.provider.models({}, { auth, refresh: true })
   assert.deepEqual(Object.keys(catalog), ["gpt-6.3-astra", neon])
+  assert.equal(catalog["gpt-6.3-astra"].multiAgentVersion, "v1")
   assert.equal(catalog[neon].api.npm, "@ai-sdk/google")
   const offline = await plugin({}, { fetch: () => assert.fail("本地目录不联网") })
   assert.deepEqual(await offline.provider.models({}, { auth: saved, local: true }), catalog)

@@ -72,6 +72,12 @@ magpie provider refresh pirten
 
 如果某条线路的目录为空、授权被拒或查询失败，刷新后该线路的模型会从账号和模型列表中消失。线路仍保存在账号中，下次刷新成功后即可重新显示。所有线路都为空时，账号只展示统计信息。
 
+### Codex 子代理
+
+从 v0.17.1 起，Pirten 的模型和线路别名都向 Magpie 声明 `multiAgentVersion: "v1"`。使用 Pirten 模型作为主代理时，Codex 通过 V1 将任务正文以文本交给子代理，避免 Magpie 因任务被封装而返回 HTTP 400（`sealed subagent task`）。
+
+升级后，在 Magpie 刷新 Pirten 模型目录，重启 Codex，**新建会话**并重新派发失败的任务。如果 Codex 配置的 `[features]` 下显式设置了 `multi_agent_v2 = true`，请先关闭该项。它的优先级高于模型目录中的版本设置。
+
 ### 按账号控制并发
 
 网页登录和刷新统计时，插件读取 Pirten 当前给每个账号的并发上限。**2 / 32** 表示这个账号目前有 2 个名额，最高可到 32 个。升级后，在 Magpie 刷新一次 Pirten 的模型目录，或运行 `magpie provider refresh pirten`，让网关采用已保存的额度。之后刷新账号统计时会跟随官网调整。
@@ -212,7 +218,7 @@ Pirten 建议每段至少有 2 轮真实用户交流和 15 轮助手操作，包
 准备 Node.js 22 或更高版本和可从终端调用的 `codex`。在目标项目的根目录运行下列命令，将引号中的任务替换成自己的编程任务。
 
 ```sh
-npx --yes --package="https://github.com/Hal-Wang17/magpie-pirten/archive/refs/tags/v0.17.0.tar.gz" pirten-codex "修复当前项目中失败的测试，运行测试并汇报结果"
+npx --yes --package="https://github.com/Hal-Wang17/magpie-pirten/archive/refs/tags/v0.17.1.tar.gz" pirten-codex "修复当前项目中失败的测试，运行测试并汇报结果"
 ```
 
 `npx` 从 GitHub 版本标签的源码包 获取指定版本的启动器。升级时请同时更新 Magpie 中的 Pirten 插件和上述命令的版本。启动器管理从这条命令开始的任务。
