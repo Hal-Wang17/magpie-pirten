@@ -1,6 +1,6 @@
 import { isDesktopMessage } from "./plugins/pirten-handoff/messages.mjs"
 import { webAccount } from "./account.mjs"
-import { accountLabel, publishModels } from "./model-panel.mjs"
+import { accountQueues, storedLimit } from "./concurrency.mjs"
 import { checkClient, discoverModels, matchStatusModels, nativeCatalog, routingStamp, savedRoutes, selectedRoute } from "./models.mjs"
 
 export const PROVIDER = "pirten"
@@ -114,10 +114,40 @@ export const PirtenPlugin = async (input = {}, options = {}) => {
   const origin = new URL(baseUrl).origin
   const directories = new Map()
   const discovered = new Map()
-  async function saveDirectory(auth, directory) {
-    if (typeof input.client?.auth?.set !== "function") return
-    const pirten = { ...auth.pirten, version: 1, ...directory }
-    await input.client.auth.set({ path: { id: PROVIDER }, body: { ...auth, pirten } })
+  const queues = accountQueues()
+
+  // Magpie can refresh the catalog and account statistics in different hosts.
+  // Merge our own fields into the current record under its account lock.
+  async function saveAccount(auth, fields) {
+    const client = input.client?.auth
+    if (typeof client?.set !== "function") return
+    const path = { id: PROVIDER }
+    let locked = false
+    async function write(current) {
+      locked = true
+      if (!current || keyOf(current) !== keyOf(auth) ||
+          current.metadata?.pirtenOwner !== auth.metadata?.pirtenOwner ||
+          current.metadata?.pirtenProfile !== auth.metadata?.pirtenProfile) return
+      if (fields.concurrency) {
+        const previous = storedLimit(current)
+        if (previous?.limit === fields.concurrency.limit || previous?.at >= fields.concurrency.at) return
+      }
+      const pirten = { ...current.pirten, version: 1, ...fields }
+      await client.set({ path, body: { ...current, pirten } })
+    }
+    if (typeof client.lock === "function") await client.lock({ path }, write)
+    // Older hosts only implement auth.set. Keep their catalog save behavior.
+    if (!locked && !fields.concurrency) await write(auth)
+  }
+
+  async function onQuality(auth, quality) {
+    const concurrency = queues.observe(auth, quality)
+    if (!concurrency || storedLimit(auth)?.limit === concurrency.limit) return
+    try {
+      await saveAccount(auth, { concurrency })
+    } catch {
+      // Keep the live limit and statistics even if Magpie can't persist them.
+    }
   }
 
   async function singleKeyModels(auth, signal, refresh) {
@@ -126,7 +156,7 @@ export const PirtenPlugin = async (input = {}, options = {}) => {
     let route = { id: "single", name: "API Key", key, models: auth.pirten?.models, modelSource: auth.pirten?.modelSource }
     if (refresh) {
       const [listed] = await discoverModels([route], baseUrl, fetchImpl, signal)
-      if (listed !== route) await saveDirectory(auth, { models: listed.models, modelSource: listed.modelSource })
+      if (listed !== route) await saveAccount(auth, { models: listed.models, modelSource: listed.modelSource })
       route = listed
     }
     if (route.modelSource === "denied") return {}
@@ -134,6 +164,7 @@ export const PirtenPlugin = async (input = {}, options = {}) => {
   }
 
   async function models(_provider, { auth, signal, local, refresh } = {}) {
+    if (auth?.metadata?.pirtenOwner && keyOf(auth)) queues.queueFor(auth)
     const routes = savedRoutes(auth)
     if (!routes.length) return singleKeyModels(auth, signal, refresh && !local)
     const stamp = routingStamp(routes)
@@ -152,7 +183,7 @@ export const PirtenPlugin = async (input = {}, options = {}) => {
     }
     const nextStamp = routingStamp(listed)
     if (nextStamp !== stamp) {
-      await saveDirectory(auth, { routes: listed })
+      await saveAccount(auth, { routes: listed })
       // Restoring an earlier catalog can reuse a stamp that cached a denial.
       discovered.delete(nextStamp)
       directories.delete(nextStamp)
@@ -162,12 +193,8 @@ export const PirtenPlugin = async (input = {}, options = {}) => {
     return catalog
   }
   const web = webAccount({
-    fetchImpl, apiOrigin: origin, dashboard: options.dashboard,
-    reportModels: input.magpie?.account && ((owner, directory) => {
-      const slot = input.magpie.account(PROVIDER)
-      return publishModels(slot, owner, directory)
-    }),
-    keyLabel: input.magpie?.account && (() => accountLabel(input.magpie.account(PROVIDER))),
+    fetchImpl, apiOrigin: origin, dashboard: options.dashboard, onQuality,
+    accountSlot: () => input.magpie?.account?.(PROVIDER),
     discover: (routes, signal) => discoverModels(routes, baseUrl, fetchImpl, signal),
   })
 
@@ -178,8 +205,10 @@ export const PirtenPlugin = async (input = {}, options = {}) => {
   }
 
   async function loader(getAuth) {
-    const apiKey = keyOf(await getAuth())
+    const initial = await getAuth()
+    const apiKey = keyOf(initial)
     if (!apiKey) return {}
+    queues.queueFor(initial)
     return {
       apiKey,
       async fetch(target, init = {}) {
@@ -236,7 +265,16 @@ export const PirtenPlugin = async (input = {}, options = {}) => {
         }
         const changedUrl = request && request.url !== url.href
         const outgoing = changedUrl ? new Request(url, request.clone()) : request ?? url
-        return fetchImpl(outgoing, { ...init, method, signal, headers, redirect: "manual" })
+        const send = () => fetchImpl(outgoing, { ...init, method, signal, headers, redirect: "manual" })
+        if (!post) return send()
+        return queues.queueFor(auth).send(signal, send, async () => {
+          const current = await getAuth()
+          if (keyOf(current) !== keyOf(auth) || current.metadata?.pirtenOwner !== auth.metadata?.pirtenOwner ||
+              (savedRoutes(auth).length && !savedRoutes(current).some(route => route.key === key))) {
+            throw new Error("排队期间 Pirten 账号或线路已变更，请重新发起请求")
+          }
+          return storedLimit(current)
+        })
       },
     }
   }
@@ -257,7 +295,6 @@ export const PirtenPlugin = async (input = {}, options = {}) => {
     },
     auth: {
       provider: PROVIDER,
-      maxConcurrency: 2,
       same: web.same,
       usage: web.usage,
       action: web.action,

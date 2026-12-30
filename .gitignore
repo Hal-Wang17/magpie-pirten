@@ -3,6 +3,3 @@ node_modules/
 .env*
 .pirten-codex.lock
 .HANDOFF-*.tmp
-panel/readings.css
-panel/.readings-*.tmp
-panel/.pirten-statistics.lock*

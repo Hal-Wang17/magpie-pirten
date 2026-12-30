@@ -12,7 +12,7 @@ const stats = {
   today_cost: 20, total_cost: 30, today_tokens: 205001, total_tokens: 2200191, average_duration_ms: 642.5,
 }
 const fields = card => Object.fromEntries(card.windows.map(w => [w.name, w.display]))
-const periods = card => card.actions.filter(action => action.id.startsWith("usage-")).map(action => action.label)
+const modelLines = card => card.windows.filter(item => item.name === "可用模型").map(item => item.display)
 const account = () => ({ access: randomUUID(), metadata: { pirtenProfile: randomUUID(), pirtenOwner: randomUUID() } })
 
 test("合并账号只有一张汇总卡，统计失败时保留带时间的快照和全部模型凭据", async () => {
@@ -30,9 +30,9 @@ test("合并账号只有一张汇总卡，统计失败时保留带时间的快�
   const card = await web.usage(() => saved)
   assert.equal(card.plan, "Pirten · 账号统计")
   assert.equal(saved.metadata.plan, card.plan)
-  assert.equal(card.windows.length, 4)
-  assert.doesNotMatch(JSON.stringify(card), /可用模型|目录来源|降智率/)
-  assert.doesNotMatch(JSON.stringify(card.windows), /今日|累计/)
+  assert.equal(card.windows.length, 11)
+  assert.deepEqual(card.windows.slice(0, 10), usageCard(data).windows)
+  assert.deepEqual(modelLines(card), ["请刷新模型目录"])
   assert.equal(card.windows.filter(item => item.name === "通过率").length, 1)
   assert.equal(fields(card)["合格 / 已判会话"], "4 / 6")
   assert.doesNotMatch(JSON.stringify(card), /线路|倍率|×/)
@@ -44,22 +44,24 @@ test("合并账号只有一张汇总卡，统计失败时保留带时间的快�
   assert.ok(fields(expired)["登录时快照"])
   assert.doesNotMatch(JSON.stringify(expired), /线路|倍率|×/)
   assert.equal(fields(expired)["合格 / 已判会话"], "4 / 6")
-  assert.deepEqual(periods(expired), periods(card))
-  assert.doesNotMatch(JSON.stringify(expired.windows), /今日|累计/)
+  assert.deepEqual(expired.windows.slice(2), card.windows)
   assert.equal(JSON.stringify(saved), before)
 })
 
-test("七项账号统计使用实际消费和官网通过率，均为信息项，不触发配额耗尽", () => {
+test("网页用量卡按五行双列排序，使用实际消费和账号通过率，所有项均为文本", () => {
   const card = usageCard({ quality, stats })
-  assert.deepEqual(fields(card), {
-    "通过率": "66.7%", "合格 / 已判会话": "4 / 6", "并发上限": "2 / 32",
-    "平均响应": "643 ms",
-  })
-  assert.deepEqual(periods(card), ["今日 80 次 · $0.0035 · 205,001 Token", "累计 1,276 次 · $4.2000 · 2,200,191 Token"])
+  assert.deepEqual(card.windows.map(item => [item.name, item.display]), [
+    ["通过率", "66.7%"], ["合格 / 已判会话", "4 / 6"],
+    ["并发上限", "2 / 32"], ["平均响应", "643 ms"],
+    ["今日请求", "80"], ["累计请求", "1,276"],
+    ["今日消费", "$0.0035"], ["累计消费", "$4.2000"],
+    ["今日 Token", "205,001"], ["累计 Token", "2,200,191"],
+  ])
+  assert.deepEqual(card.actions.map(item => item.id), ["quality", "dashboard"])
   assert.ok(card.windows.every(w => w.aside && !Object.hasOwn(w, "used")))
 })
 
-test("供应商按模型展示状态，每个模型一行，账号摘要和用量卡片分别筛选字段", async () => {
+test("每个模型生成一个原生账号文本项，按名称隐藏后只剩五行用量，刷新不会叠加", async () => {
   const data = fixture()
   const ids = ["gpt-6.3-astra", "gpt-6.2-sol", "gemini-4-neon-high"]
   data.routes[0].models = ids.slice(0, 2).map(id => ({ id }))
@@ -71,28 +73,65 @@ test("供应商按模型展示状态，每个模型一行，账号摘要和用�
     { name: ids[1], status: "unstable", degraded_1h: 0, normal_1h: 0, samples: 0 },
     { name: "claude-other", status: "healthy", samples: 30 },
   ])
-  let panel
-  const web = webAccount({
-    chromeImport: loginWith(data, data.routes, true),
-    reportModels(owner, directory) {
-      assert.equal(owner, data.owner)
-      panel = directory
-    },
-  })
+  const web = webAccount({ chromeImport: loginWith(data, data.routes, true) })
   const saved = await (await web.chromeMethod.authorize()).callback()
   const card = await web.usage(() => saved)
-  assert.deepEqual(card.windows.map(item => item.name), ["通过率", "合格 / 已判会话", "并发上限", "平均响应"])
+  const overview = card.windows.filter(item => item.name !== "可用模型")
+  assert.deepEqual(overview, usageCard(data).windows)
   assert.equal(fields(card).平均响应, "11.79 s")
-  assert.equal(panel.source, "密钥目录")
-  assert.deepEqual(panel.rows.map(model => Object.values(model)), [
-    [ids[0], "波动", "6.24 s", "56.1 t/s", "10.0%", "90.0%", "419,984"],
-    [ids[1], "波动", "—", "—", "暂无样本", "—", "0"],
-    [ids[2], "正常", "6.49 s", "81.6 t/s", "0.0%", "100.0%", "65"],
+  assert.deepEqual(modelLines(card), [
+    "gpt-6.3-astra · 波动 · 首字 6.24 s · 速度 56.1 t/s · 全站 1h 降智率 10.0% · 正常率 90.0% · 样本 419,984",
+    "gpt-6.2-sol · 波动 · 首字 — · 速度 — · 全站 1h 降智率 暂无样本 · 正常率 — · 样本 0",
+    "gemini-4-neon-high · 正常 · 首字 6.49 s · 速度 81.6 t/s · 全站 1h 降智率 0.0% · 正常率 100.0% · 样本 65",
   ])
-  assert.doesNotMatch(JSON.stringify(card), /gemini|gpt-|模型|降智|样本量/)
-  assert.doesNotMatch(JSON.stringify(panel), /今日|累计|claude-other|线路|倍率/)
-  for (const route of data.routes) assert.ok(!JSON.stringify(panel).includes(route.key))
+  assert.equal(card.windows.length, 13)
+  assert.deepEqual(await web.usage(() => saved), card)
+  assert.equal(card.windows.length, 13)
+  assert.doesNotMatch(JSON.stringify(card), /claude-other|线路|倍率/)
+  for (const route of data.routes) assert.ok(!JSON.stringify(card).includes(route.key))
   assert.ok(card.windows.every(item => item.aside && item.used === undefined))
+})
+
+test("两个账号并行刷新时各自保留自己的模型，公开状态变化后仍可按同一名称隐藏", async () => {
+  const first = account()
+  const second = account()
+  const { routes } = fixture()
+  routes[0].name = "Gemini 4 Neon"
+  routes[1].models = [{ id: "gpt-6.2-sol" }]
+  first.pirten = { routes }
+  second.pirten = { routes: [routes[1]] }
+  let samples = 23
+  const web = webAccount({ dashboard: async ({ owner }) => ({
+    owner, quality, stats,
+    modelMetrics: publicModels([
+      { name: "gemini-4-neon-high", status: "healthy", samples },
+      { name: "gpt-6.2-sol", status: "unstable", samples },
+    ]),
+  }) })
+  const [one, two] = await Promise.all([web.usage(() => first), web.usage(() => second)])
+  assert.equal(modelLines(one).length, 2)
+  assert.match(modelLines(one)[0], /^gemini-4-neon-high .*样本 23 · 官网分组匹配$/)
+  assert.deepEqual(modelLines(two), modelLines(one).slice(1))
+  assert.doesNotMatch(modelLines(two)[0], /官网分组匹配/)
+  samples = 51
+  const refreshed = await web.usage(() => first, null, { asked: true })
+  assert.match(modelLines(refreshed)[0], /样本 51/)
+  assert.deepEqual(await web.usage(() => second), two)
+  for (const card of [one, two, refreshed]) {
+    assert.deepEqual(card.windows.filter(item => item.name !== "可用模型"), usageCard({ quality, stats }).windows)
+  }
+})
+
+test("目录拒绝或模型名含有线路密钥时，账号行隐藏相关模型", () => {
+  const { routes } = fixture()
+  const metrics = publicModels([{ name: "gpt-6.2-sol", status: "healthy" }])
+  const denied = { ...routes[0], name: "OpenAI", modelSource: "denied", models: [{ id: "gpt-6.2-sol" }] }
+  assert.deepEqual(modelRows([denied], metrics), [{ name: "可用模型", display: "目录授权被拒绝", aside: true }])
+  routes[0].models = [{ id: "gpt-" + routes[1].key }, { id: "gpt-6.2-sol" }]
+  const rows = modelRows(routes, metrics)
+  assert.equal(rows.length, 1)
+  assert.match(rows[0].display, /^gpt-6.2-sol /)
+  assert.ok(!JSON.stringify(rows).includes(routes[1].key))
 })
 
 test("官网模型数据缺失或越界时不显示虚假的零降智率", () => {
@@ -105,11 +144,10 @@ test("公开统计缺少一个模型时后续模型仍对齐，极小非零比�
   const data = fixture()
   data.routes[0].models = [{ id: "gpt-6.3-astra" }, { id: "gpt-6.2-sol" }]
   data.modelMetrics = publicModels([{ name: "gpt-6.2-sol", status: "healthy", degraded_1h: 0.0002, samples: 5_000 }])
-  const { rows } = modelRows(data.routes, data.modelMetrics)
-  assert.deepEqual(rows.map(model => Object.values(model)), [
-    ["gpt-6.3-astra", "Responses", "—", "—", "—", "—", "—"],
-    ["gpt-6.2-sol", "正常", "—", "—", "<0.1%", "—", "5,000"],
-  ])
+  const rows = modelRows(data.routes, data.modelMetrics)
+  assert.equal(rows.length, 2)
+  assert.match(rows[0].display, /gpt-6.3-astra · Responses .*降智率 — .*样本 —$/)
+  assert.match(rows[1].display, /gpt-6.2-sol · 正常 .*降智率 <0.1% .*样本 5,000$/)
 })
 
 test("未判卷、零值、缺字段和部分加载失败可以区分", () => {
@@ -117,7 +155,10 @@ test("未判卷、零值、缺字段和部分加载失败可以区分", () => {
   const missing = fields(card)
   assert.equal(missing.通过率, "统计中")
   assert.equal(missing["合格 / 已判会话"], "0 / 0")
-  assert.deepEqual(periods(card), ["今日 0 次 · — · — Token", "累计 — 次 · $0.0000 · — Token"])
+  assert.equal(missing.今日请求, "0")
+  assert.equal(missing.累计请求, "—")
+  assert.equal(missing.今日消费, "—")
+  assert.equal(missing.累计消费, "$0.0000")
   assert.equal(missing.平均响应, "—")
   assert.equal(fields(usageCard({ quality: { pass_rate_pct: 0, judged: 2 } })).通过率, "0.0%")
   assert.equal(fields(usageCard({ stats: { average_duration_ms: 0 } })).平均响应, "0 ms")
@@ -138,8 +179,8 @@ test("普通浏览器绑定的 API Key 可查询密钥用量并打开官网质�
   const saved = await auth.methods[0].authorize({ apiKey: randomUUID() })
   const result = await auth.usage(() => saved)
   assert.deepEqual(urls, ["https://free.pirten.com/v1/usage"])
-  assert.deepEqual(fields(result), { 平均响应: "—" })
-  assert.match(periods(result)[1], /^累计 8 次/)
+  assert.equal(fields(result).平均响应, "—")
+  assert.equal(fields(result).累计请求, "8")
   assert.deepEqual(await auth.action(() => saved, null, { id: "quality" }), { url: "https://free.pirten.com/quality" })
 })
 
@@ -203,7 +244,7 @@ test("旧版单线路身份保留分组和零倍率，卡片只展示账号统�
   assert.deepEqual(card.windows, usageCard(data).windows)
   assert.deepEqual(await web.action(() => saved, null, { id: "quality" }), { url: "https://free.pirten.com/quality" })
   now++
-  assert.match(periods(await web.usage(() => saved))[0], /^今日 53 次/)
+  assert.equal(fields(await web.usage(() => saved)).今日请求, "53")
   assert.equal(calls, 1)
 })
 
@@ -304,8 +345,7 @@ test("关闭身份后仅保留带时间的数字快照，实时密钥用量独�
     const display = fields(card)
     assert.equal(display.账号快照, new Date(snapshot.at).toLocaleString("zh-CN", { hour12: false }))
     for (const item of usageCard(data).windows) assert.equal(display["账号 · " + item.name], item.display)
-    assert.ok(periods(card)[0].startsWith("今日 " + n + " 次"))
-    assert.doesNotMatch(JSON.stringify(card.windows), /今日|累计/)
+    assert.equal(display["当前密钥 · 今日请求"], String(n))
     assert.deepEqual(reads[n - 1], ["https://free.pirten.com/v1/usage", "Bearer " + selected.key])
   }
 })
@@ -325,7 +365,7 @@ test("快照整组缺失时提示重新登录，保留另一组的零值和实�
     const display = fields(card)
     assert.match(display["账号 · " + missing], /未获取.*重新登录/)
     assert.equal(display["账号 · " + present], value)
-    assert.match(periods(card)[1], /^累计 8 次/)
+    assert.equal(display["当前密钥 · 累计请求"], "8")
   }
 })
 
@@ -346,7 +386,7 @@ test("快照丢弃非数值字段，损坏的快照仍可读取当前密钥用�
     saved.metadata.pirtenSnapshot = corrupt
     const card = await web.usage(() => saved)
     assert.equal(card.plan, "Pirten · 当前 API Key")
-    assert.match(periods(card)[1], /^累计 8 次/)
+    assert.equal(fields(card).累计请求, "8")
     assert.ok(!JSON.stringify(card).includes(selected.key))
   }
 })
@@ -366,11 +406,13 @@ test("v0.7 已绑定密钥继续查询网关用量，卡片按钮仅打开官网
   for (const [i, key] of keys.entries()) {
     const get = () => ({ type: "api", key, metadata: { pirtenLogin: "system-browser" } })
     const result = await auth.usage(get)
-    assert.deepEqual(fields(result), { 平均响应: "415 ms" })
-    assert.deepEqual(periods(result), ["今日 " + (i + 1) + " 次 · $0.0000 · 1,532 Token", "累计 7 次 · $0.1235 · 5,027 Token"])
+    assert.deepEqual(fields(result), {
+      "今日请求": String(i + 1), "累计请求": "7", "今日消费": "$0.0000", "累计消费": "$0.1235",
+      "今日 Token": "1,532", "累计 Token": "5,027", "平均响应": "415 ms",
+    })
     assert.deepEqual(reads[i], ["https://free.pirten.com/v1/usage", "GET", "manual", "omit", "Bearer " + key, false])
-    assert.deepEqual(result.actions.map(item => item.id), ["usage-today", "usage-total", "quality", "dashboard"])
-    for (const { id } of result.actions) {
+    assert.deepEqual(result.actions.map(item => item.id), ["quality", "dashboard"])
+    for (const id of ["quality", "dashboard", "usage-today", "usage-total", "model-status"]) {
       const path = id.startsWith("usage-") ? "usage" : id
       assert.deepEqual(await auth.action(get, null, { id }), { url: "https://free.pirten.com/" + path })
     }
@@ -399,7 +441,7 @@ test("网关用量缺失、重定向或离线时保留官网入口，避免误�
     assert.ok(!JSON.stringify(card).includes(key))
   }
   const partial = webAccount({ fetchImpl: async () => Response.json({ data: { usage: { total: { requests: 0 } } } }) })
-  assert.match(periods(await partial.usage(get))[1], /^累计 0 次/)
+  assert.equal(fields(await partial.usage(get)).累计请求, "0")
   await assert.rejects(partial.usage(get, null, { signal: AbortSignal.abort() }), { name: "AbortError" })
 })
 
@@ -424,7 +466,7 @@ test("v0.8 身份读取时校验账号，过期或账号不符仍保留线路、
     const card = await web.usage(() => saved, null, { asked })
     assert.equal(card.signIn, "kept")
     assert.equal(card.plan, original.plan)
-    assert.deepEqual(card.actions, original.actions.slice(-2))
+    assert.deepEqual(card.actions, original.actions)
     assert.equal(card.windows.length, 1)
     assert.match(fields(card).质量与用量, expected)
   }
@@ -445,7 +487,7 @@ test("旧版其他浏览器的身份由原浏览器保管，原线路仍能查�
   assert.equal(card.signIn, "kept")
   assert.equal(card.plan, "Pirten · 当前 API Key")
   assert.match(fields(card).账号统计, /Chrome/)
-  assert.match(periods(card)[0], /^今日 6 次/)
+  assert.equal(fields(card).今日请求, "6")
 })
 
 test("只缓存完整统计，手动刷新得到部分数据后下次重读，全零结果可缓存", async () => {
@@ -465,7 +507,7 @@ test("只缓存完整统计，手动刷新得到部分数据后下次重读，�
   const saved = (await web.chromeMethod.authorize()).callback()
   const read = async asked => fields(await web.usage(() => saved, null, { asked }))
   assert.match((await read(true)).会话质量, /刷新/)
-  assert.match(periods(await web.usage(() => saved))[0], /205,001 Token/)
+  assert.equal((await read())["今日 Token"], "205,001")
   assert.equal((await read()).通过率, "统计中")
   const full = await read()
   assert.equal(full.通过率, "0.0%")
@@ -490,9 +532,9 @@ test("并行读取按配置和账号合并，卡片隐藏线路标签，手动�
   assert.deepEqual(first.windows, duplicate.windows)
   assert.equal(duplicate.plan, first.plan)
   assert.doesNotMatch(JSON.stringify(duplicate), /线路|倍率|×/)
-  assert.match(periods(first)[0], /^今日 12 次/)
-  assert.match(periods(another)[0], /^今日 22 次/)
-  assert.match(periods(reused)[0], /^今日 32 次/)
+  assert.equal(fields(first).今日请求, "12")
+  assert.equal(fields(another).今日请求, "22")
+  assert.equal(fields(reused).今日请求, "32")
   for (const saved of [one, shared, two]) await read(saved)
   assert.equal(calls, 3)
   await web.usage(() => one, null, { asked: true })

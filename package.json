@@ -1,6 +1,6 @@
 {
   "name": "magpie-pirten",
-  "version": "0.14.0",
+  "version": "0.15.0",
   "description": "Pirten 开发者计划的 Magpie 供应商插件，支持单账号多线路、原生协议、质量用量与 Codex 自动会话交接。",
   "repository": {
     "type": "git",
@@ -31,10 +31,7 @@
     "routes.mjs",
     "models.mjs",
     "account.mjs",
-    "model-panel.mjs",
-    "panel/index.html",
-    "panel/models.css",
-    "panel/models.js",
+    "concurrency.mjs",
     "login.html",
     "pirten-codex.mjs",
     "app-server.mjs",
@@ -49,13 +46,9 @@
   "magpie": {
     "name": "Pirten开发者计划",
     "icon": "https://free.pirten.com/logo.svg",
-    "panels": [
-      { "slot": "provider", "title": "可用模型", "file": "panel/index.html" }
-    ],
     "summary": {
       "zh": "通过系统 Chrome 临时身份自动导入 Pirten 全部线路，管理多个账号，查看会话质量及用量，支持 Codex 自动交接。",
       "en": "Pirten GPT-6.3 Astra with temporary Chrome profiles that import every route, manage multiple accounts, show usage and quality, and support Codex handoff controls."
-    },
-    "maxConcurrency": 2
+    }
   }
 }

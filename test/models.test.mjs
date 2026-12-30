@@ -56,7 +56,10 @@ test("同一账号按请求模型选择对应密钥，Gemini 和 Anthropic 保�
     ["/v1/responses", { model: "gpt-6.3-astra", input: [] }, { "x-magpie-caller-agent": "codex" }],
     ["/v1beta/models/gemini-4-neon:streamGenerateContent?alt=sse&key=old", { contents: [] }, { "x-magpie-caller-agent": "gemini" }],
     ["/v1/messages", { model: "claude-sonnet-4", messages: [] }, { "x-magpie-caller-agent": "claude" }],
-  ]) await loaded.fetch("https://free.pirten.com" + path, { method: "POST", body: JSON.stringify(body), headers })
+  ]) {
+    const response = await loaded.fetch("https://free.pirten.com" + path, { method: "POST", body: JSON.stringify(body), headers })
+    await response.json()
+  }
   assert.equal(calls.length, 3)
   assert.equal(calls[0].headers.get("authorization"), "Bearer " + data[0].key)
   assert.equal(calls[1].headers.get("x-goog-api-key"), data[1].key)
@@ -172,19 +175,39 @@ test("公开状态只补足对应分组，保留密钥明确清单和拒绝状�
   assert.deepEqual(fresh[0].models, [{ id: "gemini-4-neon-high" }])
 })
 
-test("独立密钥手动刷新目录后只在供应商面板展示对应模型", async () => {
+test("独立密钥刷新目录后，账号行只展示此密钥的模型和公开健康数据", async () => {
   const auth = { key: randomUUID(), type: "api" }
+  const publicRequests = []
   let saved
-  const hooks = await plugin({ client: { auth: { set: async ({ body }) => { saved = body } } } }, {
-    fetch: async url => {
+  const hooks = await plugin({
+    client: { auth: { set: async ({ body }) => { saved = body } } },
+    magpie: { account: () => "pirten#single" },
+  }, {
+    fetch: async (url, options) => {
       if (String(url).endsWith("/usage")) return Response.json({ usage: { today: { requests: 0 } } })
+      if (String(url).endsWith("/contribute/model-status")) {
+        publicRequests.push(options)
+        return Response.json({ models: [
+          { name: "gpt-6.2-sol", status: "healthy", degraded_1h: 0.078, normal_1h: 0.922, samples: 7376 },
+          { name: "gemini-4-neon-high", status: "unstable" },
+        ] })
+      }
       return Response.json({ data: [{ id: "gpt-6.2-sol" }] })
     },
   })
   assert.deepEqual(Object.keys(await hooks.provider.models({}, { auth, refresh: true })), ["gpt-6.2-sol"])
   assert.deepEqual(saved.pirten.models, [{ id: "gpt-6.2-sol" }])
   const card = await hooks.auth.usage(() => saved)
-  assert.doesNotMatch(JSON.stringify(card), /可用模型|gpt-6.2-sol|降智|gemini/)
+  assert.equal(publicRequests.length, 1)
+  assert.equal(publicRequests[0].credentials, "omit")
+  assert.equal(publicRequests[0].headers, undefined)
+  assert.match(card.plan, /^Pirten · 密钥 [a-f0-9]{6}$/)
+  assert.deepEqual(card.windows.filter(item => item.name === "可用模型"), [{
+    name: "可用模型", aside: true,
+    display: "gpt-6.2-sol · 正常 · 首字 — · 速度 — · 全站 1h 降智率 7.8% · 正常率 92.2% · 样本 7,376",
+  }])
+  assert.equal(card.windows.find(item => item.name === "今日请求").display, "0")
+  assert.doesNotMatch(JSON.stringify(card), /gemini|pirten#single/)
   assert.ok(!JSON.stringify(card).includes(auth.key))
 })
 

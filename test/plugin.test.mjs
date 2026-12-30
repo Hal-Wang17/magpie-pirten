@@ -34,7 +34,7 @@ async function fixture(handler, options = {}, context = {}) {
   return { calls, auth, fetch: client.fetch, send: () => client.fetch(api, { method: "POST", body }) }
 }
 
-test("Magpie 注册单模型、默认并发与登录选项", async () => {
+test("Magpie 注册单模型和登录选项，并发由插件按账号管理", async () => {
   assert.equal(plugin, PirtenPlugin)
   const hooks = await plugin()
   const config = { provider: { pirten: { custom: 1 }, other: {} } }
@@ -52,7 +52,7 @@ test("Magpie 注册单模型、默认并发与登录选项", async () => {
   assert.equal(hooks.provider.id, "pirten")
   assert.equal(hooks.provider.localModels, true)
   assert.equal(hooks.auth.provider, "pirten")
-  assert.equal(hooks.auth.maxConcurrency, 2)
+  assert.equal(hooks.auth.maxConcurrency, undefined)
   assert.deepEqual(hooks.auth.options.map(o => [o.key, o.default, o.placement]), [
     ["auto_handoff", true, "top"], ["auto_continue", false, "top"],
   ])
@@ -96,14 +96,16 @@ test("交接指令按 user 角色直达 Responses，保留 Codex 钩子来源、
     ]
     const request = { model, input: history, context_management: [{ type: "compaction" }] }
     const data = JSON.stringify(request)
-    await fetch(new Request(api, { method: "POST", body: data }))
+    const textReply = await fetch(new Request(api, { method: "POST", body: data }))
+    await textReply.json()
     const actual = calls.at(-1).data
     const expected = structuredClone(history)
     expected[0].role = "user"
     expected[3].role = "user"
     assert.deepEqual(actual, { model, input: expected })
     const bytes = new TextEncoder().encode(JSON.stringify(actual))
-    await fetch(api, { method: "POST", body: bytes })
+    const byteReply = await fetch(api, { method: "POST", body: bytes })
+    await byteReply.json()
     assert.deepEqual(calls.at(-1).data, actual)
   }
 })
@@ -271,7 +273,8 @@ test("Request、URL 和字节请求逐次取密钥并保留原始请求", async 
   const { calls, auth, fetch } = await fixture(n => n === 1 ? reject({ limit: 10 }) : ok())
   const headers = { authorization: "stale", cookie: "remove", "x-api-key": "remove", "user-agent": "Magpie", "content-length": "9" }
   const request = new Request(api, { body, headers, method: "POST" })
-  await fetch(request)
+  const rejected = await fetch(request)
+  await rejected.json()
   assert.equal(calls.length, 1)
   assert.equal(calls[0].target, request)
   assert.equal(request.bodyUsed, false)
@@ -288,7 +291,8 @@ test("Request、URL 和字节请求逐次取密钥并保留原始请求", async 
   assert.equal(calls[1].headers.get("content-type"), "application/json")
   assert.equal(calls[1].headers.get("authorization"), "Bearer other-key")
   auth.key = "test-key"
-  await fetch(api, { body: JSON.stringify({ input, model: "other" }) })
+  const reply = await fetch(api, { body: JSON.stringify({ input, model: "other" }) })
+  await reply.json()
   assert.deepEqual(calls[2].data.input, input)
   await fetch("responses?x=1", { body })
   assert.equal(calls[3].raw, body)
