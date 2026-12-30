@@ -52,7 +52,7 @@ test("Magpie 注册单模型和登录选项，并发由插件按账号管理", a
   assert.equal(hooks.provider.id, "pirten")
   assert.equal(hooks.provider.localModels, true)
   assert.equal(hooks.auth.provider, "pirten")
-  assert.equal(hooks.auth.maxConcurrency, undefined)
+  assert.equal(hooks.auth.maxConcurrency, 2)
   assert.deepEqual(hooks.auth.options.map(o => [o.key, o.default, o.placement]), [
     ["auto_handoff", true, "top"], ["auto_continue", false, "top"],
   ])

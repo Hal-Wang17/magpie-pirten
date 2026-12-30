@@ -1,6 +1,7 @@
 import { isDesktopMessage } from "./plugins/pirten-handoff/messages.mjs"
 import { webAccount } from "./account.mjs"
-import { accountQueues, storedLimit } from "./concurrency.mjs"
+import { accountQueues, DEFAULT_CONCURRENCY, storedLimit } from "./concurrency.mjs"
+import { syncGatewayLimit } from "./gateway-limits.mjs"
 import { checkClient, discoverModels, matchStatusModels, nativeCatalog, routingStamp, savedRoutes, selectedRoute } from "./models.mjs"
 
 export const PROVIDER = "pirten"
@@ -130,9 +131,15 @@ export const PirtenPlugin = async (input = {}, options = {}) => {
           current.metadata?.pirtenProfile !== auth.metadata?.pirtenProfile) return
       if (fields.concurrency) {
         const previous = storedLimit(current)
-        if (previous?.limit === fields.concurrency.limit || previous?.at >= fields.concurrency.at) return
+        if (previous?.at > fields.concurrency.at) return
+        const limit = fields.concurrency.limit
+        const native = await syncGatewayLimit(current, limit, options.accountLimit).catch(() => undefined)
+        if (native !== undefined && native !== (current.pirten?.gatewayLimit ?? null)) {
+          fields.gatewayLimit = native
+        } else if (previous?.limit === limit) return
       }
       const pirten = { ...current.pirten, version: 1, ...fields }
+      if (pirten.gatewayLimit === null) delete pirten.gatewayLimit
       await client.set({ path, body: { ...current, pirten } })
     }
     if (typeof client.lock === "function") await client.lock({ path }, write)
@@ -140,14 +147,17 @@ export const PirtenPlugin = async (input = {}, options = {}) => {
     if (!locked && !fields.concurrency) await write(auth)
   }
 
-  async function onQuality(auth, quality) {
-    const concurrency = queues.observe(auth, quality)
-    if (!concurrency || storedLimit(auth)?.limit === concurrency.limit) return
+  async function saveLimit(auth, concurrency) {
+    if (!concurrency) return
     try {
       await saveAccount(auth, { concurrency })
     } catch {
       // Keep the live limit and statistics even if Magpie can't persist them.
     }
+  }
+
+  async function onQuality(auth, quality) {
+    await saveLimit(auth, queues.observe(auth, quality))
   }
 
   async function singleKeyModels(auth, signal, refresh) {
@@ -164,7 +174,10 @@ export const PirtenPlugin = async (input = {}, options = {}) => {
   }
 
   async function models(_provider, { auth, signal, local, refresh } = {}) {
-    if (auth?.metadata?.pirtenOwner && keyOf(auth)) queues.queueFor(auth)
+    if (auth?.metadata?.pirtenOwner && keyOf(auth)) {
+      queues.queueFor(auth)
+      if (!local && (refresh || !auth.pirten?.gatewayLimit)) await saveLimit(auth, storedLimit(auth))
+    }
     const routes = savedRoutes(auth)
     if (!routes.length) return singleKeyModels(auth, signal, refresh && !local)
     const stamp = routingStamp(routes)
@@ -295,6 +308,7 @@ export const PirtenPlugin = async (input = {}, options = {}) => {
     },
     auth: {
       provider: PROVIDER,
+      maxConcurrency: DEFAULT_CONCURRENCY,
       same: web.same,
       usage: web.usage,
       action: web.action,

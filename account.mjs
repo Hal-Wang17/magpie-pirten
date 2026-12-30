@@ -265,10 +265,14 @@ export function webAccount({
       pirtenSnapshot: snapshot(result), ...(keep ? { pirtenProfile: result.profile } : {}),
     }
     if (keep) remember(JSON.stringify([result.profile, result.owner]), result)
+    const pirten = { version: 1, routes: verified }
+    if (account?.metadata?.pirtenOwner === result.owner && account.pirten?.gatewayLimit) {
+      pirten.gatewayLimit = account.pirten.gatewayLimit
+    }
     return [{
       type: "success", access: primary.key, refresh: "",
       accountId: "Pirten · 网页账号 " + result.owner.slice(0, 12), metadata,
-      pirten: { version: 1, routes: verified },
+      pirten,
     }]
   }
 

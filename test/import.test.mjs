@@ -231,6 +231,10 @@ test("Chrome 登录回调把全部线路保存在同一个官网账号中", asyn
   assert.ok(!JSON.stringify(first.metadata).includes("key-aaaa"))
   assert.ok(!JSON.stringify(first.metadata).includes(routes[1].key))
   assert.equal(web.same(first, { metadata: { pirtenOwner: data.owner, pirtenRoute: routes[1].id } }), true)
+  first.pirten.gatewayLimit = 3
+  const login = await web.chromeMethod.authorize({}, { account: first })
+  const renewed = await login.callback()
+  assert.equal(renewed.pirten.gatewayLimit, 3)
 })
 
 test("从旧版额外线路重登后合并账号，保留全部线路并按 owner 去重", async () => {

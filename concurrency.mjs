@@ -2,6 +2,8 @@ import { createHash } from "node:crypto"
 import { finished } from "node:stream/promises"
 import { savedRoutes } from "./models.mjs"
 
+export const DEFAULT_CONCURRENCY = 2
+
 const validCount = n => Number.isSafeInteger(n) && n >= 0
 
 function allowed(quality) {
@@ -27,7 +29,7 @@ export function storedLimit(auth) {
 }
 
 class AccountQueue {
-  limit = 2
+  limit = DEFAULT_CONCURRENCY
   updated = -1
   active = 0
   waiting = new Set()
