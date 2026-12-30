@@ -3,6 +3,7 @@ import { WebError } from "./routes.mjs"
 import { readDashboardPage } from "./browser.mjs"
 import { startChromeImport, startChromeLogin } from "./chrome-login.mjs"
 import { listedModels, modelRoutes, publicModels, savedRoutes } from "./models.mjs"
+import { MODEL_ROW } from "./overview.mjs"
 
 const site = "https://free.pirten.com"
 const dashboardActions = [
@@ -68,8 +69,6 @@ export function modelRows(routes, metrics = []) {
     if (routes.some(route => route.key && id.includes(route.key))) continue
     models.set(id, entry)
   }
-  // Magpie groups Overview visibility by window name. Keep it stable across
-  // accounts and refreshes while each model has its own native text item.
   const rows = []
   for (const [id, entry] of models) {
     const data = metrics.find(item => item.id === id)
@@ -81,7 +80,7 @@ export function modelRows(routes, metrics = []) {
       "全站 1h 降智率 " + degraded, "正常率 " + hourRate(data?.normal_1h, data?.samples),
       "样本 " + count(data?.samples),
     ]
-    rows.push(row("可用模型", details.join(" · ")))
+    rows.push(row(MODEL_ROW, details.join(" · ")))
   }
   return rows
 }
@@ -186,7 +185,7 @@ function snapshotCard(card, metadata) {
 export function webAccount({
   fetchImpl = globalThis.fetch, apiOrigin = site, dashboard = readDashboardPage,
   chromeOpen = startChromeLogin, chromeImport, discover = async routes => routes,
-  accountSlot, onQuality,
+  accountSlot, onQuality, showModels = () => true,
 } = {}) {
   const readings = new Map()
   const pending = new Map()
@@ -359,7 +358,7 @@ export function webAccount({
         card.plan = "Pirten · 密钥 " + createHash("sha256").update(slot).digest("hex").slice(0, 6)
       }
       const result = metadata.pirtenLogin === "chrome-temporary" ? snapshotCard(card, metadata) : card
-      if (apiOrigin !== site || needsChrome || !auth.pirten) return result
+      if (apiOrigin !== site || needsChrome || !auth.pirten || !showModels(result.windows)) return result
       const routes = savedRoutes(auth)
       if (!routes.length) {
         const { models, modelSource } = auth.pirten
@@ -378,7 +377,7 @@ export function webAccount({
         windows = [...card.windows, row("登录时快照", new Date(saved.at).toLocaleString("zh-CN", { hour12: false })), ...snapshot.windows]
       }
     }
-    const models = modelRows(savedRoutes(auth), metrics)
+    const models = showModels(windows) ? modelRows(savedRoutes(auth), metrics) : []
     return { ...card, plan: "Pirten · 账号统计", windows: [...windows, ...models] }
   }
 

@@ -1,5 +1,8 @@
 import assert from "node:assert/strict"
 import { randomUUID } from "node:crypto"
+import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises"
+import { tmpdir } from "node:os"
+import { join } from "node:path"
 import test from "node:test"
 import plugin from "../index.mjs"
 import { checkClient, discoverModels, modelRoutes, nativeCatalog, protocolOf } from "../models.mjs"
@@ -224,13 +227,20 @@ test("网页和独立密钥目录为空或查询失败时清除缓存，下次�
   }
 })
 
-test("独立密钥刷新目录后，账号行只展示此密钥的模型和公开健康数据", async () => {
+async function magpieHost(t) {
+  const directory = await mkdtemp(join(tmpdir(), "pirten-overview-"))
+  t.after(() => rm(directory, { recursive: true, force: true }))
+  return { directory, project: { id: "magpie" }, magpie: { account: () => "pirten#single" } }
+}
+
+test("独立密钥刷新目录后，模型仅显示在供应商账号中，首次加载自动隐藏概览模型行", async t => {
+  const host = await magpieHost(t)
   const auth = { key: randomUUID(), type: "api" }
   const publicRequests = []
   let saved
   const hooks = await plugin({
     client: { auth: { set: async ({ body }) => { saved = body } } },
-    magpie: { account: () => "pirten#single" },
+    ...host,
   }, {
     fetch: async (url, options) => {
       if (String(url).endsWith("/usage")) return Response.json({ usage: { today: { requests: 0 } } })
@@ -249,6 +259,8 @@ test("独立密钥刷新目录后，账号行只展示此密钥的模型和公�
   assert.equal(catalog["gpt-6.2-sol"].limit.context, 250_000)
   assert.deepEqual(saved.pirten.models, [{ id: "gpt-6.2-sol" }])
   const card = await hooks.auth.usage(() => saved)
+  const { usageWindowsHidden } = JSON.parse(await readFile(join(host.directory, "settings.json"), "utf8"))
+  assert.deepEqual(usageWindowsHidden, ["pirten|可用模型"])
   assert.equal(publicRequests.length, 1)
   assert.equal(publicRequests[0].credentials, "omit")
   assert.equal(publicRequests[0].headers, undefined)
@@ -260,6 +272,57 @@ test("独立密钥刷新目录后，账号行只展示此密钥的模型和公�
   assert.equal(card.windows.find(item => item.name === "今日请求").display, "0")
   assert.doesNotMatch(JSON.stringify(card), /gemini|pirten#single/)
   assert.ok(!JSON.stringify(card).includes(auth.key))
+})
+
+test("升级后多个 Magpie 实例只增加一次 Pirten 模型隐藏项，保留其他设置和账号统计", async t => {
+  const host = await magpieHost(t)
+  const file = join(host.directory, "settings.json")
+  const other = '"custom": {"id": 9007199254740993, "label": "可用模型"}'
+  await writeFile(file, '\uFEFF{' + other + ', "usageWindowsHidden": ["other|可用模型","pirten|今日消费"]}')
+  const options = { dashboard: async ({ owner }) => ({ owner, quality: { passed: 1 }, stats: { today_requests: 2 } }) }
+  const instances = await Promise.all([plugin(host, options), plugin(host, options)])
+  const settings = await readFile(file, "utf8")
+  assert.ok(settings.startsWith("\uFEFF{" + other))
+  const { usageWindowsHidden } = JSON.parse(settings.slice(1))
+  assert.deepEqual(usageWindowsHidden, ["pirten|可用模型", "other|可用模型", "pirten|今日消费"])
+  const saved = { access: randomUUID(), metadata: { pirtenOwner: randomUUID(), pirtenProfile: randomUUID() },
+    pirten: { routes: routes() } }
+  for (const hooks of instances) {
+    const card = await hooks.auth.usage(() => saved)
+    assert.equal(card.windows.filter(w => w.name === "可用模型").length, 3)
+    const overview = card.windows.filter(w => !usageWindowsHidden.includes("pirten|" + w.name))
+    assert.equal(overview.length, 9)
+    assert.ok(overview.some(w => w.name === "今日请求" && w.display === "2"))
+    assert.doesNotMatch(JSON.stringify(overview), /可用模型|gpt-|gemini-|claude-|降智率/)
+  }
+  await plugin(host)
+  assert.equal(await readFile(file, "utf8"), settings)
+})
+
+test("隐藏设置无法安全应用或会导致整张卡为空时，只返回统计，保留原文件", async t => {
+  const host = await magpieHost(t)
+  const path = join(host.directory, "settings.json")
+  const saved = { key: randomUUID(), pirten: { models: [{ id: "gpt-6.3-astra" }] } }
+  for (const content of ['{"incomplete":', '{"usageWindowsHidden":123}', '{"usageWindowsHidden":["pirten|可用模型","pirten|用量"]}']) {
+    await writeFile(path, content)
+    const hooks = await plugin(host, { fetch: async () => new Response("", { status: 503 }) })
+    const card = await hooks.auth.usage(() => saved)
+    assert.deepEqual(card.windows.map(w => w.name), ["用量"])
+    assert.equal(await readFile(path, "utf8"), content)
+  }
+})
+
+test("普通工作目录不会写入偏好，已有 Magpie 设置只添加概览隐藏项", async t => {
+  const host = await magpieHost(t)
+  const path = join(host.directory, "settings.json")
+  const source = '{"lang":"zh","pluginOptions":{"pirten":{"auto_handoff":false}}}'
+  await writeFile(path, source)
+  await plugin({ ...host, project: { id: "other" } })
+  assert.equal(await readFile(path, "utf8"), source)
+  await plugin(host)
+  assert.deepEqual(JSON.parse(await readFile(path, "utf8")), {
+    ...JSON.parse(source), usageWindowsHidden: ["pirten|可用模型"],
+  })
 })
 
 test("密钥和网页账号被明确拒绝后移除以前的模型，重新授权可以恢复", async () => {
