@@ -82,16 +82,82 @@ test("保留用户手动设置的独立值和用户在同步后修改的限制",
   assert.deepEqual(writes, [])
 })
 
+test("切换跟随上游并发后重新核对相同读数，修复独立 2，降额后再保护手动设置", async () => {
+  let current = website(8)
+  const { command, limits, writes } = gateway()
+  const id = current.accountId
+  limits.set(id, 2)
+  let enabled = false
+  let limit = 8
+  const magpie = { options: provider => ({ follow_upstream_concurrency: provider === "pirten" && enabled }) }
+  const client = { auth: {
+    lock: async (_, write) => write(structuredClone(current)),
+    set: async ({ body }) => { current = body },
+  } }
+  const hooks = await plugin({ magpie, client }, {
+    accountLimit: command,
+    dashboard: async ({ owner }) => ({ owner, quality: { concurrency: limit, concurrency_max: 32 } }),
+  })
+  const refresh = () => hooks.auth.usage(() => current, null, { asked: true })
+  await refresh()
+  assert.equal(limits.get(id), 2)
+  enabled = true
+  await refresh()
+  assert.equal(limits.get(id), 8)
+  assert.equal(current.pirten.gatewayLimit, 8)
+  await refresh()
+  limits.set(id, 0)
+  limit = 3
+  await refresh()
+  assert.equal(limits.get(id), 3)
+  limit = 2
+  await refresh()
+  assert.equal(limits.has(id), false)
+  enabled = false
+  limits.set(id, 1)
+  limit = 8
+  await refresh()
+  assert.equal(limits.get(id), 1)
+  assert.equal(current.pirten.concurrency.limit, 8)
+  assert.deepEqual(writes, [[id, 8], [id, 3], [id, "default"]])
+})
+
+test("跟随上游按账号同步已有额度，可超过提供商默认值，保留同值手动设置的归属", async () => {
+  const a = website(8)
+  const b = website(4)
+  const { command, limits, writes } = gateway(1)
+  limits.set(b.accountId, 4)
+  b.pirten.gatewayLimit = 3
+  const magpie = { option: (provider, key) => provider === "pirten" && key === "follow_upstream_concurrency" }
+  for (const auth of [a, b]) {
+    const client = { auth: {
+      lock: async (_, write) => write(auth),
+      set: async ({ body }) => { auth.pirten = body.pirten },
+    } }
+    const hooks = await plugin({ client, magpie }, { accountLimit: command, fetch: () => Response.json({ data: [] }) })
+    await hooks.provider.models(null, { auth, local: true })
+    assert.equal(limits.has(auth.accountId), auth === b)
+    await hooks.provider.models(null, { auth, refresh: true })
+  }
+  assert.equal(a.pirten.gatewayLimit, 8)
+  assert.equal(b.pirten.gatewayLimit, undefined)
+  assert.equal(await syncGatewayLimit(b, 8, command), null)
+  assert.equal(limits.get(b.accountId), 4)
+  assert.deepEqual(writes, [[a.accountId, 8]])
+})
+
 test("官网 0、非法额度、单密钥和账号标识不匹配时跳过命令", async () => {
   const a = website()
   let calls = 0
   const command = async () => { calls++; return { limit: 2, own: false } }
-  for (const limit of [undefined, null, 0, -1, 1.2, 1001, "3"]) {
-    await syncGatewayLimit(a, limit, command)
+  for (const follow of [false, true]) {
+    for (const limit of [undefined, null, 0, -1, 1.2, 1001, "3"]) {
+      await syncGatewayLimit(a, limit, command, follow)
+    }
+    await syncGatewayLimit({ key: randomUUID() }, 3, command, follow)
+    await syncGatewayLimit({ ...a, accountId: website().accountId }, 1, command, follow)
+    await syncGatewayLimit({ ...a, accountId: a.access }, 1, command, follow)
   }
-  await syncGatewayLimit({ key: randomUUID() }, 3, command)
-  await syncGatewayLimit({ ...a, accountId: website().accountId }, 1, command)
-  await syncGatewayLimit({ ...a, accountId: a.access }, 1, command)
   assert.equal(calls, 0)
 })
 

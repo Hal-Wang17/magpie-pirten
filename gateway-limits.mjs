@@ -26,13 +26,16 @@ async function accountLimit(account, value) {
   return parseAccountLimit(stdout)
 }
 
-// Only manage an individual override if it still matches our last write.
+// By default only manage an override that matches our last write.
+// Following upstream can replace other limits, but a matching manual
+// value is still the user's when they turn the option off.
 // null drops that ownership marker, undefined leaves it untouched.
-async function reconcile(command, account, previous, limit) {
+async function reconcile(command, account, previous, limit, followUpstream) {
   let state = await command(account)
   if (state.own) {
-    if (state.limit !== previous) return null
-    if (state.limit === limit) return previous
+    const managed = state.limit === previous
+    if (!managed && !followUpstream) return null
+    if (state.limit === limit) return managed ? previous : null
     if (limit === DEFAULT_CONCURRENCY) {
       state = await command(account, "default")
       if (state.own) return
@@ -40,7 +43,7 @@ async function reconcile(command, account, previous, limit) {
   }
   if (!state.own && state.limit > 0) {
     if (state.limit === limit) return null
-    if (state.limit !== DEFAULT_CONCURRENCY && state.limit < limit) return null
+    if (!followUpstream && state.limit !== DEFAULT_CONCURRENCY && state.limit < limit) return null
   }
   const saved = await command(account, limit)
   if (saved.own && saved.limit === limit) return limit
@@ -48,14 +51,14 @@ async function reconcile(command, account, previous, limit) {
 
 // The gateway chooses an account before it invokes fetch. Register positive
 // limits at refresh time. Magpie interprets a native zero as unlimited.
-export async function syncGatewayLimit(auth, limit, command = accountLimit) {
+export async function syncGatewayLimit(auth, limit, command = accountLimit, followUpstream = false) {
   const { accountId, pirten, metadata } = auth
   if (!Number.isSafeInteger(limit) || limit < 1 || limit > 1000) return
   const owner = metadata?.pirtenOwner
   if (typeof owner !== "string" || !/^[a-f0-9]{12,64}$/.test(owner)) return
   const id = owner.slice(0, 12)
   if (accountId !== "Pirten · 网页账号 " + id && accountId !== "Pirten · 账号 " + id) return
-  const update = () => reconcile(command, accountId, pirten?.gatewayLimit, limit)
+  const update = () => reconcile(command, accountId, pirten?.gatewayLimit, limit, followUpstream)
   if (command !== accountLimit) return update()
   if (!isAbsolute(process.env.MAGPIE_EXE ?? "") || process.env.MAGPIE_PIRTEN_SYNC) return
   // Magpie saves all account limits in a single provider record. Serialize

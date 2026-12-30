@@ -100,6 +100,10 @@ export const PirtenPlugin = async (input = {}, options = {}) => {
   const discovered = new Map()
   const queues = accountQueues()
 
+  function option(key) {
+    return options[key] ?? input.magpie?.options?.(PROVIDER)?.[key] ?? input.magpie?.option?.(PROVIDER, key)
+  }
+
   // Magpie can refresh the catalog and account statistics in different hosts.
   // Merge our own fields into the current record under its account lock.
   async function saveAccount(auth, fields) {
@@ -116,7 +120,8 @@ export const PirtenPlugin = async (input = {}, options = {}) => {
         const previous = storedLimit(current)
         if (previous?.at > fields.concurrency.at) return
         const limit = fields.concurrency.limit
-        const native = await syncGatewayLimit(current, limit, options.accountLimit).catch(() => undefined)
+        const followUpstream = option("follow_upstream_concurrency") === true
+        const native = await syncGatewayLimit(current, limit, options.accountLimit, followUpstream).catch(() => undefined)
         if (native !== undefined && native !== (current.pirten?.gatewayLimit ?? null)) {
           fields.gatewayLimit = native
         } else if (previous?.limit === limit) return
@@ -183,9 +188,7 @@ export const PirtenPlugin = async (input = {}, options = {}) => {
   })
 
   function handoffEnabled() {
-    const setting = options.auto_handoff ?? input.magpie?.options?.(PROVIDER)?.auto_handoff
-      ?? input.magpie?.option?.(PROVIDER, "auto_handoff")
-    return setting !== false
+    return option("auto_handoff") !== false
   }
 
   // Magpie routes all account cards to the same user-level Codex hooks.
@@ -301,6 +304,10 @@ export const PirtenPlugin = async (input = {}, options = {}) => {
       usage,
       action,
       options: [
+        {
+          key: "follow_upstream_concurrency", label: "跟随上游并发", default: false, placement: "top",
+          description: "开启后，刷新账号统计会按各网页账号的官网额度设置并发，覆盖手动限额和「不设上限」，也可高于提供商默认值。关闭后按原规则保护手动设置。",
+        },
         {
           key: "auto_handoff", label: "Codex 自动交接", default: true, placement: "top",
           description: "首次使用请在「用量 → 概览」展开 Pirten 账号，点击「安装 Codex 交接」，在 Codex /hooks 信任后点击「检查 Codex 交接」。80 次成功生成或最近输入 200K tokens 时触发。",

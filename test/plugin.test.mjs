@@ -53,8 +53,10 @@ test("Magpie 注册登录选项，未读取账号目录前没有默认模型", a
   assert.equal(hooks.auth.provider, "pirten")
   assert.equal(hooks.auth.maxConcurrency, 2)
   assert.deepEqual(hooks.auth.options.map(o => [o.key, o.default, o.placement]), [
+    ["follow_upstream_concurrency", false, "top"],
     ["auto_handoff", true, "top"], ["auto_continue", false, "top"],
   ])
+  assert.equal(hooks.auth.options[0].label, "跟随上游并发")
   assert.deepEqual(await hooks.auth.loader(async () => undefined), {})
   const [method] = hooks.auth.methods
   assert.equal(method.type, "api")
