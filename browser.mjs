@@ -26,8 +26,23 @@ const signedOut = "读取页面暂未取得 Pirten 登录状态，请保留登�
 // automated browser.
 const consolePage = "/favicon.ico"
 
-export class RetryableReadError extends WebError {}
+export class RetryableReadError extends WebError {
+  constructor(message, retryAfterMs = 0) {
+    super(message)
+    this.retryAfterMs = Number.isFinite(retryAfterMs) ? Math.min(2_147_483_647, Math.max(0, retryAfterMs)) : 0
+  }
+}
+
 export class SignInPendingError extends RetryableReadError {}
+
+function readFailure(message, retryAfterMs, ...statuses) {
+  if (statuses.includes(429)) return new RetryableReadError("HTTP 429，访问频率过高，请稍后重试", retryAfterMs)
+  if (statuses.every(status => status >= 400 && status < 500 && status !== 408)) {
+    if (statuses.includes(403)) return new WebError("HTTP 403，官网要求重新验证访问权限，请在 Chrome 中重新登录")
+    return new WebError(message)
+  }
+  return new RetryableReadError(message, retryAfterMs)
+}
 
 function authFailure(auth) {
   if (!auth || typeof auth !== "object") return "HTTP 401，" + expired
@@ -334,6 +349,7 @@ export function bundleExpression(origin, { keys = true, refresh = true } = {}) {
       }
       return refreshPromise;
     }
+    let retryAfterMs = 0;
     async function request(path, params) {
       const url = new URL(path, config.origin);
       if (params) for (const [name, value] of Object.entries(params)) url.searchParams.set(name, String(value));
@@ -364,12 +380,19 @@ export function bundleExpression(origin, { keys = true, refresh = true } = {}) {
           }
         }
       }
+      if (response.status === 429 || response.status === 503) {
+        const hint = response.headers?.get("Retry-After")?.trim();
+        if (hint) {
+          const ms = /^[0-9]+$/.test(hint) ? Number(hint) * 1000 : Date.parse(hint) - Date.now();
+          if (Number.isFinite(ms)) retryAfterMs = Math.max(retryAfterMs, ms);
+        }
+      }
       let body = null;
       try { body = await response.json(); } catch {}
       return { status: response.status, body };
     }
     const me = await request(config.paths.owner);
-    if (me.status !== 200) return { ownerStatus: me.status, auth };
+    if (me.status !== 200) return { ownerStatus: me.status, auth, retryAfterMs };
     // This feed is site-wide. Keep account authorization out of the request
     // and let the dashboard finish even if the optional metrics are offline.
     async function modelStatus() {
@@ -421,7 +444,7 @@ export function bundleExpression(origin, { keys = true, refresh = true } = {}) {
       stats: stats.body, statsStatus: stats.status,
       groups: groups.body, groupsStatus: groups.status,
       modelMetrics,
-      keys: items, keysStatus, keysTotal: total,
+      keys: items, keysStatus, keysTotal: total, retryAfterMs,
     };
   })()`
 }
@@ -510,9 +533,7 @@ export async function readAccountBundle({
     if (value.ownerStatus != null && value.ownerStatus !== 200) {
       if (pipe.live && value.ownerStatus === 401) throw new SignInPendingError("官网账号核验尚未完成，请等待仪表盘加载")
       if (value.ownerStatus === 401) throw new RetryableReadError(authFailure(value.auth))
-      if (value.ownerStatus === 403) throw new RetryableReadError("HTTP 403，官网要求重新验证访问权限，请在 Chrome 中重新登录")
-      if (value.ownerStatus === 429) throw new RetryableReadError("HTTP 429，访问频率过高，请稍后重试")
-      throw new RetryableReadError("未能核对官网账号，请确认仪表盘和使用记录可以打开")
+      throw readFailure("未能核对官网账号，请确认仪表盘和使用记录可以打开", value.retryAfterMs, value.ownerStatus)
     }
     const result = {
       owner: selectedData("owner", value.owner),
@@ -523,10 +544,12 @@ export async function readAccountBundle({
     }
     if (!result.owner) throw new RetryableReadError("未能核对官网账号，请确认仪表盘和使用记录可以打开")
     if (owner && owner !== result.owner) throw new WebError("控制台账号不一致，请使用原账号重新登录")
-    if (!result.quality && !result.stats) throw new RetryableReadError("控制台暂时未返回统计，请稍后刷新")
+    if (!result.quality && !result.stats) {
+      throw readFailure("控制台暂时未返回统计，请稍后刷新", value.retryAfterMs, value.qualityStatus, value.statsStatus)
+    }
     if (keys) {
       if (value.keysStatus !== 200 || !Array.isArray(value.keys)) {
-        throw new RetryableReadError("未能读取全部线路，请确认 API 密钥页可以打开后重试")
+        throw readFailure("未能读取全部线路，请确认 API 密钥页可以打开后重试", value.retryAfterMs, value.keysStatus)
       }
       result.keys = selectedKeyItems(value.keys)
     }

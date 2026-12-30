@@ -1,7 +1,7 @@
 import { createHash } from "node:crypto"
 import { WebError } from "./routes.mjs"
 import { readDashboardPage } from "./browser.mjs"
-import { startChromeImport, startChromeLogin } from "./chrome-login.mjs"
+import { startChromeImport } from "./chrome-login.mjs"
 import { listedModels, modelRoutes, publicModels, savedRoutes } from "./models.mjs"
 import { MODEL_ROW } from "./overview.mjs"
 
@@ -182,7 +182,7 @@ function snapshotCard(card, metadata) {
 
 export function webAccount({
   fetchImpl = globalThis.fetch, apiOrigin = site, dashboard = readDashboardPage,
-  chromeOpen = startChromeLogin, chromeImport, discover = async routes => routes,
+  chromeOpen, chromeImport, discover = async routes => routes,
   accountSlot, onQuality, showModels = () => true,
 } = {}) {
   const readings = new Map()
@@ -286,11 +286,11 @@ export function webAccount({
     async authorize(_values, { signal, account } = {}) {
       try {
         signal?.throwIfAborted()
-        const capture = chromeImport ?? (chromeOpen !== startChromeLogin ? chromeOpen : startChromeImport)
+        const capture = chromeImport ?? chromeOpen ?? startChromeImport
         const outcome = await capture({
           signal, account,
-          connect: (result, routes, keep) => Array.isArray(routes)
-            ? connectMany(account, result, routes, keep, signal)
+          connect: (result, routes, keep, readSignal = signal) => Array.isArray(routes)
+            ? connectMany(account, result, routes, keep, readSignal)
             : connect(account, result, routes, keep),
         })
         if (typeof outcome?.callback !== "function") return await finish(outcome)

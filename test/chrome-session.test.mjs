@@ -64,7 +64,7 @@ function fixture({ endpoint, packetError, startupError, socketError } = {}) {
 
 test("原生 Chrome 使用非零本机 CDP 端口，同一会话正常关闭", async () => {
   const mock = fixture()
-  const session = await openChromeSession("http://127.0.0.1:31556/connection", mock.options)
+  const session = await openChromeSession("https://free.pirten.com/dashboard", mock.options)
   assert.equal(session.reader.live, true)
   assert.equal(session.pid, mock.child.pid)
   assert.equal(mock.starts.length, 1)
@@ -72,7 +72,7 @@ test("原生 Chrome 使用非零本机 CDP 端口，同一会话正常关闭", a
   assert.ok(args.includes("--remote-debugging-address=127.0.0.1"))
   assert.ok(args.includes("--remote-debugging-port=31555"))
   assert.ok(args.includes("--user-data-dir=" + mock.options.directory))
-  assert.ok(args.includes("--new-window"))
+  assert.deepEqual(args.slice(-2), ["--new-window", "https://free.pirten.com/dashboard"])
   assert.ok(!args.some(arg => /headless|automation|debugging-pipe|stealth/.test(arg)))
   assert.equal(settings.shell, false)
   assert.equal(settings.windowsHide, false)

@@ -5,7 +5,7 @@ import { tmpdir } from "node:os"
 import { join } from "node:path"
 import { after, before, test } from "node:test"
 import { runInNewContext } from "node:vm"
-import { bundleExpression, readAccountBundle, readDashboard, SignInPendingError } from "../browser.mjs"
+import { bundleExpression, readAccountBundle, readDashboard, RetryableReadError, SignInPendingError } from "../browser.mjs"
 import { createIdentity, existingIdentity } from "../chrome-identity.mjs"
 
 const site = "https://free.pirten.com"
@@ -327,6 +327,50 @@ test("现有官网页面缺少令牌、核验 401 或导航切换时继续等待
     return true
   })
   assert.equal(mock.commands.at(-1).method, "Target.detachFromTarget")
+})
+
+test("官网限流只传递等待时长，支持秒数和 HTTP 日期", async () => {
+  const now = Date.UTC(2026, 0, 1)
+  const cases = [
+    [me, 429, "12", 12_000],
+    ["/api/v1/keys", 503, new Date(now + 25_000).toUTCString(), 25_000],
+    ["/api/v1/keys", 429, "invalid", 0],
+  ]
+  for (const [path, status, hint, expected] of cases) {
+    const value = await runInNewContext(bundleExpression(site, { refresh: false }), {
+      URL, AbortSignal,
+      Date: class extends Date { static now() { return now } },
+      window: { localStorage: { getItem: () => "fixture" } },
+      async fetch(url) {
+        const route = new URL(url).pathname
+        if (route === path) return new Response("private failure", { status, headers: { "Retry-After": hint } })
+        if (route === me) return Response.json({ data: { id: 17 } })
+        if (route === stats) return Response.json({ data: { total_requests: 5 } })
+        return Response.json({})
+      },
+    })
+    const { reader } = liveReader(value)
+    await assert.rejects(readAccountBundle({ reader }), error => {
+      assert.ok(error instanceof RetryableReadError)
+      assert.equal(error.retryAfterMs, expected)
+      assert.doesNotMatch(error.message, /private failure|invalid/)
+      return true
+    })
+  }
+})
+
+test("临时故障可重试，官网拒绝访问时直接提示重新验证", async () => {
+  const account = { owner: { id: 17 }, stats: { data: { today_requests: 0 } } }
+  for (const value of [{ ownerStatus: 502 }, { ...account, keysStatus: 503 }, { owner: account.owner }]) {
+    await assert.rejects(readAccountBundle({ reader: liveReader(value).reader }), RetryableReadError)
+  }
+  for (const value of [{ ownerStatus: 403 }, { ...account, keysStatus: 403 }]) {
+    await assert.rejects(readAccountBundle({ reader: liveReader(value).reader }), error => {
+      assert.ok(!(error instanceof RetryableReadError))
+      assert.match(error.message, /403.*验证/)
+      return true
+    })
+  }
 })
 
 test("官网标签页尚未打开时不会附着其他来源或创建新页面", async () => {
