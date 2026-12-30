@@ -2,10 +2,10 @@ import { isDesktopMessage } from "./plugins/pirten-handoff/messages.mjs"
 import { webAccount } from "./account.mjs"
 import { accountQueues, DEFAULT_CONCURRENCY, storedLimit } from "./concurrency.mjs"
 import { syncGatewayLimit } from "./gateway-limits.mjs"
-import { checkClient, discoverModels, matchStatusModels, nativeCatalog, routingStamp, savedRoutes, selectedRoute } from "./models.mjs"
+import { CONTEXT_WINDOW, checkClient, discoverModels, matchStatusModels, nativeCatalog, routingStamp, savedRoutes, selectedRoute } from "./models.mjs"
 
+export { CONTEXT_WINDOW }
 export const PROVIDER = "pirten"
-export const CONTEXT_WINDOW = 250_000
 export const DISPLAY_NAME = "Pirten开发者计划"
 const MODEL = "gpt-6.3-astra"
 const SDK = "@ai-sdk/openai"

@@ -14,7 +14,7 @@ magpie plugin login pirten
 magpie codex pirten/gpt-6.3-astra
 ```
 
-供应商名为 **Pirten开发者计划**，模型端点为 `https://free.pirten.com/v1/responses`。v0.16.0 提供两种登录方式，模型请求使用你在官网创建的 API Key。
+供应商名为 **Pirten开发者计划**，模型端点为 `https://free.pirten.com/v1/responses`。v0.16.1 提供两种登录方式，模型请求使用你在官网创建的 API Key。
 
 ### API Key 登录（第 1 项）
 
@@ -59,7 +59,9 @@ Chrome 登录后，每个官网账号对应一条 Magpie 账号记录。供应�
 
 ### 刷新可用模型
 
-更新插件后，在 Magpie 刷新 Pirten 的模型目录，或运行以下命令。旧账号也能通过分组名称识别 Gemini 4 Neon。
+从 v0.16.1 起，所有 Pirten 模型的上下文窗口默认设为 **250K（250,000 tokens）**，包括以后新增的模型和同一模型的不同线路别名。Magpie 中手动设置的上下文窗口优先，恢复默认后使用 250K。最大输出按各模型的规格设置。
+
+升级后，在 Magpie 刷新一次 Pirten 的模型目录，或运行以下命令，让已缓存的模型也采用新默认值。
 
 ```sh
 magpie provider refresh pirten
@@ -122,7 +124,7 @@ magpie provider refresh pirten
 
 ## 在 Codex 桌面端交接
 
-使用桌面交接时，请使用 **Magpie 的 `magpie-pirten` v0.16.0 和 Codex 的 `pirten-handoff` v0.6.0**。已安装桌面交接插件 v0.6.0 时，只需更新 Magpie 供应商插件。选择 `pirten/gpt-6.3-astra` 开始聊天。达到 **80 次成功生成** 或 **最近一次输入 200,000 tokens** 时，先满足的条件触发交接。
+使用桌面交接时，请使用 **Magpie 的 `magpie-pirten` v0.16.1 和 Codex 的 `pirten-handoff` v0.6.0**。已安装桌面交接插件 v0.6.0 时，只需更新 Magpie 供应商插件。选择 `pirten/gpt-6.3-astra` 开始聊天。达到 **80 次成功生成** 或 **最近一次输入 200,000 tokens** 时，先满足的条件触发交接。
 
 准备 Node.js 22 或更高版本，以及支持 `PostModelRequest` 的 Codex 版本。原聊天换窗还需要内置的 `new_context` 工具。在与桌面端共用配置目录的终端运行以下命令。
 
@@ -194,7 +196,7 @@ Pirten 建议每段至少有 2 轮真实用户交流和 15 轮助手操作，包
 准备 Node.js 22 或更高版本和可从终端调用的 `codex`。在目标项目的根目录运行下列命令，将引号中的任务替换成自己的编程任务。
 
 ```sh
-npx --yes --package="https://github.com/Hal-Wang17/magpie-pirten/archive/refs/tags/v0.16.0.tar.gz" pirten-codex "修复当前项目中失败的测试，运行测试并汇报结果"
+npx --yes --package="https://github.com/Hal-Wang17/magpie-pirten/archive/refs/tags/v0.16.1.tar.gz" pirten-codex "修复当前项目中失败的测试，运行测试并汇报结果"
 ```
 
 `npx` 从 GitHub 版本标签的源码包 获取指定版本的启动器。升级时请同时更新 Magpie 中的 Pirten 插件和上述命令的版本。启动器管理从这条命令开始的任务。
@@ -236,7 +238,7 @@ Pirten 曾对压缩请求返回 HTTP 400，提示“本站不支持上下文压�
 
 ## 开发与验证
 
-在源码目录运行 `npm test`。v0.16.0 的 184 项测试覆盖账号与密钥并存、并发同步、排队取消、流式响应、账号统计、全站模型状态、模型目录、原生协议、客户端限制和 Codex 会话交接。
+在源码目录运行 `npm test`。v0.16.1 的 185 项测试覆盖账号与密钥并存、并发同步、排队取消、流式响应、账号统计、全站模型状态、模型目录、原生协议、客户端限制和 Codex 会话交接。
 
 用隔离的 Magpie 0.1.8045 网关、合成账号和本地模拟上游验证了从 v0.15.0 升级。两个账号各限 2 时，连续 15 轮并发测试中，3 个首轮请求均按 2 + 1 分配。三账号额度从 2、1、3 调为 1、3、2 后，运行中的网关和重启后的网关都按新额度分配了 6 个并行请求。另验证了手动降低账号上限、跳过缺少目标模型的账号，以及取消排队。
 

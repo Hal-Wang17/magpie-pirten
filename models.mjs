@@ -1,6 +1,8 @@
 import { createHash } from "node:crypto"
 import { WebError } from "./routes.mjs"
 
+export const CONTEXT_WINDOW = 250_000
+
 const sdk = { openai: "@ai-sdk/openai", anthropic: "@ai-sdk/anthropic", gemini: "@ai-sdk/google" }
 const allowedModel = /^[a-zA-Z0-9][a-zA-Z0-9_./:+-]{0,159}$/
 
@@ -168,14 +170,12 @@ export function nativeCatalog(routes, baseUrl) {
     const { model, route, protocol } = entry
     const npm = sdk[protocol]
     const url = protocol === "gemini" ? new URL("/v1beta", baseUrl).href : baseUrl
-    const gpt = model.id === "gpt-6.3-astra"
-    const context = gpt ? 250_000 : model.context_window ?? model.inputTokenLimit ?? 0
-    const output = model.max_output_tokens ?? model.outputTokenLimit ?? (gpt ? 128_000 : 0)
+    const output = model.max_output_tokens ?? model.outputTokenLimit ?? (model.id === "gpt-6.3-astra" ? 128_000 : 0)
     const rate = Number.isFinite(route.rate) ? " · " + route.rate + "×" : ""
     result[id] = {
       id, name: model.id + " · " + route.name + rate,
       api: { id, url, npm }, provider: { api: url, npm },
-      limit: { context, output }, reasoning: true, tool_call: true,
+      limit: { context: CONTEXT_WINDOW, output }, reasoning: true, tool_call: true,
       modalities: { input: ["text"], output: ["text"] },
       capabilities: { reasoning: true, toolcall: true, input: { text: true }, output: { text: true } },
       ...(Number.isFinite(route.rate) ? { rate: route.rate } : {}),
