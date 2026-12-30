@@ -195,8 +195,9 @@ export const PirtenPlugin = async (input = {}, options = {}) => {
 
   async function usage(getAuth, provider, context) {
     const card = await web.usage(getAuth, provider, context)
+    // Only signed-in Pirten cards expose an actions slot. Hooks can change between cached reads.
     if (!handoff || !card.actions) return card
-    return { ...card, actions: [...card.actions, ...await handoff.actions()] }
+    return { ...card, actions: await handoff.actions() }
   }
 
   async function action(getAuth, provider, context) {

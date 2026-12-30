@@ -6,10 +6,8 @@ import { listedModels, modelRoutes, publicModels, savedRoutes } from "./models.m
 import { MODEL_ROW } from "./overview.mjs"
 
 const site = "https://free.pirten.com"
-const dashboardActions = [
-  { id: "quality", label: "查看会话质量" },
-  { id: "dashboard", label: "打开控制台" },
-]
+// Older Magpie cards can still send these page IDs until their next refresh.
+const legacyPages = new Set(["quality", "dashboard", "model-status"])
 
 const validCount = n => Number.isSafeInteger(n) && n >= 0
 const count = n => validCount(n) ? n.toLocaleString("en-US") : "—"
@@ -104,7 +102,7 @@ export function usageCard(source, missing = "暂时无法获取，请刷新") {
   } else {
     windows.push(row("用量", missing))
   }
-  return { plan: "Pirten 开发者计划", windows, actions: dashboardActions }
+  return { plan: "Pirten 开发者计划", windows, actions: [] }
 }
 
 function message(error) {
@@ -115,8 +113,8 @@ function message(error) {
 }
 
 async function keyUsage(fetchImpl, key, signal) {
-  const card = { plan: "Pirten · 当前 API Key", actions: dashboardActions }
-  const unavailable = { ...card, windows: [row("用量", "暂时无法获取，请打开控制台查看")] }
+  const card = { plan: "Pirten · 当前 API Key", actions: [] }
+  const unavailable = { ...card, windows: [row("用量", "暂时无法获取，请前往 Pirten 官网查看")] }
   const timeout = AbortSignal.timeout(8_000)
   try {
     const response = await fetchImpl(site + "/v1/usage", {
@@ -321,7 +319,7 @@ export function webAccount({
       readings.delete(id)
       // A lost website session says nothing about the model API key.
       signal?.throwIfAborted()
-      return { card: { signIn: "kept", windows: [row("质量与用量", message(error))], actions: dashboardActions }, metrics: [] }
+      return { card: { signIn: "kept", windows: [row("质量与用量", message(error))], actions: [] }, metrics: [] }
     }
   }
 
@@ -401,7 +399,7 @@ export function webAccount({
   async function action(getAuth, _provider, { id }) {
     const auth = await getAuth()
     const usageLink = id === "usage-today" || id === "usage-total"
-    if (!(auth?.key || auth?.access) || !(usageLink || id === "model-status" || dashboardActions.some(item => item.id === id))) {
+    if (!(auth?.key || auth?.access) || !(usageLink || legacyPages.has(id))) {
       throw new WebError("当前账号不支持此操作")
     }
     return { url: site + "/" + (usageLink ? "usage" : id) }

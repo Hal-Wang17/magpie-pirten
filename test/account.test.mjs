@@ -60,7 +60,7 @@ test("网页用量卡按五行双列排序，使用实际消费和账号通过�
     ["今日消费", "$0.0035"], ["累计消费", "$4.2000"],
     ["今日 Token", "205,001"], ["累计 Token", "2,200,191"],
   ])
-  assert.deepEqual(card.actions.map(item => item.id), ["quality", "dashboard"])
+  assert.deepEqual(card.actions, [])
   assert.ok(card.windows.every(w => w.aside && !Object.hasOwn(w, "used")))
 })
 
@@ -396,7 +396,7 @@ test("快照丢弃非数值字段，损坏的快照仍可读取当前密钥用�
   }
 })
 
-test("v0.7 已绑定密钥继续查询网关用量，卡片按钮仅打开官网固定页面", async () => {
+test("v0.7 已绑定密钥继续查询网关用量，旧卡片的链接仍限于官网固定页面", async () => {
   const keys = [randomUUID(), randomUUID()]
   const reads = []
   const { auth } = await plugin({}, { fetch: async (url, init) => {
@@ -416,7 +416,7 @@ test("v0.7 已绑定密钥继续查询网关用量，卡片按钮仅打开官网
       "今日 Token": "1,532", "累计 Token": "5,027", "平均响应": "415 ms",
     })
     assert.deepEqual(reads[i], ["https://free.pirten.com/v1/usage", "GET", "manual", "omit", "Bearer " + key, false])
-    assert.deepEqual(result.actions.map(item => item.id), ["quality", "dashboard"])
+    assert.deepEqual(result.actions, [])
     for (const id of ["quality", "dashboard", "usage-today", "usage-total", "model-status"]) {
       const path = id.startsWith("usage-") ? "usage" : id
       assert.deepEqual(await auth.action(get, null, { id }), { url: "https://free.pirten.com/" + path })
@@ -427,7 +427,7 @@ test("v0.7 已绑定密钥继续查询网关用量，卡片按钮仅打开官网
   assert.equal(reads.length, 2)
 })
 
-test("网关用量缺失、重定向或离线时保留官网入口，避免误报零用量", async () => {
+test("网关用量缺失、重定向或离线时提示前往官网，避免误报零用量", async () => {
   const key = randomUUID()
   const get = () => ({ key, metadata: { pirtenLogin: "system-browser" } })
   for (const fetchImpl of [
@@ -441,8 +441,8 @@ test("网关用量缺失、重定向或离线时保留官网入口，避免误�
     const card = await web.usage(get)
     assert.equal(card.error, undefined)
     assert.equal(card.windows.length, 1)
-    assert.match(card.windows[0].display, /控制台/)
-    assert.deepEqual(card.actions.map(item => item.id), ["quality", "dashboard"])
+    assert.match(card.windows[0].display, /Pirten 官网/)
+    assert.deepEqual(card.actions, [])
     assert.ok(!JSON.stringify(card).includes(key))
   }
   const partial = webAccount({ fetchImpl: async () => Response.json({ data: { usage: { total: { requests: 0 } } } }) })
