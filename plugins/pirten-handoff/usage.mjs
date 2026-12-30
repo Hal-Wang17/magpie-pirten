@@ -3,8 +3,13 @@ import { HANDOFF_INPUT_TOKENS, HANDOFF_RESPONSES } from "./rules.mjs"
 const validId = value => typeof value === "string" && value.trim() !== ""
 const remember = (items, item) => [...items, item].slice(-HANDOFF_RESPONSES)
 
+// Hook events and Magpie's Codex catalogs both carry the provider-qualified slug.
+export function isPirtenModel(slug) {
+  return typeof slug === "string" && /^pirten\/\S+$/.test(slug)
+}
+
 export function isPirtenRoot(event) {
-  return event?.model === "pirten/gpt-6.3-astra" && validId(event.session_id) &&
+  return isPirtenModel(event?.model) && validId(event.session_id) &&
     !event.agent_id && !event.agent_type && (!event.thread_id || event.session_id === event.thread_id)
 }
 

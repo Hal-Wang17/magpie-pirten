@@ -1,5 +1,6 @@
 import { isDesktopMessage } from "./plugins/pirten-handoff/messages.mjs"
 import { handoffManager } from "./plugins/pirten-handoff/registration.mjs"
+import { isPirtenModel } from "./plugins/pirten-handoff/usage.mjs"
 import { webAccount } from "./account.mjs"
 import { accountModelVisibility } from "./overview.mjs"
 import { accountQueues, DEFAULT_CONCURRENCY, storedLimit } from "./concurrency.mjs"
@@ -57,7 +58,7 @@ function setHandoffRoles(input) {
   return changed
 }
 
-async function prepareResponses(request, init, headers, signal, handoffEnabled) {
+async function prepareResponses(request, init, headers, signal, handoffEnabled, auth) {
   if (isCompaction(headers.get("x-codex-turn-metadata")) ||
       ["compact", "compaction"].includes(headers.get("x-openai-subagent"))) return unsupportedCompaction()
   const mediaType = headers.get("content-type")?.split(";", 1)[0].trim().toLowerCase()
@@ -81,8 +82,11 @@ async function prepareResponses(request, init, headers, signal, handoffEnabled) 
   }
   // Codex supplies SessionStart and PostToolUse context as developer messages.
   // Stop feedback already has the user role and carries a native hook envelope.
-  const target = data?.model === MODEL || data?.model === PROVIDER + "/" + MODEL
-  const changed = target && handoffEnabled && setHandoffRoles(data.input)
+  // Magpie strips the provider prefix on the wire. A multi-route request
+  // has already been checked by selectedRoute, including any route alias.
+  const target = isPirtenModel(data?.model) || data?.model === MODEL || savedRoutes(auth).length > 0 ||
+    listedModels(auth?.pirten ?? {}).some(model => model?.id === data?.model)
+  const changed = handoffEnabled && target && setHandoffRoles(data?.input)
   const management = data?.context_management
   if (Array.isArray(management) && management.some(item => item?.type === "compaction")) {
     const other = management.filter(item => item?.type !== "compaction")
@@ -262,7 +266,7 @@ export const PirtenPlugin = async (input = {}, options = {}) => {
               !(init.body instanceof FormData) && !(init.body instanceof URLSearchParams)) {
             headers.set("content-type", "application/json")
           }
-          const prepared = await prepareResponses(request, init, headers, signal, handoffEnabled())
+          const prepared = await prepareResponses(request, init, headers, signal, handoffEnabled(), auth)
           signal?.throwIfAborted()
           if (prepared instanceof Response) return prepared
           init = prepared
@@ -310,7 +314,7 @@ export const PirtenPlugin = async (input = {}, options = {}) => {
         },
         {
           key: "auto_handoff", label: "Codex 自动交接", default: true, placement: "top",
-          description: "首次使用请在「用量 → 概览」展开 Pirten 账号，点击「安装 Codex 交接」，在 Codex /hooks 信任后点击「检查 Codex 交接」。80 次成功生成或最近输入 200K tokens 时触发。",
+          description: "在「用量 → 概览」展开 Pirten 账号，安装或修复 Codex 交接，在 /hooks 信任后重启 Codex。仅 Pirten 主线程触发，满 80 次成功生成或最近输入 200K tokens 时交接。",
         },
         {
           key: "auto_continue", label: "换窗后自动继续", default: false, placement: "top",

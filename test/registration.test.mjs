@@ -38,6 +38,99 @@ async function fixture(t) {
 
 const ids = async manager => (await manager.actions()).map(item => item.id)
 
+test("两个目录只处理 Pirten 条目，检查只读，修复重建的目录，移除后还原原始结构", async t => {
+  const manager = await fixture(t)
+  const { action, home, file, status } = manager
+  status.tokenBudget = false
+  const main = join(home, "magpie-models.json")
+  const desktop = join(home, "magpie-desktop-models.json")
+  const read = async path => JSON.parse(await readFile(path, "utf8"))
+  const original = { models: [
+    { slug: "pirten/gpt-6.3-astra", multi_agent_version: "v1", model_messages: { tools: { clock: {} } } },
+    { slug: "pirten/new@route" },
+    { slug: "other/gpt-6.3-astra", model_messages: { guidance: "preserve" } },
+    { slug: "group/pirten/gpt-6.3-astra" },
+    { slug: "pirten/" },
+  ] }
+  const other = { models: [
+    { slug: "pirten/claude", model_messages: null },
+    { slug: "pirten/gemini", model_messages: { token_budget: null } },
+    { slug: "pirten/custom", model_messages: { token_budget: { enabled: false } } },
+    { slug: "pirten/managed", model_messages: { token_budget: { enabled: true, guidance_message: "custom" } } },
+  ] }
+  const source = JSON.stringify(original, null, 2) + "\n"
+  await writeFile(main, source)
+  await writeFile(desktop, JSON.stringify(other))
+  assert.match((await action("handoff-install")).message, /已更新 Pirten 换窗.*5\/6/)
+  const installed = await read(main)
+  const desk = await read(desktop)
+  assert.deepEqual(installed.models.slice(2), original.models.slice(2))
+  assert.equal(installed.models[0].multi_agent_version, "v1")
+  assert.deepEqual(installed.models[0].model_messages.tools, { clock: {} })
+  assert.deepEqual(desk.models.slice(2), other.models.slice(2))
+  for (const catalog of [installed, desk]) {
+    for (const model of catalog.models.slice(0, 2)) {
+      const budget = model.model_messages.token_budget
+      assert.equal(budget.enabled, true)
+      assert.ok(budget.reminder_threshold_tokens > 0)
+      assert.ok(budget.auto_compact_fallback_buffer_tokens > 0)
+      assert.ok(budget.reminder_message_template.includes("{n_remaining}"))
+    }
+  }
+  const hooks = await readFile(file, "utf8")
+  await writeFile(main, source)
+  assert.match((await action("handoff-check")).message, /3\/6.*修复 Codex 交接/)
+  const repair = (await manager.actions()).find(item => item.label === "修复 Codex 交接")
+  assert.ok(repair.confirm)
+  assert.equal(await readFile(main, "utf8"), source)
+  await action(repair.id)
+  assert.deepEqual(await read(main), installed)
+  assert.equal(await readFile(file, "utf8"), hooks)
+  assert.deepEqual(await ids(manager), ["handoff-check", "handoff-remove"])
+  await action("handoff-remove")
+  assert.deepEqual(await read(main), original)
+  assert.deepEqual(await read(desktop), other)
+  assert.equal(await readFile(main, "utf8"), source)
+  assert.deepEqual((await readdir(home)).sort(), ["hooks.json", "magpie-desktop-models.json", "magpie-models.json"])
+})
+
+test("升级既有钩子时保留其他设置，移除时保留安装后用户手动修改的预算", async t => {
+  const manager = await fixture(t)
+  const { home, action, file } = manager
+  await action("handoff-install")
+  const catalog = join(home, "magpie-models.json")
+  await writeFile(catalog, JSON.stringify({ models: [{ slug: "pirten/a" }, { slug: "pirten/b" }] }))
+  const hooks = await readFile(file, "utf8")
+  await action("handoff-install")
+  assert.equal(await readFile(file, "utf8"), hooks)
+  const read = async () => JSON.parse(await readFile(catalog, "utf8"))
+  const data = await read()
+  data.models[0].model_messages.token_budget.guidance_message = "user-edited"
+  data.models[1].model_messages.tools = { note: "keep" }
+  await writeFile(catalog, JSON.stringify(data))
+  await rm(file)
+  assert.ok((await ids(manager)).includes("handoff-remove"))
+  await action("handoff-remove")
+  const { models } = await read()
+  assert.deepEqual(models[0], data.models[0])
+  assert.deepEqual(models[1].model_messages, { tools: { note: "keep" } })
+})
+
+test("目录损坏或多重链接时中止安装，保留其他目录和钩子", async t => {
+  const { home, action } = await fixture(t)
+  const catalog = join(home, "magpie-models.json")
+  const extra = join(home, "magpie-desktop-models.json")
+  const data = JSON.stringify({ models: [{ slug: "pirten/available" }] })
+  await writeFile(catalog, data)
+  await writeFile(extra, '{"private example":')
+  await assert.rejects(action("handoff-install"), error => /magpie-desktop-models/.test(error.message) && !/private/.test(error.message))
+  await rm(extra)
+  await link(catalog, extra)
+  await assert.rejects(action("handoff-install"), /magpie-models/)
+  assert.equal(await readFile(catalog, "utf8"), data)
+  assert.equal((await readdir(home)).includes("hooks.json"), false)
+})
+
 test("Magpie 仅在确认安装后注册五个钩子，检查真实加载与信任状态，重复安装不改文件", async t => {
   const manager = await fixture(t)
   const { home, directory, file, action, read, status, inspect } = manager

@@ -111,6 +111,23 @@ test("交接指令按 user 角色直达 Responses，保留 Codex 钩子来源、
   }
 })
 
+test("Pirten 新模型及重名线路的交接指令在 Responses 中保留用户角色", async () => {
+  const { auth, fetch, calls } = await fixture(ok)
+  const next = "gpt-6.2-sol"
+  const input = [{ role: "developer", content: resumeMessage("abcde012-345") }]
+  const send = async id => {
+    const response = await fetch(api, { method: "POST", body: JSON.stringify({ model: id, input }) })
+    await response.json()
+    assert.equal(calls.at(-1).data.input[0].role, "user")
+  }
+  await send("pirten/" + next)
+  auth.pirten = { models: [{ id: next }] }
+  await send(next)
+  auth.pirten = { routes: ["first", "second"].map(id => ({ id, key: auth.key, models: [{ id: next }] })) }
+  await send(next + "@second")
+  assert.equal(calls.at(-1).data.model, next)
+})
+
 test("Magpie 自动交接开关即时控制交接消息的角色转换，独立保留压缩保护", async () => {
   let enabled = false
   const magpie = { options: id => ({ auto_handoff: id === "pirten" && enabled }) }

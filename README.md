@@ -138,20 +138,20 @@ magpie provider refresh pirten
 
 ## 在 Codex 桌面端交接
 
-从 v0.17.0 起，交接脚本随 Magpie 供应商插件 `magpie-pirten` 一起安装和更新。在 Codex 中使用 `pirten/gpt-6.3-astra` 时，**80 次成功生成** 或 **最近一次输入 200,000 tokens** 任一条件达到即准备交接。计数从钩子生效后开始。
+从 v0.18.0 起，交接脚本按当前模型的 `pirten/` 前缀识别 Pirten 主线程，包括同名线路别名。**80 次成功生成** 或 **最近一次输入 200,000 tokens** 任一条件达到即准备交接。计数从钩子生效后开始，子代理和其他供应商的请求会被跳过。
 
 ### 在 Magpie 安装和检查
 
 请使用支持账号卡片操作的 Magpie、Node.js 22 或更高版本，以及支持 `PostModelRequest` 和 `/hooks` 的 Codex CLI。确保 Magpie 能在 PATH 中找到 `node` 和 `codex`，Codex 桌面端也能找到 `node`。使用自定义 `CODEX_HOME` 时，三个应用应指向同一目录。
 
-1. 在 Magpie 更新 **Pirten开发者计划** 并登录。已使用旧版 Codex 交接插件的用户，请先按下方说明迁移。
-2. 打开 **用量 → 概览**，展开任一 Pirten 账号卡片，点击 **安装 Codex 交接** 并确认。Magpie 在用户级 `$CODEX_HOME/hooks.json` 中注册五项钩子。所有本机 Pirten 账号共用一套注册。
+1. 在 Magpie 更新 **Pirten开发者计划**，登录并刷新模型目录，确认 Codex 已接入 Magpie。已使用旧版独立 Codex 交接插件的用户，请先按下方说明迁移。
+2. 打开 **用量 → 概览**，展开任一 Pirten 账号卡片，点击 **安装 Codex 交接** 并确认。已安装过钩子的用户点击 **修复 Codex 交接**。所有本机 Pirten 账号共用 `$CODEX_HOME/hooks.json` 中的五项钩子和按模型配置的换窗功能。
 3. 在终端启动 `codex`，输入 `/hooks`，审核并信任指向 `plugins/pirten-handoff/hook.mjs` 的五项命令。重启 Codex 桌面端。
-4. 回到账号卡片，点击 **检查 Codex 交接**，确认五项均已信任，且 **Codex 自动交接** 已开启。在目标项目新建聊天。希望换窗后立即继续时，再按下方说明配置项目和 **换窗后自动继续**。
+4. 点击 **检查 Codex 交接**，确认五项均已信任、**Codex 自动交接** 已开启，并核对模型目录中的换窗启用数量。用 Pirten 模型新建聊天。希望换窗后立即继续时，在插件选项中开启 **换窗后自动继续**。
 
 **已信任 0/5** 表示 Codex 已识别注册，仍需在 `/hooks` 中完成审核。按钮显示 **修复 Codex 交接** 时，点击可补齐缺失的钩子、消除重复注册或更新脚本路径。修复后再检查一次信任状态。卡片仍显示旧按钮时，刷新用量即可。[Codex 钩子与信任说明](https://developers.openai.com/codex/hooks/)
 
-卸载供应商插件前，在任一 Pirten 账号卡片上点击 **移除 Codex 交接**，再重启 Codex。移除操作仅清理 Magpie 注册的 Pirten 命令，保留其他钩子、项目的 `HANDOFF.md` 和历史计数。
+卸载供应商插件前，在任一 Pirten 账号卡片上点击 **移除 Codex 交接**，再重启 Codex。移除操作清理插件注册的钩子和仍为插件原值的换窗配置，保留其他钩子、用户修改过的预算、项目的 `HANDOFF.md` 和历史计数。
 
 ### 从旧版 Codex 插件迁移
 
@@ -164,18 +164,15 @@ codex plugin marketplace remove pirten-tools
 
 移除后回到 Magpie 账号卡片，按上面的步骤安装、审核并检查。
 
-### 选择续接方式
+### 按模型启用原聊天换窗
 
-- **共享项目**。保留 Codex 原有配置。缺少 `new_context` 工具时，交接指令要求模型写好文件后停下，提示你新建聊天并发送「阅读 HANDOFF.md 继续执行」。
-- **Pirten 专用项目，原聊天换窗（实验性）**。把下面的设置合并到项目根目录的 `.codex/config.toml`。将 `model_post_turn_compact_threshold_percent` 放在首个表头前，已有 `[features]` 时合并对应项。换窗和压缩设置对整个项目生效，在这个项目切换到其他供应商时也会沿用。插件自身只处理 `pirten/gpt-6.3-astra` 的主线程事件。
+安装和修复会检查 Codex 用户目录下已有的 `magpie-models.json` 和 `magpie-desktop-models.json`，只给缺少 `model_messages.token_budget` 的 Pirten 模型补充默认值。可以在任意项目使用，插件保留已有的模型设置。若 Magpie 重建模型目录或新增模型，刷新账号卡片后点 **修复 Codex 交接**，再重启 Codex。
 
-```toml
-model_post_turn_compact_threshold_percent = 0
+Codex 在启动聊天时决定是否提供 `new_context`。同一聊天中途更换供应商时，工具仍沿用启动时的设置。跨供应商使用时，请用目标模型新建聊天。钩子会按每次事件的当前模型决定是否处理交接。
 
-[features]
-token_budget = true
-async_compaction = false
-```
+Codex 用户或项目配置中的显式 `features.token_budget` 优先于模型目录。设为 `true` 会影响该配置范围内的其他模型，设为 `false` 会阻止按模型启用。以前手动添加过项目级换窗配置的用户，可移除自己专为 Pirten 添加的 `token_budget`、`async_compaction` 和 `model_post_turn_compact_threshold_percent` 行。安装和移除操作由插件管理模型目录，`config.toml` 由用户管理。
+
+缺少换窗工具时，交接指令会要求模型写好文件后停下。在同一项目新建聊天，发送「阅读 HANDOFF.md 继续执行」即可接续。
 
 ### 在 Magpie 控制自动交接
 
@@ -223,7 +220,7 @@ Pirten 建议每段至少有 2 轮真实用户交流和 15 轮助手操作，包
 准备 Node.js 22 或更高版本和可从终端调用的 `codex`。在目标项目的根目录运行下列命令，将引号中的任务替换成自己的编程任务。
 
 ```sh
-npx --yes --package="https://github.com/Hal-Wang17/magpie-pirten/archive/refs/tags/v0.17.4.tar.gz" pirten-codex "修复当前项目中失败的测试，运行测试并汇报结果"
+npx --yes --package="https://github.com/Hal-Wang17/magpie-pirten/archive/refs/tags/v0.18.0.tar.gz" pirten-codex "修复当前项目中失败的测试，运行测试并汇报结果"
 ```
 
 `npx` 从 GitHub 版本标签的源码包 获取指定版本的启动器。升级时请同时更新 Magpie 中的 Pirten 插件和上述命令的版本。启动器管理从这条命令开始的任务。

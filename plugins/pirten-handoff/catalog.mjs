@@ -1,0 +1,102 @@
+import { join } from "node:path"
+import { isDeepStrictEqual } from "node:util"
+import { readConfigObject } from "../../config-file.mjs"
+import { WebError } from "../../routes.mjs"
+import { isPirtenModel } from "./usage.mjs"
+
+// Both files belong to Magpie. Never create a missing catalog or follow a path
+// supplied by a project, and never set a feature flag in a shared config.toml.
+const catalogs = ["magpie-models.json", "magpie-desktop-models.json"]
+
+// ModelTokenBudgetConfig requires the reminder and fallback fields as well as
+// enabled. Codex reads these defaults at session startup. The hooks own timing.
+const defaults = {
+  enabled: true,
+  reminder_threshold_tokens: 8192,
+  reminder_message_template: "当前上下文还剩 {n_remaining} tokens，请留出保存进度所需的空间。",
+  guidance_message: "收到 Pirten 交接指令时，请按该指令保存进度并换窗。",
+  auto_compact_fallback_prompt: "上下文即将用尽，请保存当前进度并按已有交接指令继续。",
+  auto_compact_fallback_buffer_tokens: 4096,
+}
+
+// Keep the original JSON shape with the field it describes. Magpie may
+// regenerate either catalog independently, so a record by slug can go stale.
+function originalShape(model) {
+  if (!Object.hasOwn(model, "model_messages")) return "absent"
+  if (model.model_messages === null) return "null"
+  return Object.hasOwn(model.model_messages, "token_budget") ? "null-budget" : "present"
+}
+
+function owned(budget) {
+  const shape = budget?.magpie_pirten_handoff
+  return ["absent", "null", "null-budget", "present"].includes(shape) &&
+    isDeepStrictEqual(budget, { ...defaults, magpie_pirten_handoff: shape })
+}
+
+function restore(model, shape) {
+  const messages = model.model_messages
+  delete messages.token_budget
+  if (shape === "null-budget") messages.token_budget = null
+  if (Object.keys(messages).length) return
+  if (shape === "absent") delete model.model_messages
+  if (shape === "null") model.model_messages = null
+}
+
+function planModel(model, operation, plan) {
+  const messages = model.model_messages
+  if (messages != null && (typeof messages !== "object" || Array.isArray(messages))) {
+    throw new Error("Invalid model_messages")
+  }
+  plan.total++
+  const budget = messages?.token_budget
+  if (budget == null) {
+    plan.missing++
+    if (operation !== "install") return false
+    const shape = originalShape(model)
+    model.model_messages ??= {}
+    model.model_messages.token_budget = { ...defaults, magpie_pirten_handoff: shape }
+    return true
+  }
+  if (budget.enabled === true) plan.enabled++
+  if (!owned(budget)) return false
+  plan.owned++
+  if (operation !== "remove") return false
+  restore(model, budget.magpie_pirten_handoff)
+  return true
+}
+
+export async function catalogPlan(home, operation = "check") {
+  const plan = { total: 0, enabled: 0, owned: 0, missing: 0, changes: [] }
+  for (const name of catalogs) {
+    try {
+      const current = await readConfigObject(join(home, name))
+      if (!current.info) continue
+      if (!Array.isArray(current.config.models)) throw new Error("Invalid catalog")
+      let changed = false
+      for (const model of current.config.models) {
+        if (!isPirtenModel(model?.slug)) continue
+        if (planModel(model, operation, plan)) changed = true
+      }
+      if (!changed) continue
+      if (!(current.info.mode & 0o200)) throw new Error("Read-only catalog")
+      const { source } = current
+      const newline = source.includes("\r\n") ? "\r\n" : "\n"
+      const indent = source.match(/\n([ \t]+)"/)?.[1] ?? ""
+      const json = JSON.stringify(current.config, null, indent).replaceAll("\n", newline)
+      const output = (source.startsWith("\uFEFF") ? "\uFEFF" : "") + json + (source.endsWith("\n") ? newline : "")
+      plan.changes.push({ ...current, output })
+    } catch {
+      throw new WebError("无法安全处理 " + name + "，请检查模型目录格式、链接和文件权限。")
+    }
+  }
+  return plan
+}
+
+export function catalogReport(plan, tokenBudget) {
+  if (!plan.total) return "未找到 Pirten 模型条目，请在 Magpie 接入 Codex、刷新 Pirten 模型目录后再检查 token_budget。"
+  let text = "Pirten 模型目录换窗已开启 " + plan.enabled + "/" + plan.total + " 项。"
+  if (plan.missing) text += "请刷新卡片并点击「修复 Codex 交接」。"
+  if (plan.enabled + plan.missing < plan.total) text += "部分条目保留了已有的停用或自定义设置。"
+  if (tokenBudget === true) text += "Codex 默认配置已开启 token_budget，其他供应商也可能启用换窗。"
+  return text
+}

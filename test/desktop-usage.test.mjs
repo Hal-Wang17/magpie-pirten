@@ -14,6 +14,17 @@ const desktopEvent = (responseId, inputTokens, overrides = {}) => ({
   ...overrides,
 })
 
+test("按当前供应商匹配 Pirten 主模型与别名，切换供应商时停止计数和交接", () => {
+  const sample = desktopEvent("r1", 200_000, { model: "pirten/gpt-6.2-sol@alternative" })
+  const state = recordDesktopUsage(null, sample)
+  assert.equal(state.count, 1)
+  for (const model of ["other/gpt-6.2-sol", "pirten-copy/gpt-6.2-sol", "pirten/", "gpt-6.3-astra", null]) {
+    assert.equal(recordDesktopUsage(state, desktopEvent("r2", 5, { model })), state)
+    assert.equal(claimDesktopHandoff(state, { ...sample, model, hook_event_name: "Stop" }).notify, false)
+  }
+  assert.equal(claimDesktopHandoff(state, { ...sample, hook_event_name: "Stop" }).notify, true)
+})
+
 test("桌面端忽略非目标请求、子智能体和缺少有效标识的事件", () => {
   const state = recordDesktopUsage(null, desktopEvent("r1", 10))
   assert.equal(recordDesktopUsage(state, null), state)
