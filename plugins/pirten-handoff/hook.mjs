@@ -1,5 +1,5 @@
 import { homedir } from "node:os"
-import { join } from "node:path"
+import { isAbsolute, join } from "node:path"
 import { handleHook } from "./desktop.mjs"
 
 async function main() {
@@ -8,8 +8,12 @@ async function main() {
   if (process.env.PIRTEN_CODEX_LAUNCHER === "1") return
   const event = JSON.parse(Buffer.concat(chunks).toString("utf8"))
   const homeDir = process.env.CODEX_HOME || join(homedir(), ".codex")
-  const config = process.env.XDG_CONFIG_HOME || join(homedir(), ".config")
-  const result = await handleHook(event, join(homeDir, "pirten-handoff"), join(config, "magpie", "settings.json"))
+  // A desktop launch may have a different XDG_CONFIG_HOME than Magpie.
+  const config = process.argv[2] === "--magpie-pirten-handoff"
+    ? process.argv[3]
+    : join(process.env.XDG_CONFIG_HOME || join(homedir(), ".config"), "magpie")
+  if (!isAbsolute(config)) throw new Error()
+  const result = await handleHook(event, join(homeDir, "pirten-handoff"), join(config, "settings.json"))
   if (result) console.log(JSON.stringify(result))
 }
 

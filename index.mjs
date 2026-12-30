@@ -1,4 +1,5 @@
 import { isDesktopMessage } from "./plugins/pirten-handoff/messages.mjs"
+import { handoffManager } from "./plugins/pirten-handoff/registration.mjs"
 import { webAccount } from "./account.mjs"
 import { accountModelVisibility } from "./overview.mjs"
 import { accountQueues, DEFAULT_CONCURRENCY, storedLimit } from "./concurrency.mjs"
@@ -187,6 +188,22 @@ export const PirtenPlugin = async (input = {}, options = {}) => {
     return setting !== false
   }
 
+  // Magpie routes all account cards to the same user-level Codex hooks.
+  const handoff = input.project?.id === "magpie" && input.magpie?.cardActions && input.directory
+    ? handoffManager(input.directory, handoffEnabled)
+    : undefined
+
+  async function usage(getAuth, provider, context) {
+    const card = await web.usage(getAuth, provider, context)
+    if (!handoff || !card.actions) return card
+    return { ...card, actions: [...card.actions, ...await handoff.actions()] }
+  }
+
+  async function action(getAuth, provider, context) {
+    const result = await handoff?.action(context.id, context.signal)
+    return result ?? web.action(getAuth, provider, context)
+  }
+
   async function loader(getAuth) {
     const initial = await getAuth()
     const apiKey = keyOf(initial)
@@ -280,12 +297,12 @@ export const PirtenPlugin = async (input = {}, options = {}) => {
       provider: PROVIDER,
       maxConcurrency: DEFAULT_CONCURRENCY,
       same: web.same,
-      usage: web.usage,
-      action: web.action,
+      usage,
+      action,
       options: [
         {
           key: "auto_handoff", label: "Codex 自动交接", default: true, placement: "top",
-          description: "需启用 Pirten 会话交接插件。达到 80 次成功生成或最近输入 200K tokens 时准备交接，支持换窗和最终验收。",
+          description: "首次使用请在「用量 → 概览」展开 Pirten 账号，点击「安装 Codex 交接」，在 Codex /hooks 信任后点击「检查 Codex 交接」。80 次成功生成或最近输入 200K tokens 时触发。",
         },
         {
           key: "auto_continue", label: "换窗后自动继续", default: false, placement: "top",

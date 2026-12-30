@@ -1,6 +1,6 @@
 # Pirten 开发者计划 · Magpie 插件
 
-通过 Magpie 使用 Pirten 账号下的编程模型，按线路使用 Responses、Gemini 或 Anthropic 原生协议，支持流式回复和工具调用。桌面插件支持在原聊天里交接、续接，并在长任务完成时发起一次最终验收。终端启动器 `pirten-codex` 可以为未完成的任务自动创建独立的 Codex 会话。
+通过 Magpie 使用 Pirten 账号下的编程模型，按线路使用 Responses、Gemini 或 Anthropic 原生协议，支持流式回复和工具调用。可在 Magpie 中安装和管理 Codex 交接钩子，支持原聊天换窗、续接和最终验收。终端启动器 `pirten-codex` 可以为未完成的任务自动创建独立的 Codex 会话。
 
 ## 接入 Pirten
 
@@ -15,7 +15,7 @@ magpie provider refresh pirten
 magpie codex pirten/gpt-6.3-astra
 ```
 
-供应商名为 **Pirten开发者计划**，模型端点为 `https://free.pirten.com/v1/responses`。v0.16.3 提供两种登录方式，模型请求使用你在官网创建的 API Key。
+供应商名为 **Pirten开发者计划**，模型端点为 `https://free.pirten.com/v1/responses`。插件提供两种登录方式，模型请求使用你在官网创建的 API Key。
 
 ### API Key 登录（第 1 项）
 
@@ -127,18 +127,31 @@ magpie provider refresh pirten
 
 ## 在 Codex 桌面端交接
 
-使用桌面交接时，请使用 **Magpie 的 `magpie-pirten` v0.16.3 和 Codex 的 `pirten-handoff` v0.6.0**。已安装桌面交接插件 v0.6.0 时，只需更新 Magpie 供应商插件。选择 `pirten/gpt-6.3-astra` 开始聊天。达到 **80 次成功生成** 或 **最近一次输入 200,000 tokens** 时，先满足的条件触发交接。
+从 v0.17.0 起，交接脚本随 Magpie 供应商插件 `magpie-pirten` 一起安装和更新。在 Codex 中使用 `pirten/gpt-6.3-astra` 时，**80 次成功生成** 或 **最近一次输入 200,000 tokens** 任一条件达到即准备交接。计数从钩子生效后开始。
 
-准备 Node.js 22 或更高版本，以及支持 `PostModelRequest` 的 Codex 版本。原聊天换窗还需要内置的 `new_context` 工具。在与桌面端共用配置目录的终端运行以下命令。
+### 在 Magpie 安装和检查
+
+请使用支持账号卡片操作的 Magpie、Node.js 22 或更高版本，以及支持 `PostModelRequest` 和 `/hooks` 的 Codex CLI。确保 Magpie 能在 PATH 中找到 `node` 和 `codex`，Codex 桌面端也能找到 `node`。使用自定义 `CODEX_HOME` 时，三个应用应指向同一目录。
+
+1. 在 Magpie 更新 **Pirten开发者计划** 并登录。已使用旧版 Codex 交接插件的用户，请先按下方说明迁移。
+2. 打开 **用量 → 概览**，展开任一 Pirten 账号卡片，点击 **安装 Codex 交接** 并确认。Magpie 在用户级 `$CODEX_HOME/hooks.json` 中注册五项钩子。所有本机 Pirten 账号共用一套注册。
+3. 在终端启动 `codex`，输入 `/hooks`，审核并信任指向 `plugins/pirten-handoff/hook.mjs` 的五项命令。重启 Codex 桌面端。
+4. 回到账号卡片，点击 **检查 Codex 交接**，确认五项均已信任，且 **Codex 自动交接** 已开启。在目标项目新建聊天。希望换窗后立即继续时，再按下方说明配置项目和 **换窗后自动继续**。
+
+**已信任 0/5** 表示 Codex 已识别注册，仍需在 `/hooks` 中完成审核。按钮显示 **修复 Codex 交接** 时，点击可补齐缺失的钩子、消除重复注册或更新脚本路径。修复后再检查一次信任状态。卡片仍显示旧按钮时，刷新用量即可。[Codex 钩子与信任说明](https://developers.openai.com/codex/hooks/)
+
+卸载供应商插件前，在任一 Pirten 账号卡片上点击 **移除 Codex 交接**，再重启 Codex。移除操作仅清理 Magpie 注册的 Pirten 命令，保留其他钩子、项目的 `HANDOFF.md` 和历史计数。
+
+### 从旧版 Codex 插件迁移
+
+仅在以前手动添加过旧插件或市场时，执行对应的移除命令。若两者都安装过，先卸载插件，再移除市场。Magpie 检测到旧插件仍在加载时会提示先卸载，以免同一事件被处理两次。
 
 ```sh
-codex plugin marketplace add Hal-Wang17/magpie-pirten --ref v0.6.0
-codex plugin add pirten-handoff@pirten-tools
+codex plugin remove pirten-handoff@pirten-tools
+codex plugin marketplace remove pirten-tools
 ```
 
-如果之前固定了更早的桌面插件版本，请先在 Magpie 更新 Pirten 供应商插件。然后依次执行 `codex plugin remove pirten-handoff@pirten-tools` 和 `codex plugin marketplace remove pirten-tools`，再运行上面的两条命令。
-
-在 Codex CLI 中输入 `/hooks`，检查并信任 `pirten-handoff` 的五个命令钩子。重启桌面端，在受信任的项目里新建聊天。计数从插件开始接收事件时算起。
+移除后回到 Magpie 账号卡片，按上面的步骤安装、审核并检查。
 
 ### 选择续接方式
 
@@ -155,7 +168,7 @@ async_compaction = false
 
 ### 在 Magpie 控制自动交接
 
-打开 **供应商 → Pirten开发者计划 → 插件选项**，设置后保存。开关对使用同一 Magpie 配置目录的 Codex 桌面插件生效。终端启动器 `pirten-codex` 单独管理自己启动的任务。
+打开 **供应商 → Pirten开发者计划 → 插件选项**，设置后保存。开关控制已注册并获信任的交接钩子。终端启动器 `pirten-codex` 单独管理自己启动的任务。
 
 | 开关 | 默认 | 作用 |
 | --- | --- | --- |
@@ -164,7 +177,7 @@ async_compaction = false
 
 自动继续要求交接开始和换窗完成时都已开启。全自动续接可能产生单独判卷的短会话。首次配置直接使用 Magpie 开关即可。旧项目仍可沿用 `.codex/pirten-handoff.json` 的 `auto_continue`，Magpie 已保存的同名开关优先，包括手动关闭。
 
-Codex 钩子读取 Magpie 的 `settings.json` 中的 `pluginOptions.pirten`。默认目录为 `~/.config/magpie`。使用自定义 `XDG_CONFIG_HOME` 时，请让两个应用指向同一目录。
+Magpie 注册时将自身配置目录传给交接脚本。钩子从该目录的 `settings.json` 读取 `pluginOptions.pirten`。更换 Magpie 配置目录或移动插件后，在卡片中修复并重新检查。
 
 ### 自动指令与任务轮次
 
@@ -192,14 +205,14 @@ Codex 的 `turn/start` 代表开始一轮任务，`new_context` 可以在同一�
 
 Pirten 建议每段至少有 2 轮真实用户交流和 15 轮助手操作，包含代码修改、工具使用与测试。有效提问、验收反馈以及分段结果由 Pirten 判定。`user` 字段本身无法保证计入有效提问。[Pirten 会话规则](https://free.pirten.com/handoff)
 
-钩子将计数、最近用量、标识符摘要和交接校验信息放在 Codex 配置目录的 `pirten-handoff` 子目录。项目根目录的 `HANDOFF.md` 由同一项目的聊天共用，里面只应记录可分享的进度。桌面插件与启动器同时安装时，启动器为自己启动的任务单独管理交接。
+钩子将计数、最近用量、标识符摘要和交接校验信息放在 Codex 配置目录的 `pirten-handoff` 子目录。项目根目录的 `HANDOFF.md` 由同一项目的聊天共用，里面只应记录可分享的进度。
 
 ## 用启动器创建独立会话
 
 准备 Node.js 22 或更高版本和可从终端调用的 `codex`。在目标项目的根目录运行下列命令，将引号中的任务替换成自己的编程任务。
 
 ```sh
-npx --yes --package="https://github.com/Hal-Wang17/magpie-pirten/archive/refs/tags/v0.16.3.tar.gz" pirten-codex "修复当前项目中失败的测试，运行测试并汇报结果"
+npx --yes --package="https://github.com/Hal-Wang17/magpie-pirten/archive/refs/tags/v0.17.0.tar.gz" pirten-codex "修复当前项目中失败的测试，运行测试并汇报结果"
 ```
 
 `npx` 从 GitHub 版本标签的源码包 获取指定版本的启动器。升级时请同时更新 Magpie 中的 Pirten 插件和上述命令的版本。启动器管理从这条命令开始的任务。
@@ -241,7 +254,9 @@ Pirten 曾对压缩请求返回 HTTP 400，提示“本站不支持上下文压�
 
 ## 开发与验证
 
-在源码目录运行 `npm test`。v0.16.3 的 189 项测试覆盖账号与密钥并存、并发同步、排队取消、流式响应、账号统计、概览隐藏项、全站模型状态、目录清空与恢复、旧版模型缓存、原生协议、客户端限制和 Codex 会话交接。
+在源码目录运行 `npm test`。测试覆盖账号与密钥并存、并发同步、排队取消、流式响应、账号统计、概览隐藏项、全站模型状态、目录清空与恢复、旧版模型缓存、原生协议、客户端限制、Codex 会话交接以及钩子注册、检查、修复和移除。
+
+v0.17.0 在隔离的 Magpie 中使用两个模拟账号验证了跨账号安装、检查、开关和移除。Windows 上的 Codex CLI 0.180.0 配合本机模拟 Responses 服务，验证了五项用户钩子的识别与信任状态、第 80 次成功生成、199,999 和 200,000 输入 tokens 边界，以及换窗、暂停、自动继续和最终验收。测试程序按交接指令生成了模拟交接文件。
 
 用隔离的 Magpie 0.1.8045 网关、合成账号和本地模拟上游验证了从 v0.15.0 升级。两个账号各限 2 时，连续 15 轮并发测试中，3 个首轮请求均按 2 + 1 分配。三账号额度从 2、1、3 调为 1、3、2 后，运行中的网关和重启后的网关都按新额度分配了 6 个并行请求。另验证了手动降低账号上限、跳过缺少目标模型的账号，以及取消排队。
 

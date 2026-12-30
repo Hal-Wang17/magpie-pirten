@@ -15,10 +15,20 @@ const events = new Set([
   "item/reasoning/summaryTextDelta", "item/reasoning/summaryPartAdded", "item/reasoning/textDelta",
 ])
 
-function spawnServer(cwd) {
-  const env = { ...process.env }
+function spawnServer(cwd, inspect = false) {
+  // The hook inspector needs the local Codex profile and executable search
+  // paths, without inheriting gateway or provider credentials from Magpie.
+  const env = inspect ? {} : { ...process.env }
+  if (inspect) {
+    for (const name of ["PATH", "HOME", "USERPROFILE", "CODEX_HOME", "XDG_CONFIG_HOME", "XDG_CACHE_HOME",
+      "SystemRoot", "ComSpec", "PATHEXT", "ProgramFiles", "ProgramData", "APPDATA", "LOCALAPPDATA",
+      "TMP", "TEMP", "TMPDIR", "WINDIR", "SystemDrive"]) {
+      if (process.env[name]) env[name] = process.env[name]
+    }
+  }
   for (const name of ["CODEX_THREAD_ID", "CODEX_SESSION_ID", "CODEX_TURN_ID"]) delete env[name]
-  const args = ["app-server", "--stdio", "--disable", "async_compaction"]
+  const args = ["app-server", "--stdio"]
+  if (!inspect) args.push("--disable", "async_compaction")
   const options = { cwd, env, windowsHide: true, stdio: ["pipe", "pipe", "ignore"] }
   if (process.platform !== "win32") return spawn("codex", args, options)
 
@@ -128,11 +138,33 @@ export class AppServer extends EventEmitter {
   }
 
   async initialize() {
-    await this.request("initialize", {
+    const info = await this.request("initialize", {
       clientInfo: { name: "pirten_codex", title: "Pirten Codex", version: packageInfo.version },
       capabilities: { experimentalApi: true, requestAttestation: false },
     })
     this.#send({ method: "initialized", params: {} })
+    return info
+  }
+
+  static async inspectHooks(cwd, signal) {
+    const server = new AppServer(cwd, spawnServer(cwd, true))
+    const stop = () => server.stop(new Error("Codex 交接检查已中止"))
+    const timeout = setTimeout(stop, 12_000)
+    signal?.addEventListener("abort", stop, { once: true })
+    try {
+      signal?.throwIfAborted()
+      const { codexHome } = await server.initialize()
+      const { data: [listing] } = await server.request("hooks/list", { cwds: [cwd] })
+      const features = await server.request("experimentalFeature/list", {
+        names: ["hooks", "token_budget"],
+      }).catch(() => ({}))
+      const enabled = name => features.data?.find(feature => feature.name === name)?.enabled
+      return { codexHome, listing, hooksEnabled: enabled("hooks"), tokenBudget: enabled("token_budget") }
+    } finally {
+      clearTimeout(timeout)
+      signal?.removeEventListener("abort", stop)
+      await server.close()
+    }
   }
 
   async request(method, params) {

@@ -1,8 +1,8 @@
 import { isUtf8 } from "node:buffer"
-import { randomUUID } from "node:crypto"
-import { link, lstat, open, readFile, rename, rm } from "node:fs/promises"
+import { lstat, readFile } from "node:fs/promises"
 import { isAbsolute, join } from "node:path"
 import { withAccountLock } from "./account-lock.mjs"
+import { saveConfig } from "./config-file.mjs"
 
 export const MODEL_ROW = "可用模型"
 const hiddenKey = "pirten|" + MODEL_ROW
@@ -53,29 +53,6 @@ async function readSettings(file) {
   return { info, source, rows: hiddenRows(source) }
 }
 
-async function saveSettings(directory, file, info, source, next) {
-  const temp = join(directory, ".pirten-overview-" + randomUUID())
-  const handle = await open(temp, "wx", 0o600)
-  try {
-    try {
-      await handle.writeFile(next)
-      await handle.sync()
-    } finally {
-      await handle.close()
-    }
-    if (info) {
-      // A concurrent save by Magpie takes precedence over this migration.
-      if (await readFile(file, "utf8") !== source) return false
-      await rename(temp, file)
-    } else {
-      await link(temp, file)
-    }
-    return true
-  } finally {
-    await rm(temp, { force: true })
-  }
-}
-
 async function configure(directory) {
   const file = join(directory, "settings.json")
   const current = await readSettings(file)
@@ -86,7 +63,7 @@ async function configure(directory) {
     if (!rows || rows.includes(hiddenKey)) return rows
     if (info && (info.nlink !== 1 || !(info.mode & 0o200))) return
     const next = addModelRow(source, rows)
-    if (next && await saveSettings(directory, file, info, source, next)) return [hiddenKey, ...rows]
+    if (next && await saveConfig(file, info, source, next)) return [hiddenKey, ...rows]
   })
 }
 
