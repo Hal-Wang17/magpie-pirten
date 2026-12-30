@@ -2,7 +2,7 @@ import { createHash } from "node:crypto"
 import { WebError } from "./routes.mjs"
 import { readDashboardPage } from "./browser.mjs"
 import { startChromeImport, startChromeLogin } from "./chrome-login.mjs"
-import { matchStatusModels, modelRoutes, publicModels, savedRoutes } from "./models.mjs"
+import { listedModels, modelRoutes, publicModels, savedRoutes } from "./models.mjs"
 
 const site = "https://free.pirten.com"
 const dashboardActions = [
@@ -62,16 +62,11 @@ function hourRate(value, samples) {
 }
 
 export function modelRows(routes, metrics = []) {
-  if (!routes.length) return []
   const models = new Map()
-  for (const entry of modelRoutes(matchStatusModels(routes, metrics)).values()) {
+  for (const entry of modelRoutes(routes).values()) {
     const id = entry.model.id
     if (routes.some(route => route.key && id.includes(route.key))) continue
-    if (!models.has(id) || entry.route.modelSource !== "status") models.set(id, entry)
-  }
-  if (!models.size) {
-    const denied = routes.every(route => route.modelSource === "denied")
-    return [row("可用模型", denied ? "目录授权被拒绝" : "请刷新模型目录")]
+    models.set(id, entry)
   }
   // Magpie groups Overview visibility by window name. Keep it stable across
   // accounts and refreshes while each model has its own native text item.
@@ -86,7 +81,6 @@ export function modelRows(routes, metrics = []) {
       "全站 1h 降智率 " + degraded, "正常率 " + hourRate(data?.normal_1h, data?.samples),
       "样本 " + count(data?.samples),
     ]
-    if (entry.route.modelSource === "status") details.push("官网分组匹配")
     rows.push(row("可用模型", details.join(" · ")))
   }
   return rows
@@ -254,7 +248,7 @@ export function webAccount({
     if (account?.metadata?.pirtenOwner && account.metadata.pirtenOwner !== result.owner) {
       throw new WebError("登录账号与原账号不同，请在 Magpie 中单独添加账号")
     }
-    const verified = matchStatusModels(await discover(routes, signal), result.modelMetrics)
+    const verified = await discover(routes, signal)
     signal?.throwIfAborted()
     if (!verified.length) throw new WebError("未能读取可用线路，请重新登录")
     const primary = verified.find(route => route.id === account?.metadata?.pirtenRoute)
@@ -343,13 +337,6 @@ export function webAccount({
     return pending.get(id)
   }
 
-  async function modelStatus(auth, signal) {
-    const { pirtenProfile: profile, pirtenOwner: owner, pirtenLogin } = auth.metadata ?? {}
-    if (!profile || !owner || pirtenLogin !== "chrome-account" || apiOrigin !== site) return []
-    const reading = await readAccount(auth, signal, false)
-    return reading.metrics
-  }
-
   async function usage(getAuth, _provider, { signal, asked } = {}) {
     const auth = await getAuth()
     if (!(auth?.key || auth?.access)) return { error: "请先登录 Pirten", windows: [] }
@@ -378,7 +365,7 @@ export function webAccount({
         const { models, modelSource } = auth.pirten
         routes.push({ id: "single", key: auth.key || auth.access, models, modelSource })
       }
-      const metrics = routes.some(route => route.models?.length) ? await keyMetrics(signal, asked) : []
+      const metrics = routes.some(route => listedModels(route).length) ? await keyMetrics(signal, asked) : []
       return { ...result, windows: [...result.windows, ...modelRows(routes, metrics)] }
     }
     const { card, metrics } = await readAccount(auth, signal, asked)
@@ -421,5 +408,5 @@ export function webAccount({
     return { url: site + "/" + (usageLink ? "usage" : id) }
   }
 
-  return { chromeMethod, usage, same, action, modelStatus }
+  return { chromeMethod, usage, same, action }
 }

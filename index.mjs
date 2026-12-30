@@ -2,7 +2,7 @@ import { isDesktopMessage } from "./plugins/pirten-handoff/messages.mjs"
 import { webAccount } from "./account.mjs"
 import { accountQueues, DEFAULT_CONCURRENCY, storedLimit } from "./concurrency.mjs"
 import { syncGatewayLimit } from "./gateway-limits.mjs"
-import { CONTEXT_WINDOW, checkClient, discoverModels, matchStatusModels, nativeCatalog, routingStamp, savedRoutes, selectedRoute } from "./models.mjs"
+import { CONTEXT_WINDOW, checkClient, discoverModels, listedModels, nativeCatalog, routingStamp, savedRoutes, selectedRoute } from "./models.mjs"
 
 export { CONTEXT_WINDOW }
 export const PROVIDER = "pirten"
@@ -12,25 +12,6 @@ const SDK = "@ai-sdk/openai"
 const WEBSITE = "https://free.pirten.com/"
 const KEYS_URL = WEBSITE + "contribute"
 const API = WEBSITE + "v1"
-
-function modelCatalog(baseUrl) {
-  return {
-    [MODEL]: {
-      id: MODEL,
-      name: "GPT-6.3 Astra",
-      api: { id: MODEL, url: baseUrl, npm: SDK },
-      provider: { npm: SDK, api: baseUrl },
-      limit: { context: CONTEXT_WINDOW, output: 128000 },
-      reasoning: true,
-      tool_call: true,
-      modalities: { input: ["text"], output: ["text"] },
-      capabilities: {
-        reasoning: true, temperature: false, attachment: false, toolcall: true,
-        input: { text: true }, output: { text: true },
-      },
-    },
-  }
-}
 
 function keyOf(auth) {
   const key = auth?.key ?? auth?.access
@@ -160,43 +141,30 @@ export const PirtenPlugin = async (input = {}, options = {}) => {
     await saveLimit(auth, queues.observe(auth, quality))
   }
 
-  async function singleKeyModels(auth, signal, refresh) {
-    const key = keyOf(auth)
-    if (!key) return modelCatalog(baseUrl)
-    let route = { id: "single", name: "API Key", key, models: auth.pirten?.models, modelSource: auth.pirten?.modelSource }
-    if (refresh) {
-      const [listed] = await discoverModels([route], baseUrl, fetchImpl, signal)
-      if (listed !== route) await saveAccount(auth, { models: listed.models, modelSource: listed.modelSource })
-      route = listed
-    }
-    if (route.modelSource === "denied") return {}
-    return route.models?.length ? nativeCatalog([route], baseUrl) : modelCatalog(baseUrl)
-  }
-
   async function models(_provider, { auth, signal, local, refresh } = {}) {
     if (auth?.metadata?.pirtenOwner && keyOf(auth)) {
       queues.queueFor(auth)
       if (!local && (refresh || !auth.pirten?.gatewayLimit)) await saveLimit(auth, storedLimit(auth))
     }
     const routes = savedRoutes(auth)
-    if (!routes.length) return singleKeyModels(auth, signal, refresh && !local)
+    const single = !routes.length
+    if (single) {
+      const key = keyOf(auth)
+      if (!key) return {}
+      routes.push({ id: "single", name: "API Key", key, models: auth.pirten?.models, modelSource: auth.pirten?.modelSource })
+    }
     const stamp = routingStamp(routes)
     const cached = directories.get(stamp)
     if (local) return nativeCatalog(discovered.get(stamp) ?? routes, baseUrl)
     if (!refresh && cached && Date.now() - cached.at < 300_000) return cached.models
-    if (!refresh && routes.every(route => route.models?.length)) return nativeCatalog(routes, baseUrl)
-    let listed = await discoverModels(routes, baseUrl, fetchImpl, signal)
-    if (listed.some(route => route.modelSource === "status" || (!route.models?.length && route.modelSource !== "denied"))) {
-      listed = matchStatusModels(listed, await web.modelStatus(auth, signal))
-    }
+    if (!refresh && routes.every(route => listedModels(route).length)) return nativeCatalog(routes, baseUrl)
+    const listed = await discoverModels(routes, baseUrl, fetchImpl, signal)
     signal?.throwIfAborted()
     const catalog = nativeCatalog(listed, baseUrl)
-    if (!Object.keys(catalog).length && !listed.some(route => route.modelSource === "denied")) {
-      throw new Error("未能获取当前账号的模型目录，请在 Magpie 刷新模型或重新登录")
-    }
     const nextStamp = routingStamp(listed)
     if (nextStamp !== stamp) {
-      await saveAccount(auth, { routes: listed })
+      const fields = single ? { models: listed[0].models, modelSource: listed[0].modelSource } : { routes: listed }
+      await saveAccount(auth, fields)
       // Restoring an earlier catalog can reuse a stamp that cached a denial.
       discovered.delete(nextStamp)
       directories.delete(nextStamp)
@@ -303,7 +271,7 @@ export const PirtenPlugin = async (input = {}, options = {}) => {
         npm: SDK,
         api: baseUrl,
         passthrough: true,
-        models: await models(),
+        models: {},
       }
     },
     auth: {

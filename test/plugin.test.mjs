@@ -34,7 +34,7 @@ async function fixture(handler, options = {}, context = {}) {
   return { calls, auth, fetch: client.fetch, send: () => client.fetch(api, { method: "POST", body }) }
 }
 
-test("Magpie 注册单模型和登录选项，并发由插件按账号管理", async () => {
+test("Magpie 注册登录选项，未读取账号目录前没有默认模型", async () => {
   assert.equal(plugin, PirtenPlugin)
   const hooks = await plugin()
   const config = { provider: { pirten: { custom: 1 }, other: {} } }
@@ -45,10 +45,9 @@ test("Magpie 注册单模型和登录选项，并发由插件按账号管理", a
   assert.equal(provider.website, "https://free.pirten.com/")
   assert.equal(provider.keysUrl, "https://free.pirten.com/contribute")
   assert.equal(provider.name, "Pirten开发者计划")
-  assert.deepEqual(Object.keys(provider.models), [model])
+  assert.deepEqual(provider.models, {})
   assert.deepEqual(provider.models, await hooks.provider.models())
-  assert.deepEqual(provider.models[model].api, { id: model, url: base, npm: "@ai-sdk/openai" })
-  assert.equal(provider.models[model].limit.context, 250000)
+  assert.deepEqual(await hooks.provider.models({}, { auth: { key: "fixture" }, local: true }), {})
   assert.equal(hooks.provider.id, "pirten")
   assert.equal(hooks.provider.localModels, true)
   assert.equal(hooks.auth.provider, "pirten")

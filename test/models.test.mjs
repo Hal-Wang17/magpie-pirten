@@ -2,7 +2,7 @@ import assert from "node:assert/strict"
 import { randomUUID } from "node:crypto"
 import test from "node:test"
 import plugin from "../index.mjs"
-import { checkClient, discoverModels, matchStatusModels, modelRoutes, nativeCatalog, protocolOf, publicModels } from "../models.mjs"
+import { checkClient, discoverModels, modelRoutes, nativeCatalog, protocolOf } from "../models.mjs"
 
 function routes() {
   return [
@@ -123,7 +123,7 @@ test("模型列表仅发 GET，按线路密钥查询并丢弃响应中的无关�
   assert.ok(!Object.hasOwn(result[1].models[0], "secret"))
 })
 
-test("目录网络失败保留已核实目录，Gemini 优先读取原生模型", async () => {
+test("查询失败的线路清空旧目录，Gemini 优先读取原生模型", async () => {
   const data = routes()
   const seen = []
   const listed = await discoverModels(data, "https://example.org/v1", async target => {
@@ -132,43 +132,48 @@ test("目录网络失败保留已核实目录，Gemini 优先读取原生模型"
     if (url.includes("v1beta")) return Response.json({ models: [{ name: "models/gemini-4-neon" }] })
     return new Response("", { status: 404 })
   })
-  assert.deepEqual(listed[0], data[0])
+  assert.deepEqual(listed[0].models, [])
   assert.deepEqual(listed[1].models, [{ id: "gemini-4-neon" }])
   assert.equal(seen.filter(url => url.includes("v1beta")).length, 1)
 })
 
-test("旧账号按已导入分组匹配官网模型，刷新后可离线列出并用 Neon 的 Gemini 协议", async () => {
-  const [openai, google] = routes().map(({ id, name, key }) => ({ id, name, key }))
-  google.name = "Gemini 4 Neon（限 Gemini CLI / OpenCode）"
+test("旧账号的分组推测不能用于目录或路由，只有实际查询到的线路可以恢复", async () => {
+  const [openai, google] = routes()
+  google.modelSource = "status"
   const auth = { access: openai.key, metadata: { pirtenLogin: "chrome-account", pirtenProfile: randomUUID(), pirtenOwner: randomUUID() },
     pirten: { version: 1, routes: [openai, google] } }
-  const neon = "gemini-4-neon-high"
-  const metrics = publicModels([
-    { name: "gpt-6.3-astra" }, { name: "gpt-6.2-sol" }, { name: neon, status: "healthy", speed: 81.6 },
-    { name: "gemini-other" }, { name: "claude-other" }, { name: "free-form text" },
-  ])
+  const neon = google.models[0].id
   const calls = []
+  let available = false
   let saved
   const hooks = await plugin({ client: { auth: { set: async ({ body }) => { saved = body } } } }, {
-    dashboard: async ({ owner }) => ({ owner, modelMetrics: metrics }),
     fetch: async (url, options) => {
       calls.push([new URL(url).pathname, options])
       if (options.method === "POST") return Response.json({})
+      if (options.headers.authorization === "Bearer " + openai.key) return Response.json({ data: openai.models })
+      if (available) return Response.json({ models: google.models })
       return new Response("", { status: 503 })
     },
   })
-  const catalog = await hooks.provider.models({}, { auth, refresh: true })
-  assert.deepEqual(Object.keys(catalog), ["gpt-6.3-astra", "gpt-6.2-sol", neon])
-  for (const model of Object.values(catalog)) assert.equal(model.limit.context, 250_000)
-  assert.equal(catalog[neon].api.npm, "@ai-sdk/google")
-  assert.deepEqual(calls.map(([path]) => path), ["/v1/models", "/v1beta/models", "/v1/models"])
-  assert.equal(saved.pirten.routes[1].modelSource, "status")
-  const offline = await plugin({}, { fetch: () => assert.fail("本地目录不联网") })
-  assert.deepEqual(await offline.provider.models({}, { auth: saved, local: true }), catalog)
   const loaded = await hooks.auth.loader(() => auth)
   const send = caller => loaded.fetch("https://free.pirten.com/v1beta/models/" + neon + ":generateContent", {
     method: "POST", body: "{}", headers: { "x-magpie-caller-agent": caller },
   })
+  const local = await hooks.provider.models({}, { auth, local: true })
+  assert.deepEqual(Object.keys(local), ["gpt-6.3-astra"])
+  await assert.rejects(send("opencode"), /未提供此模型/)
+  assert.equal(calls.length, 0)
+  assert.deepEqual(await hooks.provider.models({}, { auth }), local)
+  assert.deepEqual(calls.map(([path]) => path), ["/v1/models", "/v1beta/models", "/v1/models"])
+  assert.deepEqual(saved.pirten.routes[1].models, [])
+  assert.equal(saved.pirten.routes[1].modelSource, undefined)
+  await assert.rejects(send("opencode"), /未提供此模型/)
+  available = true
+  const catalog = await hooks.provider.models({}, { auth, refresh: true })
+  assert.deepEqual(Object.keys(catalog), ["gpt-6.3-astra", neon])
+  assert.equal(catalog[neon].api.npm, "@ai-sdk/google")
+  const offline = await plugin({}, { fetch: () => assert.fail("本地目录不联网") })
+  assert.deepEqual(await offline.provider.models({}, { auth: saved, local: true }), catalog)
   await assert.rejects(send("codex"), /仅支持/)
   for (const caller of ["gemini", "opencode"]) {
     await send(caller)
@@ -176,19 +181,47 @@ test("旧账号按已导入分组匹配官网模型，刷新后可离线列出�
   }
 })
 
-test("公开状态只补足对应分组，保留密钥明确清单和拒绝状态", async () => {
+test("目录拒绝时隐藏该线路，原生目录为空时仍可使用通用目录的同协议模型", async () => {
   const [openai, google] = routes()
-  const metrics = publicModels([{ name: "gpt-6.2-sol" }, { name: "gemini-4-neon-high" }])
   const unknown = { id: "unknown", name: "其他", key: randomUUID() }
   const denied = await discoverModels([google], "https://example.org/v1", async () => Response.json({}, { status: 403 }))
-  const mapped = matchStatusModels([openai, unknown, ...denied], metrics)
-  assert.deepEqual([...modelRoutes(mapped).keys()], ["gpt-6.3-astra"])
-  assert.equal(mapped[2].modelSource, "denied")
+  assert.deepEqual([...modelRoutes([openai, unknown, ...denied]).keys()], ["gpt-6.3-astra"])
+  assert.equal(denied[0].modelSource, "denied")
   const fresh = await discoverModels([google], "https://example.org/v1", async url => {
     if (String(url).includes("v1beta")) return Response.json({ models: [] })
     return Response.json({ data: { models: ["gpt-6.2-sol", "gemini-4-neon-high", { id: "gemini-4-neon-high" }] } })
   })
   assert.deepEqual(fresh[0].models, [{ id: "gemini-4-neon-high" }])
+})
+
+test("网页和独立密钥目录为空或查询失败时清除缓存，下次成功后恢复", async () => {
+  const [route] = routes()
+  for (const pirten of [{ models: route.models }, { routes: [route] }]) {
+    const initial = { key: route.key, pirten }
+    let saved = initial
+    let reply
+    const hooks = await plugin({ client: { auth: { set: async ({ body }) => { saved = body } } } }, {
+      fetch: async () => reply(),
+    })
+    for (const failure of [
+      () => Response.json({ data: [] }),
+      () => Response.json({ data: [{ id: "invalid model" }] }),
+      () => Response.json({ success: false, data: route.models }),
+      () => Response.json({ error: { code: "forbidden" }, models: route.models }),
+      () => new Response("", { status: 429 }),
+      () => { throw new Error("offline") },
+    ]) {
+      reply = failure
+      assert.deepEqual(await hooks.provider.models({}, { auth: saved, refresh: true }), {})
+      assert.deepEqual(await hooks.provider.models({}, { auth: initial, local: true }), {})
+      const restarted = await plugin()
+      assert.deepEqual(await restarted.provider.models({}, { auth: saved, local: true }), {})
+      reply = () => Response.json({ data: route.models })
+      const restored = await hooks.provider.models({}, { auth: saved, refresh: true })
+      assert.deepEqual(Object.keys(restored), ["gpt-6.3-astra"])
+      assert.deepEqual(await hooks.provider.models({}, { auth: saved, local: true }), restored)
+    }
+  }
 })
 
 test("独立密钥刷新目录后，账号行只展示此密钥的模型和公开健康数据", async () => {

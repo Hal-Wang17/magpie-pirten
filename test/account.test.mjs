@@ -17,6 +17,8 @@ const account = () => ({ access: randomUUID(), metadata: { pirtenProfile: random
 
 test("合并账号只有一张汇总卡，统计失败时保留带时间的快照和全部模型凭据", async () => {
   const data = fixture()
+  data.routes[0].name = "Gemini 4 Neon"
+  data.modelMetrics = publicModels([{ name: "gemini-4-neon-high", status: "healthy" }])
   let fail = false
   const web = webAccount({
     chromeImport: loginWith(data, data.routes, true),
@@ -30,9 +32,10 @@ test("合并账号只有一张汇总卡，统计失败时保留带时间的快�
   const card = await web.usage(() => saved)
   assert.equal(card.plan, "Pirten · 账号统计")
   assert.equal(saved.metadata.plan, card.plan)
-  assert.equal(card.windows.length, 11)
-  assert.deepEqual(card.windows.slice(0, 10), usageCard(data).windows)
-  assert.deepEqual(modelLines(card), ["请刷新模型目录"])
+  assert.deepEqual(card.windows, usageCard(data).windows)
+  assert.deepEqual(modelLines(card), [])
+  assert.equal(saved.pirten.routes.length, 2)
+  assert.ok(saved.pirten.routes.every(route => !route.models?.length))
   assert.equal(card.windows.filter(item => item.name === "通过率").length, 1)
   assert.equal(fields(card)["合格 / 已判会话"], "4 / 6")
   assert.doesNotMatch(JSON.stringify(card), /线路|倍率|×/)
@@ -97,9 +100,10 @@ test("两个账号并行刷新时各自保留自己的模型，公开状态变�
   const second = account()
   const { routes } = fixture()
   routes[0].name = "Gemini 4 Neon"
+  routes[0].models = [{ id: "gemini-4-neon-high" }]
   routes[1].models = [{ id: "gpt-6.2-sol" }]
   first.pirten = { routes }
-  second.pirten = { routes: [routes[1]] }
+  second.pirten = { routes: [{ ...routes[0], modelSource: "status" }, routes[1]] }
   let samples = 23
   const web = webAccount({ dashboard: async ({ owner }) => ({
     owner, quality, stats,
@@ -110,7 +114,7 @@ test("两个账号并行刷新时各自保留自己的模型，公开状态变�
   }) })
   const [one, two] = await Promise.all([web.usage(() => first), web.usage(() => second)])
   assert.equal(modelLines(one).length, 2)
-  assert.match(modelLines(one)[0], /^gemini-4-neon-high .*样本 23 · 官网分组匹配$/)
+  assert.match(modelLines(one)[0], /^gemini-4-neon-high .*样本 23$/)
   assert.deepEqual(modelLines(two), modelLines(one).slice(1))
   assert.doesNotMatch(modelLines(two)[0], /官网分组匹配/)
   samples = 51
@@ -126,7 +130,8 @@ test("目录拒绝或模型名含有线路密钥时，账号行隐藏相关模�
   const { routes } = fixture()
   const metrics = publicModels([{ name: "gpt-6.2-sol", status: "healthy" }])
   const denied = { ...routes[0], name: "OpenAI", modelSource: "denied", models: [{ id: "gpt-6.2-sol" }] }
-  assert.deepEqual(modelRows([denied], metrics), [{ name: "可用模型", display: "目录授权被拒绝", aside: true }])
+  assert.deepEqual(modelRows([denied], metrics), [])
+  assert.deepEqual(modelRows([{ ...denied, modelSource: "status" }], metrics), [])
   routes[0].models = [{ id: "gpt-" + routes[1].key }, { id: "gpt-6.2-sol" }]
   const rows = modelRows(routes, metrics)
   assert.equal(rows.length, 1)

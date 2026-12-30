@@ -55,20 +55,10 @@ export function publicModels(items) {
   return [...models.values()]
 }
 
-// A public health reading is a candidate only for an imported matching group.
-// Never expand a key's explicit allowlist or infer access for an unknown group.
-export function matchStatusModels(routes, metrics = []) {
-  if (!metrics.length) return routes
-  return routes.map(route => {
-    if (route.modelSource === "denied" || (route.models?.length && route.modelSource !== "status")) return route
-    const protocol = groupProtocol(route)
-    if (!protocol) return route
-    const neon = protocol === "gemini" && /\bneon\b/i.test(route.name)
-    const models = metrics.filter(({ id }) => modelProtocol(id) === protocol &&
-      (!neon || /(?:^|-)neon(?:-|$)/i.test(id)) && !id.includes(route.key)).map(({ id }) => ({ id }))
-    if (!models.length) return route
-    return { ...route, models, modelSource: "status" }
-  })
+// Older logins may contain guesses from the public status page. Only a
+// successful directory lookup stores models without a source marker.
+export function listedModels(route) {
+  return !route.modelSource && Array.isArray(route.models) ? route.models : []
 }
 
 export function clientRestrictions(route) {
@@ -85,6 +75,7 @@ export function clientRestrictions(route) {
 }
 
 function selectedModels(body, route) {
+  if (body?.error || body?.success === false) return []
   const data = body?.data ?? body
   const items = Array.isArray(data) ? data : data?.models ?? data?.items
   if (!Array.isArray(items)) return []
@@ -110,6 +101,7 @@ async function discoverRoute(route, baseUrl, fetchImpl, signal) {
   const protocol = groupProtocol(route)
   const endpoints = protocol === "gemini" ? [google, common] : route.id === "single" ? [common, google] : [common]
   const headers = { authorization: "Bearer " + route.key, accept: "application/json" }
+  const { modelSource, ...base } = route
   for (const url of endpoints) {
     signal?.throwIfAborted()
     const timeout = AbortSignal.timeout(4_000)
@@ -128,16 +120,12 @@ async function discoverRoute(route, baseUrl, fetchImpl, signal) {
         continue
       }
       const models = selectedModels(await response.json(), route)
-      if (models.length) {
-        const { modelSource, ...rest } = route
-        return { ...rest, models }
-      }
+      if (models.length) return { ...base, models }
     } catch {
       signal?.throwIfAborted()
     }
   }
-  // A short outage must not erase a previously verified directory.
-  return route
+  return { ...base, models: [] }
 }
 
 export async function discoverModels(routes, baseUrl, fetchImpl, signal) {
@@ -154,8 +142,7 @@ export async function discoverModels(routes, baseUrl, fetchImpl, signal) {
 export function modelRoutes(routes) {
   const entries = new Map()
   for (const route of routes) {
-    if (route.modelSource === "denied" || !Array.isArray(route.models)) continue
-    for (const model of route.models) {
+    for (const model of listedModels(route)) {
       if (typeof model?.id !== "string" || !allowedModel.test(model.id)) continue
       const alias = entries.has(model.id) ? model.id + "@" + route.id.slice(0, 12) : model.id
       entries.set(alias, { model, route, id: alias, protocol: protocolOf(model, route) })

@@ -6,15 +6,16 @@
 
 在 Pirten 开发者计划完成注册、成年核验与签约，生成 API Key。计划面向个人非敏感编程，脱敏后的对话可按签约授权用于训练、评测及商业许可。[申请 API Key](https://free.pirten.com/contribute)
 
-在 Magpie 中添加供应商插件，然后选择登录方式。使用 Codex 时，最后一条命令可将模型设为 `pirten/gpt-6.3-astra`。其他接入 Magpie 且支持 Responses 的客户端也可以使用该模型。
+在 Magpie 中添加供应商插件，登录后刷新模型目录。如果目录列出了 `gpt-6.3-astra`，可用最后一条命令让 Codex 使用该模型。其他接入 Magpie 且支持 Responses 的客户端也可以使用该模型。
 
 ```sh
 magpie plugin add github:Hal-Wang17/magpie-pirten
 magpie plugin login pirten
+magpie provider refresh pirten
 magpie codex pirten/gpt-6.3-astra
 ```
 
-供应商名为 **Pirten开发者计划**，模型端点为 `https://free.pirten.com/v1/responses`。v0.16.1 提供两种登录方式，模型请求使用你在官网创建的 API Key。
+供应商名为 **Pirten开发者计划**，模型端点为 `https://free.pirten.com/v1/responses`。v0.16.2 提供两种登录方式，模型请求使用你在官网创建的 API Key。
 
 ### API Key 登录（第 1 项）
 
@@ -61,15 +62,15 @@ Chrome 登录后，每个官网账号对应一条 Magpie 账号记录。供应�
 
 从 v0.16.1 起，所有 Pirten 模型的上下文窗口默认设为 **250K（250,000 tokens）**，包括以后新增的模型和同一模型的不同线路别名。Magpie 中手动设置的上下文窗口优先，恢复默认后使用 250K。最大输出按各模型的规格设置。
 
-升级后，在 Magpie 刷新一次 Pirten 的模型目录，或运行以下命令，让已缓存的模型也采用新默认值。
+升级到 v0.16.2 后，在 Magpie 刷新一次 Pirten 的模型目录，或运行以下命令，更新各账号的模型清单。
 
 ```sh
 magpie provider refresh pirten
 ```
 
-- **密钥目录**优先使用每条线路的模型清单。Gemini 分组先查 `/v1beta/models`，必要时再查 `/v1/models`。临时网络故障时保留已获取的清单。
-- **官网分组匹配**用于网页账号。某个分组暂时取不到目录时，插件会从官网公开状态页匹配该分组的候选模型。比如 Gemini 4 Neon 分组可匹配 `gemini-4-neon-high`。实际调用权限由 Pirten 决定。明确的密钥清单和授权拒绝优先于分组匹配。
-- **独立 API Key** 只显示该密钥在刷新时获取的模型。
+网页账号和独立 API Key 都只展示线路目录成功返回的模型。Gemini 线路先查 `/v1beta/models`，必要时再查 `/v1/models`。插件会忽略旧版根据分组推测的模型。
+
+如果某条线路的目录为空、授权被拒或查询失败，刷新后该线路的模型会从账号和模型列表中消失。线路仍保存在账号中，下次刷新成功后即可重新显示。所有线路都为空时，账号只展示统计信息。
 
 ### 按账号控制并发
 
@@ -87,7 +88,7 @@ magpie provider refresh pirten
 
 在 **供应商 → Pirten开发者计划** 展开账号。网页账号显示通过率、合格 / 已判会话、并发上限、平均响应，以及今日和累计的请求、消费、Token 数。独立 API Key 显示该密钥的用量和平均响应。[Pirten 控制台](https://free.pirten.com/dashboard)
 
-**可用模型** 直接列在所属账号的统计下方。相同模型 ID 合并为一条，每条显示模型名称、状态、首字延迟、输出速度、降智率、正常率和样本量。通过官网分组匹配的模型会标注来源。每个模型使用一条原生文本项，换行由 Magpie 根据窗口宽度处理。[Pirten 模型状态](https://free.pirten.com/model-status)
+**可用模型** 直接列在所属账号的统计下方。相同模型 ID 合并为一条。公开状态页仅为目录中的模型补充状态、首字延迟、输出速度、降智率、正常率和样本量。每个模型使用一条原生文本项，换行由 Magpie 根据窗口宽度处理。[Pirten 模型状态](https://free.pirten.com/model-status)
 
 降智率和正常率来自公开接口 `/contribute/model-status`，统计范围为 Pirten 全站最近一小时。样本量为零时显示“暂无样本”，有样本且降智率为零时显示 `0.0%`，缺失值显示“—”。账号通过率采用官网的个人会话判卷数据。
 
@@ -98,7 +99,7 @@ magpie provider refresh pirten
 | Chrome 自动导入 | 通过保留的 Chrome 身份读取账号质量、并发和总用量。插件缓存完整统计 60 秒 |
 | API Key 登录 | 通过 `GET /v1/usage` 查询当前密钥的请求、消费、Token 和平均响应。刷新模型目录后可查看该密钥对应的模型 |
 
-更新后点击账号旁的刷新按钮，或运行 `magpie quota refresh pirten`。Magpie 0.1.7926 的命令行会在 30 秒内复用上一次刷新结果。
+刷新模型目录后，点击账号旁的刷新按钮，或运行 `magpie quota refresh pirten`。如果卡片仍显示旧数据，等上次统计刷新过去 30 秒后再刷新一次。
 
 登录时，系统 Chrome 使用独立资料目录，验证和登录由官网完成。插件通过仅本机可连接的 CDP，在同一个官网页面中读取 `/api/v1/auth/me`、`/contribute/quality`、`/api/v1/usage/dashboard/stats`、`/api/v1/groups/available` 和 `/api/v1/keys`。账号标识在本地计算摘要，API Key 只在导入时进入内存并写入 Magpie 账号。日志、错误提示和卡片元数据只包含必要的状态及统计。网站密码和二次验证码只在官网输入。
 
@@ -124,7 +125,7 @@ magpie provider refresh pirten
 
 ## 在 Codex 桌面端交接
 
-使用桌面交接时，请使用 **Magpie 的 `magpie-pirten` v0.16.1 和 Codex 的 `pirten-handoff` v0.6.0**。已安装桌面交接插件 v0.6.0 时，只需更新 Magpie 供应商插件。选择 `pirten/gpt-6.3-astra` 开始聊天。达到 **80 次成功生成** 或 **最近一次输入 200,000 tokens** 时，先满足的条件触发交接。
+使用桌面交接时，请使用 **Magpie 的 `magpie-pirten` v0.16.2 和 Codex 的 `pirten-handoff` v0.6.0**。已安装桌面交接插件 v0.6.0 时，只需更新 Magpie 供应商插件。选择 `pirten/gpt-6.3-astra` 开始聊天。达到 **80 次成功生成** 或 **最近一次输入 200,000 tokens** 时，先满足的条件触发交接。
 
 准备 Node.js 22 或更高版本，以及支持 `PostModelRequest` 的 Codex 版本。原聊天换窗还需要内置的 `new_context` 工具。在与桌面端共用配置目录的终端运行以下命令。
 
@@ -196,7 +197,7 @@ Pirten 建议每段至少有 2 轮真实用户交流和 15 轮助手操作，包
 准备 Node.js 22 或更高版本和可从终端调用的 `codex`。在目标项目的根目录运行下列命令，将引号中的任务替换成自己的编程任务。
 
 ```sh
-npx --yes --package="https://github.com/Hal-Wang17/magpie-pirten/archive/refs/tags/v0.16.1.tar.gz" pirten-codex "修复当前项目中失败的测试，运行测试并汇报结果"
+npx --yes --package="https://github.com/Hal-Wang17/magpie-pirten/archive/refs/tags/v0.16.2.tar.gz" pirten-codex "修复当前项目中失败的测试，运行测试并汇报结果"
 ```
 
 `npx` 从 GitHub 版本标签的源码包 获取指定版本的启动器。升级时请同时更新 Magpie 中的 Pirten 插件和上述命令的版本。启动器管理从这条命令开始的任务。
@@ -238,7 +239,7 @@ Pirten 曾对压缩请求返回 HTTP 400，提示“本站不支持上下文压�
 
 ## 开发与验证
 
-在源码目录运行 `npm test`。v0.16.1 的 185 项测试覆盖账号与密钥并存、并发同步、排队取消、流式响应、账号统计、全站模型状态、模型目录、原生协议、客户端限制和 Codex 会话交接。
+在源码目录运行 `npm test`。v0.16.2 的 186 项测试覆盖账号与密钥并存、并发同步、排队取消、流式响应、账号统计、全站模型状态、目录清空与恢复、旧版模型缓存、原生协议、客户端限制和 Codex 会话交接。
 
 用隔离的 Magpie 0.1.8045 网关、合成账号和本地模拟上游验证了从 v0.15.0 升级。两个账号各限 2 时，连续 15 轮并发测试中，3 个首轮请求均按 2 + 1 分配。三账号额度从 2、1、3 调为 1、3、2 后，运行中的网关和重启后的网关都按新额度分配了 6 个并行请求。另验证了手动降低账号上限、跳过缺少目标模型的账号，以及取消排队。
 
