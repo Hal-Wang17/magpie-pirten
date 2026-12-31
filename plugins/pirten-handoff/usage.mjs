@@ -41,18 +41,25 @@ export function recordDesktopUsage(previous, event) {
   const input = event.token_usage?.input_tokens
   const inputTokens = Number.isSafeInteger(input) && input >= 0 ? input : previous?.inputTokens ?? 0
   const count = (previous?.count ?? 0) + 1
-  return {
-    ...previous,
+  // A review can finish without a window switch. Only a new, counted response
+  // in another turn retires that task. Usage and deduplication span the window.
+  const afterReview = previous?.reviewTurn && validId(event.turnId) && event.turnId !== previous.reviewTurn
+  const active = afterReview ? undefined : previous
+  const next = {
+    ...active,
     sessionId: event.session_id,
     recent: remember(recent, { responseId, requestIds: requestId ? [requestId] : [] }),
     count,
     inputTokens,
-    reached: previous?.reached === true || count >= HANDOFF_RESPONSES || inputTokens >= HANDOFF_INPUT_TOKENS,
+    reached: active?.reached === true || count >= HANDOFF_RESPONSES || inputTokens >= HANDOFF_INPUT_TOKENS,
   }
+  if (!next.notified && validId(event.turnId)) next.workTurn = event.turnId
+  return next
 }
 
 export function claimDesktopHandoff(state, event) {
   if (!state?.reached || state.notified || !isPirtenRoot(event) || state.sessionId !== event.session_id ||
+      (state.workTurn && event.turnId && state.workTurn !== event.turnId) ||
       !["PostToolUse", "Stop"].includes(event.hook_event_name)) {
     return { state, notify: false }
   }

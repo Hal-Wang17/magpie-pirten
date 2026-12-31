@@ -88,13 +88,7 @@ async function finalReview(state, event, cwd) {
 
 async function advance(state, event, cwd, options) {
   const name = event.hook_event_name
-  if (name === "PostModelRequest") {
-    const next = recordDesktopUsage(state, event)
-    if (next?.resume && !next.notified && !next.reviewTurn && next.count !== state.count) {
-      return { next: { ...next, workTurn: event.turnId } }
-    }
-    return { next }
-  }
+  if (name === "PostModelRequest") return { next: recordDesktopUsage(state, event) }
   if (!state) return {}
   if (name === "PreToolUse") {
     if (!state.notified) return {}
@@ -126,7 +120,7 @@ async function advance(state, event, cwd, options) {
   if (!claim.notify) return name === "Stop" ? finalReview(state, event, cwd) : {}
   const next = {
     ...claim.state, notice: randomUUID().slice(0, 12), autoContinue: await autoContinueEnabled(cwd, options),
-    workTurn: event.turnId, reviewTurn: state.reviewTurn === event.turnId ? event.turnId : undefined,
+    workTurn: event.turnId ?? state.workTurn,
   }
   const reason = handoffMessage(next)
   const output = name === "Stop" ? { decision: "block", reason } : context(name, reason)

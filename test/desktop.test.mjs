@@ -239,6 +239,66 @@ test("交接点恰好完成时，校验五节文件后验收并结束", async t 
   assert.equal(await hook("Stop", turn), undefined)
 })
 
+test("第 80 次生成时完成验收，新任务沿用窗口计数，只能领取一次新交接", async t => {
+  const { generate, hook, report, state } = await fixture(t)
+  const first = { turn_id: "first", last_assistant_message: "第一项已完成。" }
+  const second = { turn_id: "second", last_assistant_message: "继续第二项。" }
+  for (let i = 1; i <= 80; i++) await generate(String(i), 9000, first)
+  const previous = document((await hook("Stop", first)).reason)
+  await writeFile(report, previous + "\n" + completedMarker)
+  assert.match((await hook("Stop", first)).reason, /最终验收/)
+  await generate("review", 10000, first)
+  assert.equal(await hook("Stop", first), undefined)
+
+  // Neither a retry with a new request ID nor a failed sample starts a new task.
+  await generate("review", 200000, { ...second, request_id: "retry" })
+  await generate("next", 200000, { ...second, status: "failed" })
+  assert.equal(await hook("PostToolUse", second), undefined)
+  assert.equal((await state()).count, 81)
+
+  await generate("next", 12000, second)
+  assert.equal(await hook("Stop", first), undefined)
+  const results = await Promise.all([hook("PostToolUse", second), hook("Stop", second)])
+  const notices = results.filter(Boolean)
+  assert.equal(notices.length, 1)
+  const prompt = notices[0].reason ?? notices[0].hookSpecificOutput.additionalContext
+  assert.match(prompt, /本窗口已成功生成 82 次，最近输入 12000 tokens/)
+  const current = document(prompt)
+  assert.notEqual(current, previous)
+  const check = () => hook("PreToolUse", { ...second, tool_name: "new_context" })
+  assert.equal((await check()).hookSpecificOutput.permissionDecision, "deny")
+  await writeFile(report, current)
+  assert.equal(await check(), undefined)
+  const start = await hook("SessionStart", { source: "compact" })
+  assert.ok(start.hookSpecificOutput.additionalContext.includes(current.split("\n")[0]))
+  assert.equal((await state()).count, 0)
+  await generate("resumed", 4000, second)
+  assert.match((await hook("Stop", second)).reason, /最终验收/)
+  assert.equal(await hook("Stop", second), undefined)
+})
+
+test("仅因输入量触发的交接验收后，新任务按最新输入重新判断阈值", async t => {
+  const { generate, hook, report, state } = await fixture(t)
+  const first = { turn_id: "large", last_assistant_message: "已完成。" }
+  const second = { turn_id: "small", last_assistant_message: "下一项已完成。" }
+  await generate("large", 200000, first)
+  const previous = document((await hook("Stop", first)).reason)
+  await writeFile(report, previous + "\n" + completedMarker)
+  assert.match((await hook("Stop", first)).reason, /最终验收/)
+  await generate("small", 199999, second)
+  assert.equal(await hook("Stop", second), undefined)
+  const current = await state()
+  assert.equal(current.reached, false)
+  assert.equal(current.notice, undefined)
+  assert.equal(current.reviewTurn, undefined)
+  await generate("large", 200000, first)
+  assert.equal((await state()).count, 2)
+  await generate("full", 200000, second)
+  const next = await hook("Stop", second)
+  assert.notEqual(document(next.reason), previous)
+  assert.equal(await hook("PostToolUse", second), undefined)
+})
+
 test("换窗前的普通回复、换窗后的空回复、待确认问题和过期交接均不触发验收", async t => {
   const { generate, hook, report } = await fixture(t)
   const initial = { turn_id: "initial", last_assistant_message: "当前修改已完成。" }
