@@ -97,6 +97,8 @@ magpie provider refresh pirten
 
 直连 `pirten/模型名` 时，插件在收到 Codex 的 Responses 请求后按会话、窗口、子代理和请求模型分别绑定。第一次成功应答确定本窗账号，同窗并发首发会等待。工具结果和重试只发往已绑定的 Pirten 账号。换窗后，Magpie 的原路由决定候选顺序，顺序路由可能再选回同一账号。缺少 `X-Codex-Window-Id` 时使用会话绑定。
 
+从 v0.20.2 起，中途开启此选项后，如果窗口尚未绑定且请求带有 Pirten 历史引用，插件会从 Magpie 的 `usage.jsonl` 查找该会话、子代理和模型最近一次成功应答的账号。主会话缺少可用记录时，再查 `affinity.json`。插件会跳过不匹配的账号，等原账号成功应答后保存本窗绑定。两处都缺少可用记录时，按现有路由选择账号。新窗口没有携带历史引用时可重新选号。
+
 插件会在发往 Pirten 前拒绝其他账号。已绑定账号返回短时 429 并指定 3 秒内的 `Retry-After` 秒数时，在原账号重试一次。Magpie 尝试其他账号时可能向客户端返回 422（`pirten_window_bound`）。恢复原账号或换窗后继续。混合路由组仍可能选择其他供应商，严格绑定适用于到达 Pirten 的请求。
 
 插件将标识的摘要保存在 Magpie 配置目录下的 `pirten-windows`，用于跨插件宿主和重载保留绑定。闲置约 30 天后过期。关闭开关即可停止检查，若调整过会话保持，请一并恢复原设置。
@@ -255,7 +257,7 @@ Pirten 建议每段至少有 2 轮真实用户交流和 15 轮助手操作，包
 准备 Node.js 22 或更高版本和可从终端调用的 `codex`。在目标项目的根目录运行下列命令，将引号中的任务替换成自己的编程任务。
 
 ```sh
-npx --yes --package="https://github.com/Hal-Wang17/magpie-pirten/archive/refs/tags/v0.20.1.tar.gz" pirten-codex "修复当前项目中失败的测试，运行测试并汇报结果"
+npx --yes --package="https://github.com/Hal-Wang17/magpie-pirten/archive/refs/tags/v0.20.2.tar.gz" pirten-codex "修复当前项目中失败的测试，运行测试并汇报结果"
 ```
 
 `npx` 从 GitHub 版本标签的源码包 获取指定版本的启动器。升级时请同时更新 Magpie 中的 Pirten 插件和上述命令的版本。启动器管理从这条命令开始的任务。

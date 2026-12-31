@@ -1,5 +1,5 @@
 import { createHash } from "node:crypto"
-import { mkdir, readdir, stat, unlink, utimes } from "node:fs/promises"
+import { mkdir, open, readdir, stat, unlink, utimes } from "node:fs/promises"
 import { homedir } from "node:os"
 import { isAbsolute, join } from "node:path"
 import { setTimeout as delay } from "node:timers/promises"
@@ -20,10 +20,78 @@ export function codexWindow(headers, data, slot, auth) {
   const root = process.env.XDG_CONFIG_HOME || join(homedir(), ".config")
   if (!isAbsolute(root)) throw new Error("请为 XDG_CONFIG_HOME 指定绝对路径")
   const directory = join(root, "magpie", "pirten-windows")
-  const key = digest([session, headers.get("x-magpie-subagent"), window, data.model])
+  const subagent = headers.get("x-magpie-subagent")
+  const key = digest([session, subagent, window, data.model])
   // A slot can be reused after sign-out. Web accounts can renew their keys.
   const account = digest([slot, auth.metadata?.pirtenOwner || auth.key || auth.access])
-  return { directory, file: join(directory, key + ".json"), account }
+  const hasHistory = Array.isArray(data.input) && data.input.some(item =>
+    item?.type === "reasoning" && typeof item.encrypted_content === "string" &&
+    item.encrypted_content.startsWith("pirten_ref:"))
+  const history = hasHistory && typeof session === "string" && session && typeof data.model === "string"
+    ? { session, subagent, model: data.model.replace(/^pirten\//, ""), accountId: auth.accountId }
+    : undefined
+  return { directory, file: join(directory, key + ".json"), account, history }
+}
+
+function replyAccount(row, { session, subagent, model }) {
+  if (row?.provider !== "pirten" || row.agent !== "codex" || row.kind || row.rejected) return
+  if ((row.native_session || row.session) !== session || (row.subagent || null) !== subagent) return
+  if (row.model !== model || (row.req && row.req !== "pirten/" + model && row.req !== model)) return
+  if (row.ep && row.ep !== "/v1/responses") return
+  if (row.status !== 200 || (row.upstream_status && row.upstream_status !== 200)) return
+  if (row.err || row.err_type || (row.stop && row.stop !== "completed")) return
+  if (typeof row.providerAccount === "string") return row.providerAccount.trim().toLowerCase()
+}
+
+// Magpie appends rows when calls finish. Scan from the end and keep just
+// the unfinished row across blocks, even when an account ID spans blocks.
+async function lastReply(path, history, signal) {
+  const file = await open(path, "r")
+  try {
+    let end = (await file.stat()).size
+    const block = Buffer.alloc(64 * 1024)
+    let fragments = []
+    const needle = JSON.stringify(history.session)
+    while (end > 0) {
+      signal?.throwIfAborted()
+      const length = Math.min(end, block.length)
+      end -= length
+      const { bytesRead } = await file.read(block, 0, length, end)
+      if (bytesRead !== length) return
+      const chunk = block.subarray(0, length)
+      const first = end === 0 ? 0 : chunk.indexOf(10) + 1
+      if (!first && end > 0) {
+        fragments.push(Buffer.from(chunk))
+        continue
+      }
+      const lines = Buffer.concat([chunk.subarray(first), ...fragments.reverse()]).toString("utf8").split("\n")
+      fragments = [Buffer.from(chunk.subarray(0, first))]
+      for (let i = lines.length - 1; i >= 0; i--) {
+        if (!lines[i].includes(needle)) continue
+        let row
+        try { row = JSON.parse(lines[i]) } catch { continue }
+        const account = replyAccount(row, history)
+        if (account) return account
+      }
+    }
+  } finally {
+    await file.close()
+  }
+}
+
+async function previousAccount(directory, history, signal) {
+  const { session, model, subagent } = history
+  const recent = await lastReply(join(directory, "..", "usage.jsonl"), history, signal).catch(() => undefined)
+  signal?.throwIfAborted()
+  if (recent) return recent
+  // Codex child threads can share their parent's Magpie affinity entry.
+  if (subagent || session.includes("|") || model.includes("|")) return
+  const stored = await readConfigObject(join(directory, "..", "affinity.json")).catch(() => undefined)
+  const entry = stored?.config["pirten/" + model + "|" + session]
+  if (entry?.model && entry.model !== model) return
+  if (typeof entry?.who === "string" && entry.who.startsWith("pirten@")) {
+    return entry.who.slice("pirten@".length).trim().toLowerCase()
+  }
 }
 
 async function sweep(directory) {
@@ -41,12 +109,12 @@ async function sweep(directory) {
   }
 }
 
-function unavailable() {
+function unavailable(message = "当前 Codex 窗口已绑定另一个 Pirten 账号。请恢复该账号后重试，或换窗继续。") {
   // Magpie has already selected a candidate. Decline locally so the gateway
   // can try the bound account without resting or signing out this one.
   return Response.json({ error: {
     type: "invalid_request_error", code: "pirten_window_bound",
-    message: "当前 Codex 窗口已绑定另一个 Pirten 账号。请恢复该账号后重试，或换窗继续。",
+    message,
   } }, { status: 422, headers: { "X-Magpie-Shape-Refused": "1" } })
 }
 
@@ -102,7 +170,7 @@ async function answered(response) {
   }
 }
 
-export async function sendInWindow({ directory, file, account }, signal, send) {
+export async function sendInWindow({ directory, file, account, history }, signal, send) {
   await mkdir(directory, { recursive: true, mode: 0o700 })
   sweep(directory).catch(() => {})
   // Serialize first attempts even across plugin hosts. A failed attempt
@@ -116,6 +184,14 @@ export async function sendInWindow({ directory, file, account }, signal, send) {
         await utimes(file, now, now)
       }
       return
+    }
+    // Strict mode may have been enabled while this window was already active.
+    // Let Magpie try the original account before sending any vault references.
+    if (history) {
+      const owner = await previousAccount(directory, history, signal)
+      if (owner && owner !== history.accountId?.trim().toLowerCase()) {
+        return unavailable("本次请求带有 Pirten 历史引用。请恢复该会话上次成功应答的账号后重试，或新开会话。")
+      }
     }
     const response = await send()
     if (await answered(response)) {

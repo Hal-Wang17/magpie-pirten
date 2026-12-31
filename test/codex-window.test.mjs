@@ -1,5 +1,5 @@
 import assert from "node:assert/strict"
-import { mkdtemp, readFile, readdir, rm } from "node:fs/promises"
+import { mkdir, mkdtemp, readFile, readdir, rm, writeFile } from "node:fs/promises"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
 import test from "node:test"
@@ -26,16 +26,111 @@ async function setup(t) {
         return handler()
       },
     })
-    const auth = { key: "fixture-key-" + account }
+    const auth = { key: "fixture-key-" + account, accountId: "Pirten · 账号 " + account }
     const loader = await hooks.auth.loader(() => auth)
-    return ({ session = "thread-one", window = "window-one", model = "gpt-6.3-astra", agent = "codex", signal } = {}) => {
+    return ({ session = "thread-one", window = "window-one", model = "gpt-6.3-astra", agent = "codex", signal, input = [], subagent } = {}) => {
       const headers = { "content-type": "application/json", "session-id": session, "x-magpie-caller-agent": agent }
       if (window) headers["x-codex-window-id"] = window
-      return loader.fetch(url, { method: "POST", headers, signal, body: JSON.stringify({ model, input: [] }) })
+      if (subagent) headers["x-magpie-subagent"] = subagent
+      return loader.fetch(url, { method: "POST", headers, signal, body: JSON.stringify({ model, input }) })
     }
   }
   return { calls, client, root }
 }
+
+const input = [{ type: "reasoning", encrypted_content: "pirten_ref:fixture" }]
+const model = "gpt-6.3-astra"
+const session = "thread-one"
+
+async function history(root, rows, owner) {
+  const dir = join(root, "magpie")
+  await mkdir(dir, { recursive: true })
+  if (owner) {
+    const who = "pirten@pirten · 账号 " + owner.toLowerCase()
+    const key = "pirten/" + model + "|" + session
+    await writeFile(join(dir, "affinity.json"), JSON.stringify({ [key]: { who, model, at: new Date() } }))
+  }
+  if (rows) {
+    const usage = rows.map(row => JSON.stringify({
+      agent: "codex", provider: "pirten", model, req: "pirten/" + model, session, native_session: session,
+      ep: "/v1/responses", status: 200, stop: "completed", providerAccount: "Pirten · 账号 A", ...row,
+    }))
+    await writeFile(join(dir, "usage.jsonl"), [...usage, '{"unfinished":'].join("\n"))
+  }
+}
+
+test("中途开启绑定，已有引用按 Magpie 的会话记录找回账号，成功响应后落盘", async t => {
+  const { client, root, calls } = await setup(t)
+  await history(root, null, "A")
+  const b = await client("B")
+  const blocked = await b({ input })
+  assert.equal(blocked.status, 422)
+  assert.equal(blocked.headers.get("x-magpie-shape-refused"), "1")
+  assert.equal(calls.length, 0)
+  const a = await client("A")
+  assert.equal((await a({ input })).status, 200)
+  assert.deepEqual(JSON.parse(calls[0].init.body).input, input)
+  await history(root, null, "B")
+  assert.equal((await b({ input })).status, 422)
+  assert.equal((await a({ input })).status, 200)
+  assert.deepEqual(calls.map(call => call.account), ["A", "A"])
+})
+
+test("按最近一次同会话同模型成功回复恢复，忽略后续 400、流错误以及其他会话和模型", async t => {
+  const { client, root, calls } = await setup(t)
+  const other = { providerAccount: "Pirten · 账号 B" }
+  await history(root, [
+    other, {}, { ...other, status: 400 }, { ...other, err_type: "invalid_request_error" },
+    { ...other, stop: "failed" }, { ...other, provider: "another" }, { ...other, req: "pirten/" + model + "@other" },
+    { ...other, session: "another", native_session: "another" }, { ...other, agent: "claude" },
+    { ...other, subagent: "child" }, { ...other, kind: "thread_title" },
+  ])
+  const b = await client("B")
+  assert.equal((await b({ input, window: "" })).status, 422)
+  const failure = await client("A", () => new Response(null, { status: 400 }))
+  assert.equal((await failure({ input, window: "" })).status, 400)
+  assert.equal((await b({ input, window: "" })).status, 422)
+  const a = await client("A")
+  assert.equal((await a({ input, window: "" })).status, 200)
+  assert.deepEqual(calls.map(call => call.account), ["A", "A"])
+})
+
+test("新窗、文本里引用的示例、子代理、其他模型和开关关闭时不会继承主会话的旧账号", async t => {
+  const { client, root } = await setup(t)
+  await history(root, [{}], "A")
+  const b = await client("B")
+  const off = await client("B", ok, false)
+  assert.equal((await off({ input })).status, 200)
+  assert.equal((await b({ input, subagent: "child" })).status, 200)
+  assert.equal((await b({ input, model: "gpt-6.2-sol" })).status, 200)
+  assert.equal((await b({ input: [{ role: "user", content: JSON.stringify(input) }] })).status, 200)
+  assert.equal((await b({ window: "window-two" })).status, 200)
+})
+
+test("跨块读取用量记录，最近成功账号优先于过时的会话保持记录", async t => {
+  const { client, root, calls } = await setup(t)
+  const b = await client("B")
+  await history(root, [
+    { providerAccount: "Pirten · 账号 B" },
+    { padding: "字".repeat(50000) },
+    { providerAccount: "Pirten · 账号 B", status: 400, padding: "x".repeat(65500) },
+  ], "B")
+  assert.equal((await b({ input })).status, 422)
+  assert.equal(calls.length, 0)
+  const a = await client("A")
+  assert.equal((await a({ input })).status, 200)
+})
+
+test("缺少或损坏的本地历史允许原路由工作，只有成功应答才会绑定", async t => {
+  const { client, root } = await setup(t)
+  await history(root, [], "A")
+  await writeFile(join(root, "magpie", "affinity.json"), "{")
+  const a = await client("A", () => new Response(null, { status: 400 }))
+  const b = await client("B")
+  assert.equal((await a({ input })).status, 400)
+  assert.equal((await b({ input })).status, 200)
+  assert.equal((await a({ input })).status, 422)
+})
 
 test("只绑定同一会话、窗口和请求模型，重载后仍生效，关闭后放行", async t => {
   const { calls, client, root } = await setup(t)
