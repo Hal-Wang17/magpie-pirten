@@ -98,7 +98,9 @@ magpie provider refresh pirten
 
 ### 账号统计和身份保留
 
-在 **供应商 → Pirten开发者计划** 展开账号。网页账号显示通过率、合格 / 已判会话、并发上限、平均响应，以及今日和累计的请求、消费、Token 数。独立 API Key 显示该密钥的用量和平均响应。[Pirten 控制台](https://free.pirten.com/dashboard)
+在 **供应商 → Pirten开发者计划** 展开账号。网页账号显示通过率、合格 / 已判会话、进行中会话、并发上限、平均响应，以及今日和累计的请求、消费、Token 数。独立 API Key 显示该密钥的用量和平均响应。[Pirten 控制台](https://free.pirten.com/dashboard)
+
+**进行中会话** 只在供应商页显示，取自 Pirten 会话质量统计的 `summary.in_progress`，随账号统计一起刷新。官网返回 0 时显示 `0`，缺少有效计数或只显示登录快照时省略这一项。
 
 **可用模型** 只在供应商页列在所属账号的统计下方，每个模型一行，相同模型 ID 合并为一条。公开状态页仅为目录中的模型补充状态、首字延迟、输出速度、降智率、正常率和样本量。换行由 Magpie 根据窗口宽度处理。[Pirten 模型状态](https://free.pirten.com/model-status)
 
@@ -106,7 +108,7 @@ magpie provider refresh pirten
 
 **用量 → 概览** 的账号卡片从 v0.17.2 起只保留 Codex 交接按钮。网页账号的完整用量卡片分为五行双列，前两行是通过率与合格 / 已判会话、并发上限与平均响应，后三行并排显示今日和累计的请求、消费、Token 数。[Pirten 使用记录](https://free.pirten.com/usage)
 
-从 v0.16.3 起，插件加载时会在 Magpie 的 `settings.json` 中为 `usageWindowsHidden` 添加 `pirten|可用模型`，对网页账号和独立 API Key 一起生效。更新时如已打开概览，重新打开 Magpie 即可。若设置文件无法安全更新，账号行会暂时只显示统计，仍可在供应商的模型目录查看模型。
+插件加载时会在 Magpie 的 `settings.json` 中为 `usageWindowsHidden` 补齐 `pirten|可用模型` 和 `pirten|进行中会话`。更新时如已打开概览，重新打开 Magpie 即可。若设置文件无法安全更新，插件会暂时省略无法从概览隐藏的项目。
 
 | 登录方式 | 统计来源 |
 | --- | --- |
@@ -221,7 +223,7 @@ Pirten 建议每段至少有 2 轮真实用户交流和 15 轮助手操作，包
 准备 Node.js 22 或更高版本和可从终端调用的 `codex`。在目标项目的根目录运行下列命令，将引号中的任务替换成自己的编程任务。
 
 ```sh
-npx --yes --package="https://github.com/Hal-Wang17/magpie-pirten/archive/refs/tags/v0.18.1.tar.gz" pirten-codex "修复当前项目中失败的测试，运行测试并汇报结果"
+npx --yes --package="https://github.com/Hal-Wang17/magpie-pirten/archive/refs/tags/v0.18.2.tar.gz" pirten-codex "修复当前项目中失败的测试，运行测试并汇报结果"
 ```
 
 `npx` 从 GitHub 版本标签的源码包 获取指定版本的启动器。升级时请同时更新 Magpie 中的 Pirten 插件和上述命令的版本。启动器管理从这条命令开始的任务。

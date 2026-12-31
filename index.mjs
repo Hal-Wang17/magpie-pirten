@@ -2,7 +2,7 @@ import { isDesktopMessage } from "./plugins/pirten-handoff/messages.mjs"
 import { handoffManager } from "./plugins/pirten-handoff/registration.mjs"
 import { isPirtenModel } from "./plugins/pirten-handoff/usage.mjs"
 import { webAccount } from "./account.mjs"
-import { accountModelVisibility } from "./overview.mjs"
+import { accountRowVisibility } from "./overview.mjs"
 import { accountQueues, DEFAULT_CONCURRENCY, storedLimit } from "./concurrency.mjs"
 import { syncGatewayLimit } from "./gateway-limits.mjs"
 import { CONTEXT_WINDOW, checkClient, discoverModels, listedModels, nativeCatalog, routingStamp, savedRoutes, selectedRoute } from "./models.mjs"
@@ -237,7 +237,7 @@ export const PirtenPlugin = async (input = {}, options = {}) => {
   }
   const web = webAccount({
     fetchImpl, apiOrigin: origin, dashboard: options.dashboard, onQuality,
-    showModels: await accountModelVisibility(input),
+    showAccountRow: await accountRowVisibility(input),
     accountSlot: () => input.magpie?.account?.(PROVIDER),
     discover: (routes, signal) => discoverModels(routes, baseUrl, fetchImpl, signal),
   })

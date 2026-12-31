@@ -263,7 +263,8 @@ test("独立密钥刷新目录后，模型仅显示在供应商账号中，首�
   assert.deepEqual(saved.pirten.models, [{ id: "gpt-6.2-sol" }])
   const card = await hooks.auth.usage(() => saved)
   const { usageWindowsHidden } = JSON.parse(await readFile(join(host.directory, "settings.json"), "utf8"))
-  assert.deepEqual(usageWindowsHidden, ["pirten|可用模型"])
+  assert.deepEqual(usageWindowsHidden, ["pirten|可用模型", "pirten|进行中会话"])
+  assert.ok(!card.windows.some(w => w.name === "进行中会话"))
   assert.equal(publicRequests.length, 1)
   assert.equal(publicRequests[0].credentials, "omit")
   assert.equal(publicRequests[0].headers, undefined)
@@ -277,26 +278,30 @@ test("独立密钥刷新目录后，模型仅显示在供应商账号中，首�
   assert.ok(!JSON.stringify(card).includes(auth.key))
 })
 
-test("升级后多个 Magpie 实例只增加一次 Pirten 模型隐藏项，保留其他设置和账号统计", async t => {
+test("升级时只补一次进行中会话隐藏项，供应商显示官网计数，概览保留用户选择", async t => {
   const host = await magpieHost(t)
   const file = join(host.directory, "settings.json")
   const other = '"custom": {"id": 9007199254740993, "label": "可用模型"}'
-  await writeFile(file, '\uFEFF{' + other + ', "usageWindowsHidden": ["other|可用模型","pirten|今日消费"]}')
-  const options = { dashboard: async ({ owner }) => ({ owner, quality: { passed: 1 }, stats: { today_requests: 2 } }) }
+  await writeFile(file, '\uFEFF{' + other + ', "usageWindowsHidden": ["pirten|可用模型","other|可用模型","pirten|今日消费"]}')
+  const quality = { passed: 8, judged: 11, in_progress: 3, pass_rate_pct: 72.7, concurrency: 2, concurrency_max: 2 }
+  const options = { dashboard: async ({ owner }) => ({ owner, quality, stats: { today_requests: 2 } }) }
   const instances = await Promise.all([plugin(host, options), plugin(host, options)])
   const settings = await readFile(file, "utf8")
   assert.ok(settings.startsWith("\uFEFF{" + other))
   const { usageWindowsHidden } = JSON.parse(settings.slice(1))
-  assert.deepEqual(usageWindowsHidden, ["pirten|可用模型", "other|可用模型", "pirten|今日消费"])
+  assert.deepEqual(usageWindowsHidden, ["pirten|进行中会话", "pirten|可用模型", "other|可用模型", "pirten|今日消费"])
   const saved = { access: randomUUID(), metadata: { pirtenOwner: randomUUID(), pirtenProfile: randomUUID() },
     pirten: { routes: routes() } }
   for (const hooks of instances) {
     const card = await hooks.auth.usage(() => saved)
+    assert.deepEqual(card.windows.slice(0, 4).map(w => [w.name, w.display]), [
+      ["通过率", "72.7%"], ["合格 / 已判会话", "8 / 11"], ["进行中会话", "3"], ["并发上限", "2 / 2"],
+    ])
     assert.equal(card.windows.filter(w => w.name === "可用模型").length, 3)
     const overview = card.windows.filter(w => !usageWindowsHidden.includes("pirten|" + w.name))
     assert.equal(overview.length, 9)
     assert.ok(overview.some(w => w.name === "今日请求" && w.display === "2"))
-    assert.doesNotMatch(JSON.stringify(overview), /可用模型|gpt-|gemini-|claude-|降智率/)
+    assert.doesNotMatch(JSON.stringify(overview), /进行中会话|可用模型|gpt-|gemini-|claude-|降智率/)
   }
   await plugin(host)
   assert.equal(await readFile(file, "utf8"), settings)
@@ -306,11 +311,19 @@ test("隐藏设置无法安全应用或会导致整张卡为空时，只返回�
   const host = await magpieHost(t)
   const path = join(host.directory, "settings.json")
   const saved = { key: randomUUID(), pirten: { models: [{ id: "gpt-6.3-astra" }] } }
-  for (const content of ['{"incomplete":', '{"usageWindowsHidden":123}', '{"usageWindowsHidden":["pirten|可用模型","pirten|用量"]}']) {
+  for (const content of ['{"incomplete":', '{"usageWindowsHidden":123}',
+    '{"usageWindowsHidden":["pirten|可用模型","pirten|进行中会话","pirten|用量","pirten|通过率","pirten|合格 / 已判会话","pirten|并发上限"]}']) {
     await writeFile(path, content)
-    const hooks = await plugin(host, { fetch: async () => new Response("", { status: 503 }) })
+    const hooks = await plugin(host, {
+      fetch: async () => new Response("", { status: 503 }),
+      dashboard: async ({ owner }) => ({ owner, quality: { judged: 11, in_progress: 2 } }),
+    })
     const card = await hooks.auth.usage(() => saved)
     assert.deepEqual(card.windows.map(w => w.name), ["用量"])
+    const web = await hooks.auth.usage(() => ({
+      ...saved, metadata: { pirtenOwner: randomUUID(), pirtenProfile: randomUUID() },
+    }))
+    assert.deepEqual(web.windows.map(w => w.name), ["通过率", "合格 / 已判会话", "并发上限", "用量"])
     assert.equal(await readFile(path, "utf8"), content)
   }
 })
@@ -324,7 +337,7 @@ test("普通工作目录不会写入偏好，已有 Magpie 设置只添加概览
   assert.equal(await readFile(path, "utf8"), source)
   await plugin(host)
   assert.deepEqual(JSON.parse(await readFile(path, "utf8")), {
-    ...JSON.parse(source), usageWindowsHidden: ["pirten|可用模型"],
+    ...JSON.parse(source), usageWindowsHidden: ["pirten|可用模型", "pirten|进行中会话"],
   })
 })
 

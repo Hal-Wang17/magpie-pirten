@@ -15,7 +15,7 @@ const paths = {
   groups: "/api/v1/groups/available",
   keys: "/api/v1/keys",
 }
-const qualityFields = ["pass_rate_pct", "passed", "judged", "concurrency", "concurrency_max"]
+const qualityFields = ["pass_rate_pct", "passed", "judged", "in_progress", "concurrency", "concurrency_max"]
 const statsFields = ["today_requests", "total_requests", "today_actual_cost", "total_actual_cost",
   "today_tokens", "total_tokens", "average_duration_ms"]
 const expired = "官网未确认登录，请重新登录并等待仪表盘加载完成"

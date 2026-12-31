@@ -64,6 +64,32 @@ test("网页用量卡按五行双列排序，使用实际消费和账号通过�
   assert.ok(card.windows.every(w => w.aside && !Object.hasOwn(w, "used")))
 })
 
+test("进行中会话随账号统计刷新，零值正常显示，历史快照不冒充当前计数", async () => {
+  const data = fixture()
+  data.quality = { ...quality, in_progress: 3 }
+  let live = 0
+  const web = webAccount({
+    chromeImport: loginWith(data, data.routes, true),
+    dashboard: async ({ owner }) => {
+      if (live === null) throw new WebError("刷新失败")
+      return { owner, quality: { ...quality, in_progress: live }, stats }
+    },
+  })
+  const saved = await (await web.chromeMethod.authorize()).callback()
+  const read = asked => web.usage(() => saved, null, { asked })
+  const initial = await read(false)
+  assert.deepEqual(initial.windows[2], { name: "进行中会话", display: "3", aside: true })
+  assert.deepEqual(initial.windows.filter(w => w.name !== "进行中会话"), usageCard({ quality, stats }).windows)
+  assert.equal(fields(await read(true)).进行中会话, "0")
+  assert.equal(fields(await read(false)).进行中会话, "0")
+  for (live of [undefined, -1, 1.5, "3", null]) {
+    const card = await read(true)
+    assert.equal(fields(card).进行中会话, undefined)
+    assert.equal(fields(card)["合格 / 已判会话"], "4 / 6")
+    if (live === null) assert.ok(fields(card).登录时快照)
+  }
+})
+
 test("每个模型生成一个原生账号文本项，按名称隐藏后只剩五行用量，刷新不会叠加", async () => {
   const data = fixture()
   const ids = ["gpt-6.3-astra", "gpt-6.2-sol", "gemini-4-neon-high"]

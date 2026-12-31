@@ -3,7 +3,7 @@ import { WebError } from "./routes.mjs"
 import { readDashboardPage } from "./browser.mjs"
 import { startChromeImport } from "./chrome-login.mjs"
 import { listedModels, modelRoutes, publicModels, savedRoutes } from "./models.mjs"
-import { MODEL_ROW } from "./overview.mjs"
+import { IN_PROGRESS_ROW, MODEL_ROW } from "./overview.mjs"
 
 const site = "https://free.pirten.com"
 // Older Magpie cards can still send these page IDs until their next refresh.
@@ -15,6 +15,8 @@ const nonnegative = n => Number.isFinite(n) && n >= 0
 const cost = n => nonnegative(n) ? "$" + n.toFixed(4) : "—"
 const row = (name, display) => ({ name, display, aside: true })
 
+// in_progress is optional and only meaningful on a live read. Keep it out
+// of login snapshots and the fields required for the 60-second cache.
 const qualityFields = {
   pass_rate_pct: n => nonnegative(n) && n <= 100,
   passed: validCount, judged: validCount, concurrency: validCount, concurrency_max: validCount,
@@ -85,15 +87,17 @@ export function modelRows(routes, metrics = []) {
 
 export function usageCard(source, missing = "暂时无法获取，请刷新") {
   const quality = numbers(source.quality, qualityFields)
+  const inProgress = source.quality?.in_progress
   const stats = numbers(source.stats, statsFields)
   const windows = []
-  if (Object.keys(quality).length) {
+  if (Object.keys(quality).length || validCount(inProgress)) {
     const rate = quality.pass_rate_pct
     windows.push(
       row("通过率", rate === undefined ? "统计中" : rate.toFixed(1) + "%"),
       row("合格 / 已判会话", count(quality.passed) + " / " + count(quality.judged)),
-      row("并发上限", count(quality.concurrency) + " / " + count(quality.concurrency_max)),
     )
+    if (validCount(inProgress)) windows.push(row(IN_PROGRESS_ROW, count(inProgress)))
+    windows.push(row("并发上限", count(quality.concurrency) + " / " + count(quality.concurrency_max)))
   } else {
     windows.push(row("会话质量", missing))
   }
@@ -183,7 +187,7 @@ function snapshotCard(card, metadata) {
 export function webAccount({
   fetchImpl = globalThis.fetch, apiOrigin = site, dashboard = readDashboardPage,
   chromeOpen, chromeImport, discover = async routes => routes,
-  accountSlot, onQuality, showModels = () => true,
+  accountSlot, onQuality, showAccountRow = () => true,
 } = {}) {
   const readings = new Map()
   const pending = new Map()
@@ -356,7 +360,7 @@ export function webAccount({
         card.plan = "Pirten · 密钥 " + createHash("sha256").update(slot).digest("hex").slice(0, 6)
       }
       const result = metadata.pirtenLogin === "chrome-temporary" ? snapshotCard(card, metadata) : card
-      if (apiOrigin !== site || needsChrome || !auth.pirten || !showModels(result.windows)) return result
+      if (apiOrigin !== site || needsChrome || !auth.pirten || !showAccountRow(MODEL_ROW, result.windows)) return result
       const routes = savedRoutes(auth)
       if (!routes.length) {
         const { models, modelSource } = auth.pirten
@@ -375,7 +379,8 @@ export function webAccount({
         windows = [...card.windows, row("登录时快照", new Date(saved.at).toLocaleString("zh-CN", { hour12: false })), ...snapshot.windows]
       }
     }
-    const models = showModels(windows) ? modelRows(savedRoutes(auth), metrics) : []
+    if (!showAccountRow(IN_PROGRESS_ROW, windows)) windows = windows.filter(w => w.name !== IN_PROGRESS_ROW)
+    const models = showAccountRow(MODEL_ROW, windows) ? modelRows(savedRoutes(auth), metrics) : []
     return { ...card, plan: "Pirten · 账号统计", windows: [...windows, ...models] }
   }
 
