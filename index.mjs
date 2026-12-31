@@ -5,6 +5,7 @@ import { webAccount } from "./account.mjs"
 import { accountRowVisibility } from "./overview.mjs"
 import { accountQueues, DEFAULT_CONCURRENCY, storedLimit } from "./concurrency.mjs"
 import { syncGatewayLimit } from "./gateway-limits.mjs"
+import { codexWindow, sendInWindow } from "./codex-window.mjs"
 import { parsePayload, redactRequest, redactionOptions } from "./redaction.mjs"
 import { CONTEXT_WINDOW, checkClient, discoverModels, listedModels, nativeCatalog, routingStamp, savedRoutes, selectedRoute } from "./models.mjs"
 
@@ -324,11 +325,16 @@ export const PirtenPlugin = async (input = {}, options = {}) => {
         const routes = post ? savedRoutes(auth) : []
         const json = post && jsonBody(headers)
         const redact = json && modelRequest && option("redact_sensitive") !== false
+        let window
         if (routes.length || (json && responses) || redact) {
           const prepared = await readModelBody(request, init, signal, redact)
           if (prepared instanceof Response) return prepared
           init = prepared.init
           const data = prepared.data
+          if (responses && data && option("codex_window_strict") === true) {
+            // Preserve the requested model alias before selecting its wire model.
+            window = codexWindow(headers, data, input.magpie?.account?.(PROVIDER), auth)
+          }
           let changed = false
           if (routes.length) {
             const model = data?.model ?? (pathModel ? decodeURIComponent(pathModel) : undefined)
@@ -372,7 +378,7 @@ export const PirtenPlugin = async (input = {}, options = {}) => {
         const outgoing = changedUrl ? new Request(url, request.clone()) : request ?? url
         const send = () => fetchImpl(outgoing, { ...init, method, signal, headers, redirect: "manual" })
         if (!post) return send()
-        return queues.queueFor(auth).send(signal, async () => withQuotaReset(await send()), async () => {
+        const enqueue = () => queues.queueFor(auth).send(signal, async () => withQuotaReset(await send()), async () => {
           const current = await getAuth()
           if (keyOf(current) !== keyOf(auth) || current.metadata?.pirtenOwner !== auth.metadata?.pirtenOwner ||
               (savedRoutes(auth).length && !savedRoutes(current).some(route => route.key === key))) {
@@ -380,6 +386,7 @@ export const PirtenPlugin = async (input = {}, options = {}) => {
           }
           return storedLimit(current)
         })
+        return window ? sendInWindow(window, signal, enqueue) : enqueue()
       },
     }
   }
@@ -416,6 +423,10 @@ export const PirtenPlugin = async (input = {}, options = {}) => {
         {
           key: "auto_continue", label: "换窗后自动继续", default: false, placement: "top",
           description: "自动交接开启时生效。关闭后等待你在原聊天输入下一条消息。自动继续可能产生单独判卷的短会话。",
+        },
+        {
+          key: "codex_window_strict", label: "Codex 窗内严格绑定", default: false, placement: "top",
+          description: "同一模型在每个 Codex 窗口内只使用首次应答的 Pirten 账号，缺少窗口标识时按会话绑定。要让换窗首轮按路由重新选择，请将 Pirten 的会话保持设为关闭。顺序路由可能再次选中原账号。",
         },
         ...redactionOptions,
       ],

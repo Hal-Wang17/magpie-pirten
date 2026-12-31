@@ -1,0 +1,133 @@
+import { createHash } from "node:crypto"
+import { mkdir, readdir, stat, unlink, utimes } from "node:fs/promises"
+import { homedir } from "node:os"
+import { isAbsolute, join } from "node:path"
+import { setTimeout as delay } from "node:timers/promises"
+import { withAccountLock } from "./account-lock.mjs"
+import { readConfigObject, saveConfig } from "./config-file.mjs"
+
+const DAY = 86_400_000
+const digest = value => createHash("sha256").update(JSON.stringify(value)).digest("hex")
+let nextSweep = 0
+
+export function codexWindow(headers, data, slot, auth) {
+  const window = headers.get("x-codex-window-id")?.trim() || ""
+  const caller = headers.get("x-magpie-caller-agent")
+  if (!window && !headers.has("x-codex-turn-metadata") && caller !== "codex") return
+  const session = headers.get("session-id") || headers.get("session_id") ||
+    headers.get("x-magpie-session") || headers.get("thread-id") || data.prompt_cache_key
+  if ((!session && !window) || !data.model) return
+  const root = process.env.XDG_CONFIG_HOME || join(homedir(), ".config")
+  if (!isAbsolute(root)) throw new Error("请为 XDG_CONFIG_HOME 指定绝对路径")
+  const directory = join(root, "magpie", "pirten-windows")
+  const key = digest([session, headers.get("x-magpie-subagent"), window, data.model])
+  // A slot can be reused after sign-out. Web accounts can renew their keys.
+  const account = digest([slot, auth.metadata?.pirtenOwner || auth.key || auth.access])
+  return { directory, file: join(directory, key + ".json"), account }
+}
+
+async function sweep(directory) {
+  if (Date.now() < nextSweep) return
+  nextSweep = Date.now() + DAY
+  for (const name of await readdir(directory)) {
+    if (!/^[a-f0-9]{64}\.json$/.test(name)) continue
+    const file = join(directory, name)
+    const info = await stat(file).catch(() => undefined)
+    if (info && Date.now() - info.mtimeMs > 30 * DAY) {
+      await withAccountLock(file + ".lock", undefined, async () => {
+        if (Date.now() - (await stat(file)).mtimeMs > 30 * DAY) await unlink(file)
+      }).catch(() => {})
+    }
+  }
+}
+
+function unavailable() {
+  // Magpie has already selected a candidate. Decline locally so the gateway
+  // can try the bound account without resting or signing out this one.
+  return Response.json({ error: {
+    type: "invalid_request_error", code: "pirten_window_bound",
+    message: "当前 Codex 窗口已绑定另一个 Pirten 账号。请恢复该账号后重试，或换窗继续。",
+  } }, { status: 422, headers: { "X-Magpie-Shape-Refused": "1" } })
+}
+
+async function sendBound(send, signal) {
+  const response = await send()
+  if (response.status !== 429) return response
+  const seconds = Number(response.headers.get("retry-after"))
+  if (!(seconds > 0 && seconds <= 3)) return response
+  await response.body?.cancel().catch(() => {})
+  await delay(seconds * 1000, undefined, { signal })
+  return send()
+}
+
+// A Responses stream can return HTTP 200 and fail before any output. Read
+// only the opening events on a copy. Keep the original bytes for Magpie.
+async function answered(response) {
+  if (!response.ok || !response.body) return false
+  const type = response.headers.get("content-type") || ""
+  const stream = /^text\/event-stream/i.test(type)
+  if (!stream && !/application\/json/i.test(type)) return true
+  const reader = response.clone().body.getReader()
+  const decoder = new TextDecoder()
+  let text = ""
+  let size = 0
+  try {
+    while (size < 65536) {
+      const { done, value } = await reader.read()
+      if (done) {
+        if (stream) return false
+        const data = JSON.parse(text + decoder.decode())
+        return !data.error && !["failed", "cancelled", "incomplete"].includes(data.status)
+      }
+      size += value.byteLength
+      text += decoder.decode(value, { stream: true })
+      if (!stream) continue
+      const lines = text.split(/\r?\n/)
+      text = lines.pop()
+      for (const line of lines) {
+        if (!line.startsWith("data:")) continue
+        const data = line.slice(5).trim()
+        if (!data) continue
+        if (data === "[DONE]") return false
+        const event = JSON.parse(data)
+        if (event.type === "response.created" || event.type === "response.in_progress") continue
+        return !event.error && !["error", "response.failed", "response.incomplete"].includes(event.type)
+      }
+    }
+    return true
+  } catch {
+    return false
+  } finally {
+    reader.cancel().catch(() => {})
+  }
+}
+
+export async function sendInWindow({ directory, file, account }, signal, send) {
+  await mkdir(directory, { recursive: true, mode: 0o700 })
+  sweep(directory).catch(() => {})
+  // Serialize first attempts even across plugin hosts. A failed attempt
+  // leaves the window open. Release the lock before sending later calls.
+  const first = await withAccountLock(file + ".lock", signal, async () => {
+    const { info, config, source } = await readConfigObject(file)
+    if (info && Date.now() - info.mtimeMs <= 30 * DAY) {
+      if (config.account !== account) return unavailable()
+      if (Date.now() - info.mtimeMs >= DAY) {
+        const now = new Date()
+        await utimes(file, now, now)
+      }
+      return
+    }
+    const response = await send()
+    if (await answered(response)) {
+      try {
+        const saved = await saveConfig(file, info, source, JSON.stringify({ account }))
+        if (!saved) throw new Error("无法保存 Pirten 窗口绑定")
+      } catch (error) {
+        response.body?.cancel().catch(() => {})
+        throw error
+      }
+    }
+    return response
+  })
+  return first ?? sendBound(send, signal)
+}

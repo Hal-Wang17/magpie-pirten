@@ -55,6 +55,7 @@ test("Magpie 注册登录选项，未读取账号目录前没有默认模型", a
   assert.deepEqual(hooks.auth.options.map(o => [o.key, o.default, o.placement]), [
     ["follow_upstream_concurrency", false, "top"],
     ["auto_handoff", true, "top"], ["auto_continue", false, "top"],
+    ["codex_window_strict", false, "top"],
     ["redact_sensitive", true, "top"], ["redaction_stats", true, "top"],
   ])
   assert.deepEqual(hooks.auth.options.slice(-2).map(o => o.label), ["请求正文脱敏", "记录脱敏统计"])

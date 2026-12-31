@@ -91,6 +91,16 @@ magpie provider refresh pirten
 
 如果某条线路的目录为空、授权被拒或查询失败，刷新后该线路的模型会从账号和模型列表中消失。线路仍保存在账号中，下次刷新成功后即可重新显示。所有线路都为空时，账号只展示统计信息。
 
+### Codex 窗内严格绑定
+
+从 v0.20.0 起，可在 **供应商 → Pirten开发者计划 → 插件选项** 打开 **Codex 窗内严格绑定**（`codex_window_strict`，默认关闭）。需要每次换窗重新选账号时，把 Pirten 的 **会话保持** 设为 **关闭**。这个设置影响使用该供应商的所有客户端。保留「严格」时，Magpie 可能在调用插件前就已将候选范围缩小到上个窗口的账号。
+
+直连 `pirten/模型名` 时，插件在收到 Codex 的 Responses 请求后按会话、窗口、子代理和请求模型分别绑定。第一次成功应答确定本窗账号，同窗并发首发会等待。工具结果和重试只发往已绑定的 Pirten 账号。换窗后，Magpie 的原路由决定候选顺序，顺序路由可能再选回同一账号。缺少 `X-Codex-Window-Id` 时使用会话绑定。
+
+插件会在发往 Pirten 前拒绝其他账号。已绑定账号返回短时 429 并指定 3 秒内的 `Retry-After` 秒数时，在原账号重试一次。Magpie 尝试其他账号时可能向客户端返回 422（`pirten_window_bound`）。恢复原账号或换窗后继续。混合路由组仍可能选择其他供应商，严格绑定适用于到达 Pirten 的请求。
+
+插件将标识的摘要保存在 Magpie 配置目录下的 `pirten-windows`，用于跨插件宿主和重载保留绑定。闲置约 30 天后过期。关闭开关即可停止检查，若调整过会话保持，请一并恢复原设置。
+
 ### Codex 子代理
 
 从 v0.17.1 起，Pirten 的模型和线路别名都向 Magpie 声明 `multiAgentVersion: "v1"`。使用 Pirten 模型作为主代理时，Codex 通过 V1 将任务正文以文本交给子代理，避免 Magpie 因任务被封装而返回 HTTP 400（`sealed subagent task`）。
@@ -244,7 +254,7 @@ Pirten 建议每段至少有 2 轮真实用户交流和 15 轮助手操作，包
 准备 Node.js 22 或更高版本和可从终端调用的 `codex`。在目标项目的根目录运行下列命令，将引号中的任务替换成自己的编程任务。
 
 ```sh
-npx --yes --package="https://github.com/Hal-Wang17/magpie-pirten/archive/refs/tags/v0.19.2.tar.gz" pirten-codex "修复当前项目中失败的测试，运行测试并汇报结果"
+npx --yes --package="https://github.com/Hal-Wang17/magpie-pirten/archive/refs/tags/v0.20.0.tar.gz" pirten-codex "修复当前项目中失败的测试，运行测试并汇报结果"
 ```
 
 `npx` 从 GitHub 版本标签的源码包 获取指定版本的启动器。升级时请同时更新 Magpie 中的 Pirten 插件和上述命令的版本。启动器管理从这条命令开始的任务。
