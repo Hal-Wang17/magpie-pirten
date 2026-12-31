@@ -6,23 +6,7 @@ export const redactionOptions = [
     description: "发送给 Pirten 前清除对话及工具历史中的凭据、认证头值和 Magpie 脱敏标记。凭据由本地工具通过环境变量等方式使用。",
   },
   {
-    key: "redact_tool_outputs", label: "加强工具输出脱敏", default: true,
-    description: "在基础规则之外，检查工具结果中的自定义令牌字段、Markdown 表格和自然语言凭据说明。",
-  },
-  {
-    key: "redact_user_messages", label: "加强用户消息脱敏", default: true,
-    description: "对用户消息及指令应用与工具输出相同的加强规则。",
-  },
-  {
-    key: "redact_assistant_messages", label: "加强历史模型回复脱敏", default: false,
-    description: "对随请求发送的模型回复也应用加强规则，可能影响回复里的代码示例。",
-  },
-  {
-    key: "redact_tool_arguments", label: "加强历史工具参数脱敏", default: false,
-    description: "对历史工具调用参数也应用加强规则，可能影响命令和代码的上下文。",
-  },
-  {
-    key: "redaction_stats", label: "记录脱敏统计", default: true,
+    key: "redaction_stats", label: "记录脱敏统计", default: true, placement: "top",
     description: "有命中时在 Magpie 日志中记录来源、类别和次数。",
   },
 ]
@@ -45,16 +29,15 @@ const authorization = /\b(?:Bearer|Basic)[ \t]+([\w+./~-]{12,}=*)/gi
 const connection = /\b([a-z][a-z\d+.-]{1,30}:\/\/[^\s/:@]+:)([^\s/]+)@/gi
 const status = /^(?:expired|invalid|missing|valid|revoked|unauthorized|forbidden|error|failed|已?(?:过期|失效|撤销|配置|设置|脱敏|移除)|未设置|无效|有效|为空|缺失|错误|失败)[.!。！]?$/i
 
-function fieldKind(name, extra) {
+function fieldKind(name) {
   if (/^(?:访问令牌|刷新令牌|密钥|密码|API ?密钥)$/i.test(name)) return "凭据字段"
-  if (!/(?:key|word|secret|passwd|pwd|passphrase|token|authorization|cookie)$/i.test(name)) return
+  if (!/(?:key|word|secret|passwd|token|authorization|cookie)$/i.test(name)) return
   const key = name.replace(/[-_ ]/g, "").toLowerCase()
   if (/^(?:authorization|proxyauthorization|(?:x(?:goog)?)?apikey|xauthtoken|xaccesstoken|cookie|setcookie)$/.test(key)) return "认证头"
   if (/^(?:(?:access|refresh|id|auth|api|session|csrf|xsrf|bearer)token|clientsecret|apisecret|privatekey|secretaccesskey|pass(?:word|wd))$/.test(key)) return "凭据字段"
   const words = name.replace(/([a-z\d])([A-Z])/g, "$1_$2")
   if (/[-_](?:api[-_]?key|(?:access|auth|refresh)[-_]?token|secret[-_]access[-_]key|client[-_]secret|pass(?:word|wd))$/i.test(words)) return "凭据字段"
   if (/^(?:token|secret)$/i.test(name)) return "通用字段"
-  if (extra && /(?:^|[-_])(?:token|secret|pwd|passphrase)$/i.test(words)) return "通用字段"
 }
 
 // A reference can be passed to a local program. Never resolve it here.
@@ -70,11 +53,10 @@ function reference(value) {
 // of the line: a single line of source can contain several unrelated fields.
 const assignment = new RegExp([
   /(?<![\w-])(?<q>\*\*|\\["']|["'\x60]?)(?<name>[a-z_][\w-]{1,79}|api key|access token|访问令牌|刷新令牌|(?:api ?)?密钥|密码)\k<q>/.source +
-    /(?:[ \t]*\])?[ \t]*(?::[ \t]*(?:string|token|apikey)[ \t]*=(?![=>])|[:：](?![:=])|=(?![=>])|\|(?=[ \t]))/.source,
+    /(?:[ \t]*\])?[ \t]*(?::[ \t]*(?:string|token|apikey)[ \t]*=(?![=>])|[:：](?![:=])|=(?![=>]))/.source,
   /\.(?:set|append|setHeader|addHeader)\(\s*(?<quote>["'\x60])(?<header>[\w-]+)\k<quote>\s*,/.source,
   /\[[ \t]*["'](?<pair>[\w-]+)["'][ \t]*,(?=[ \t]*["'][^"'\r\n]*["'][ \t]*\])/.source,
   /--(?<flag>[\w-]+)(?:=|[ \t]+)/.source,
-  /(?<label>(?:api ?key|access token|访问令牌|刷新令牌|(?:api ?)?密钥|密码)[ \t]*(?:是|为)|\bmy (?:api key|access token|pass(?:word|wd)) (?:is )?)/.source,
 ].join("|"), "gi")
 const quoted = /^(?:"(?:\\.|[^"\\\r\n])*"|'(?:\\.|[^'\\\r\n])*'|\x60(?:\\.|[^\x60\\])*\x60)/
 const escaped = /^\\["'][^"'\r\n]*?\\["']/
@@ -123,18 +105,16 @@ function readValue(rest, name, query) {
   if (raw) return { raw, value: raw }
 }
 
-function redactAssignments(text, extra, hit) {
+function redactAssignments(text, hit) {
   let result = "", end = 0
   for (const match of text.matchAll(assignment)) {
     if (match.index < end) continue
-    const { header, flag, label, pair } = match.groups
-    if (label && !extra) continue
-    const name = match.groups.name ?? header ?? flag ?? pair ?? "secret"
+    const { header, flag, pair } = match.groups
+    const name = match.groups.name ?? header ?? flag ?? pair
     const query = match[0].endsWith("=") && /[?&]/.test(text[match.index - 1])
-    const kind = query && /^key$/i.test(name) ? "凭据字段" : fieldKind(name, extra)
+    const kind = query && /^key$/i.test(name) ? "凭据字段" : fieldKind(name)
     if (!kind) continue
     const before = text.slice(Math.max(0, match.index - 60), match.index)
-    if (match[0].endsWith("|") && !(extra && /\|[ \t]*$/.test(before))) continue
     const after = match.index + match[0].length
     const space = query ? "" : /^\s*/.exec(text.slice(after))[0]
     let start = after + space.length
@@ -147,8 +127,7 @@ function redactAssignments(text, extra, hit) {
     }
     const token = readValue(rest, name, query)
     if (!token || reference(token.value)) continue
-    if (pair && fieldKind(token.value, extra)) continue
-    if (label && !token.quote && /^(?:is|has|for|from|with|to|was|in|please|should|can|[\u4e00-\u9fff]+)$/i.test(token.value)) continue
+    if (pair && fieldKind(token.value)) continue
     if (!token.quote && /[\r\n]/.test(space)) continue
     if (!token.quote && !query && !flag && expression(token.value, before, match[0])) continue
     const replacement = token.quote ? token.quote.repeat(2) : query ? "" : removed
@@ -159,13 +138,13 @@ function redactAssignments(text, extra, hit) {
   return end ? result + text.slice(end) : text
 }
 
-function redactText(text, extra, hit) {
+function redactText(text, hit) {
   function omit(kind) {
     hit(kind)
     return removed
   }
   const withoutPem = text.replace(privateKey, () => omit("私钥"))
-  return redactAssignments(withoutPem, extra, hit)
+  return redactAssignments(withoutPem, hit)
     .replace(connection, (match, prefix, value) => {
       if (reference(value)) return match
       hit("连接串")
@@ -241,21 +220,12 @@ function childName(parent, object, field) {
 }
 
 // The caller owns a freshly parsed copy. Keep no value map between requests.
-export function redactRequest(data, option) {
-  const user = option("redact_user_messages") !== false
-  const enhanced = {
-    工具输出: option("redact_tool_outputs") !== false,
-    用户消息: user,
-    指令: user,
-    模型回复: option("redact_assistant_messages") === true,
-    工具参数: option("redact_tool_arguments") === true,
-  }
+export function redactRequest(data) {
   const counts = new Map()
   let total = 0
 
   function edit(owner, key, scope) {
     if (owner?.[key] == null) return
-    const extra = enhanced[scope]
     function hit(kind) {
       const label = scope + "/" + kind
       counts.set(label, (counts.get(label) ?? 0) + 1)
@@ -282,7 +252,7 @@ export function redactRequest(data, option) {
         }
         return value
       }
-      const kind = fieldKind(name, extra)
+      const kind = fieldKind(name)
       if (kind === "通用字段" && typeof value !== "string") return value
       if (kind && (typeof value !== "string" || !reference(value))) {
         hit(kind)
@@ -319,7 +289,7 @@ export function redactRequest(data, option) {
           return next === inner ? raw : JSON.stringify(next)
         })
       }
-      return redactText(value, extra, hit)
+      return redactText(value, hit)
     }
     owner[key] = clean(owner[key], "", 0)
   }

@@ -348,7 +348,7 @@ export const PirtenPlugin = async (input = {}, options = {}) => {
             changed ||= result
           }
           if (redact && data) {
-            const summary = redactRequest(data, option)
+            const summary = redactRequest(data)
             if (summary) {
               changed = true
               logRedaction(summary).catch(() => {})

@@ -10,10 +10,10 @@ const headers = ["Authorization", "Proxy-Authorization", "API-Key", "X-API-Key",
 const sample = name => JSON.stringify(name) + ": " + JSON.stringify(probe)
 const result = output => ({ type: "function_call_output", call_id: "one", output })
 
-function clean(data, options = {}) {
+function clean(data) {
   const copy = parsePayload(JSON.stringify(data))
-  const summary = redactRequest(copy, key => options[key])
-  assert.equal(redactRequest(copy, key => options[key]), undefined, "重复脱敏应为空操作")
+  const summary = redactRequest(copy)
+  assert.equal(redactRequest(copy), undefined, "重复脱敏应为空操作")
   return { copy, summary }
 }
 
@@ -114,9 +114,9 @@ test("工具调用和 Shell 的嵌套结果清除字面量，保留命令的环�
   assert.deepEqual(copy.input[3], input[3])
 })
 
-test("用户消息中的凭据说明和 Markdown 保留相邻说明及诊断状态", () => {
-  const input = ["我的 API Key 是 " + probe + "，请检查。", "访问令牌：" + probe + "，已过期",
-    "| X-Api-Key | " + probe + " | 429 |", "**API Key**: " + probe, "Token: expired", "API Key：已失效"]
+test("用户消息清理明确的凭据赋值，保留字段说明、表格及诊断状态", () => {
+  const input = ["API Key 是 API_KEY 字段的显示名称。", "访问令牌：" + probe + "，已过期",
+    "| X-Api-Key | HeaderValue | 429 |", "**API Key**: " + probe, "Token: expired", "API Key：已失效"]
   const { copy } = clean({ input: input.join("\n") })
   assert.equal(copy.input, input.join("\n").replaceAll(probe, "（已移除）"))
 })
@@ -152,23 +152,6 @@ test("保留本地凭据引用、类型、比较、调用和常见的诊断描�
   assert.deepEqual(clean({ input: [result(references)] }).copy.input[0].output, references)
 })
 
-test("基础规则覆盖所有来源，加强规则可分别开关", () => {
-  const generic = "CUSTOM_TOKEN=" + probe
-  const item = mark + " " + generic
-  const data = { input: [
-    { role: "user", content: item }, { role: "assistant", content: item },
-    { type: "custom_tool_call", input: item }, result(item),
-  ] }
-  function check(options) {
-    const { copy } = clean(data, options)
-    assert.equal(JSON.stringify(copy).includes(mark), false)
-    return copy.input.map(entry => JSON.stringify(entry).includes(probe))
-  }
-  assert.deepEqual(check({}), [false, true, true, false])
-  assert.deepEqual(check({ redact_tool_outputs: false, redact_user_messages: false,
-    redact_assistant_messages: true, redact_tool_arguments: true }), [true, false, false, true])
-})
-
 const base = "https://example.test"
 async function capture(options = {}, context = {}) {
   const calls = []
@@ -187,6 +170,28 @@ async function capture(options = {}, context = {}) {
   }
   return { calls, fetch }
 }
+
+test("各来源统一执行基础脱敏，旧版加强开关不会清空分页、模型和目录字段", async () => {
+  const previous = {
+    redact_tool_outputs: true, redact_user_messages: true,
+    redact_assistant_messages: true, redact_tool_arguments: true,
+  }
+  function request(accessToken, note) {
+    const text = JSON.stringify({
+      page_token: "page2", nextPageToken: "page3", "continuation-token": "page4", sync_token: "rev2",
+      eos_token: "[END]", pad_token: "[PAD]", pwd: "/workspace/demo", accessToken, note,
+    })
+    return { instructions: text, input: [
+      { role: "user", content: text }, { role: "assistant", content: text },
+      { type: "custom_tool_call", input: text }, result(text),
+    ] }
+  }
+  for (const settings of [{}, previous]) {
+    const { calls, fetch } = await capture({}, { magpie: { options: () => settings } })
+    await fetch("responses", { body: JSON.stringify(request(probe, mark)) })
+    assert.deepEqual(JSON.parse(calls[0].body), request("", "（已移除）"))
+  }
+})
 
 test("Codex 嵌套工具源码在首次提交和继续时脱敏一致，日志只含固定类别、来源和计数", async () => {
   const logs = []
