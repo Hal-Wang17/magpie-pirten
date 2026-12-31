@@ -1,10 +1,11 @@
 import assert from "node:assert/strict"
+import { createHash } from "node:crypto"
 import { mkdtemp, mkdir, readdir, readFile, rm, writeFile } from "node:fs/promises"
 import { join } from "node:path"
 import test from "node:test"
 import { handleHook } from "../plugins/pirten-handoff/desktop.mjs"
-import { completedMarker } from "../plugins/pirten-handoff/messages.mjs"
-import { fields, RESUME } from "../plugins/pirten-handoff/rules.mjs"
+import { completedMarker, transferMarker } from "../plugins/pirten-handoff/messages.mjs"
+import { fields } from "../plugins/pirten-handoff/rules.mjs"
 
 async function fixture(t) {
   const cwd = await mkdtemp(join(import.meta.dirname, ".pirten-desktop-"))
@@ -14,17 +15,24 @@ async function fixture(t) {
   const base = { model: "pirten/gpt-6.3-astra", session_id: "fixture-thread", cwd }
   const settings = join(cwd, "settings.json")
   const saveOptions = pirten => writeFile(settings, JSON.stringify({ pluginOptions: { pirten } }))
-  const hook = (hook_event_name, extra) => handleHook({ ...base, hook_event_name, ...extra }, store, settings)
+  const launches = []
+  const launch = async (job, prepare) => {
+    const id = "independent-" + (launches.length + 1)
+    const started = await prepare(id)
+    launches.push({ ...job, id, started })
+    base.session_id = id
+    return { id, started }
+  }
+  const hook = (hook_event_name, extra, start = launch) => handleHook({ ...base, hook_event_name, ...extra }, store, settings, start)
   const generate = (response_id, input_tokens, extra) => hook("PostModelRequest", {
     thread_id: base.session_id, kind: "sampling", status: "completed", response_id,
     token_usage: { input_tokens }, ...extra,
   })
-  const state = async () => {
-    const files = await readdir(store)
-    assert.equal(files.length, 1)
-    return JSON.parse(await readFile(join(store, files[0]), "utf8"))
+  const state = async (id = base.session_id) => {
+    const hash = text => createHash("sha256").update(text).digest("hex")
+    return JSON.parse(await readFile(join(store, hash(hash(id) + "\n" + cwd) + ".json"), "utf8"))
   }
-  return { cwd, report, store, hook, generate, state, settings, saveOptions }
+  return { cwd, report, store, hook, generate, state, settings, saveOptions, launches }
 }
 
 function document(prompt) {
@@ -59,8 +67,8 @@ test("并发生成去重，200K 触发后工具与结束回调竞争，只有一
   assert.equal(await hook("PostToolUse"), undefined)
 })
 
-test("桌面第 80 次生成换窗后默认等下一条用户消息并保留续接提示，晚到的响应不能重复累加", async t => {
-  const { generate, report, hook, state } = await fixture(t)
+test("第 80 次生成后默认在独立会话等待，旧会话结束回调和迟到响应不能重复交接", async t => {
+  const { generate, report, hook, state, launches } = await fixture(t)
   for (let n = 1; n <= 79; n++) await generate(String(n), 8500)
   assert.equal(await hook("Stop"), undefined)
   await generate("80", 12000)
@@ -68,19 +76,18 @@ test("桌面第 80 次生成换窗后默认等下一条用户消息并保留续�
   assert.equal(request.hookSpecificOutput.hookEventName, "PostToolUse")
   assert.match(request.hookSpecificOutput.additionalContext, /等候下一条反馈/)
   const markdown = document(request.hookSpecificOutput.additionalContext)
-  await writeFile(report, markdown.replaceAll("\n", "\r\n"))
+  await writeFile(report, markdown.replaceAll("\n", "\r\n") + "\r\n" + transferMarker)
   await generate("81", 12500)
-  assert.equal(await hook("PreToolUse", { tool_name: "new_context" }), undefined)
-  await generate("82", 13000)
-  const resume = await hook("SessionStart", { source: "compact" })
-  assert.equal(resume.continue, false)
-  assert.match(resume.stopReason, /原聊天/)
+  const completed = { last_assistant_message: "交接文件已保存。" }
+  const responses = await Promise.all([hook("Stop", completed), hook("Stop", completed)])
+  assert.equal(responses.filter(Boolean).length, 1)
+  assert.match(responses.find(Boolean).reason, /codex:\/\/threads\/independent-1/)
+  assert.equal(launches.length, 1)
+  assert.equal(launches[0].started, false)
+  assert.equal((await state()).resume.id, launches[0].notice)
   assert.equal((await state()).count, 0)
-  assert.equal(resume.hookSpecificOutput.hookEventName, "SessionStart")
-  assert.ok(resume.hookSpecificOutput.additionalContext.startsWith(RESUME))
-  assert.ok(resume.hookSpecificOutput.additionalContext.includes(markdown.split("\n")[0]))
-  assert.equal(await hook("SessionStart", { source: "compact" }), undefined)
-  await generate("82", 200000)
+  await generate("82", 200000, { session_id: "fixture-thread", thread_id: "fixture-thread" })
+  assert.equal((await state("fixture-thread")).count, 81)
   await generate("83", 750)
   assert.equal((await state()).count, 1)
   assert.equal(await hook("Stop"), undefined)
@@ -114,11 +121,10 @@ test("Magpie 续接开关优先于项目配置，切换前后均开启才自动�
     await saveOptions({ auto_continue: before })
     await generate(String(++index), 200000)
     const { reason } = await hook("Stop")
-    await writeFile(report, document(reason))
-    await hook("PreToolUse", { tool_name: "new_context" })
+    await writeFile(report, document(reason) + "\n" + transferMarker)
     await saveOptions({ auto_continue: after })
-    const resume = await hook("SessionStart", { source: "compact" })
-    assert.equal(resume.continue, before && after ? undefined : false)
+    const resume = await hook("Stop", { last_assistant_message: "已交接。" })
+    assert.match(resume.reason, before && after ? /启动续接/ : /下一条消息/)
   }
 })
 
@@ -166,13 +172,13 @@ test("未配置 Magpie 续接开关时沿用旧项目配置", async t => {
     await hook("PreToolUse", { tool_name: "new_context" })
     await writeFile(config, finish)
     const result = await hook("SessionStart", { source: "compact" })
-    assert.ok(result.hookSpecificOutput.additionalContext.startsWith(RESUME))
-    assert.equal(result.continue, automatic ? undefined : false)
+    assert.equal(result.continue, false)
+    assert.match(result.stopReason, automatic ? /启动续接/ : /下一条消息/)
   }
 })
 
-test("同一任务连续两次换窗后只在终点验收一次，重入和并发 Stop 不能重复触发", async t => {
-  const { cwd, generate, hook, report, state } = await fixture(t)
+test("同一任务连续两次独立交接后只在终点验收一次，重入和并发 Stop 不能重复触发", async t => {
+  const { cwd, generate, hook, report, state, launches } = await fixture(t)
   await mkdir(join(cwd, ".codex"))
   await writeFile(join(cwd, ".codex", "pirten-handoff.json"), JSON.stringify({ auto_continue: true }))
   const turn = { turn_id: "one-long-task" }
@@ -184,13 +190,14 @@ test("同一任务连续两次换窗后只在终点验收一次，重入和并�
     assert.equal(request.decision, "block")
     assert.match(request.reason, /自动指令.*写入 HANDOFF/)
     latest = document(request.reason)
-    await writeFile(report, latest)
-    assert.equal(await hook("PreToolUse", { ...turn, tool_name: "new_context" }), undefined)
-    const start = await hook("SessionStart", { source: "compact" })
-    assert.equal(start.continue, undefined)
-    assert.match(start.hookSpecificOutput.additionalContext, /阅读 HANDOFF.md 继续执行。.*自动指令/)
+    await writeFile(report, latest + "\n" + transferMarker)
+    const start = await hook("Stop", answer)
+    assert.match(start.reason, /独立新聊天中启动续接/)
+    assert.equal((await state()).resume.id, launches.at(-1).notice)
     assert.equal(await hook("Stop", answer), undefined)
   }
+  assert.equal(launches[1].sourceId, launches[0].id)
+  assert.notEqual(launches[1].id, launches[0].id)
   await generate("end", 2800, turn)
   const checks = await Promise.all([hook("Stop", answer), hook("Stop", answer)])
   const triggered = checks.filter(Boolean)
@@ -228,7 +235,10 @@ test("交接点恰好完成时，校验五节文件后验收并结束", async t 
   await generate("reached", 200000, turn)
   const request = await hook("PostToolUse", turn)
   const text = document(request.hookSpecificOutput.additionalContext)
+  assert.equal(await hook("Stop", turn), undefined)
+  await generate("report", 200010, turn)
   await writeFile(report, text.replace(/已核对 .+$/, completedMarker))
+  assert.match((await hook("Stop", turn)).reason, /格式有误/)
   assert.equal(await hook("Stop", turn), undefined)
   await writeFile(report, text)
   assert.equal(await hook("Stop", turn), undefined)
@@ -270,7 +280,7 @@ test("第 80 次生成时完成验收，新任务沿用窗口计数，只能领�
   await writeFile(report, current)
   assert.equal(await check(), undefined)
   const start = await hook("SessionStart", { source: "compact" })
-  assert.ok(start.hookSpecificOutput.additionalContext.includes(current.split("\n")[0]))
+  assert.match(start.stopReason, /打开新聊天/)
   assert.equal((await state()).count, 0)
   await generate("resumed", 4000, second)
   assert.match((await hook("Stop", second)).reason, /最终验收/)
@@ -332,6 +342,51 @@ test("意外换窗缺少已核对的报告时暂停，保留原计数", async t 
   assert.equal(result.continue, false)
   assert.equal(result.hookSpecificOutput, undefined)
   assert.equal((await state()).count, 1)
+})
+
+test("交接等待用户答复时不启动新聊天，交接中途变更文件或关闭开关均停止", async t => {
+  for (const cause of ["changed", "closed", "reused", "offline"]) {
+    const { hook, generate, report, saveOptions, state } = await fixture(t)
+    await saveOptions({ auto_continue: true })
+    await generate("sample", 200000, { turn_id: "work" })
+    const progress = { turn_id: "work", last_assistant_message: "已准备交接。" }
+    const { reason } = await hook("Stop", progress)
+    const markdown = document(reason) + "\n" + transferMarker
+    await writeFile(report, markdown)
+    assert.equal(await hook("Stop", { ...progress, last_assistant_message: "是否继续？" }), undefined)
+    let started = 0
+    const launch = async (job, prepare) => {
+      if (cause === "offline") throw new Error("unavailable")
+      if (cause === "changed") await writeFile(report, markdown + "\nChanged")
+      if (cause === "closed") await saveOptions({ auto_handoff: false })
+      const run = await prepare(cause === "reused" ? job.sourceId : "target")
+      if (run) started++
+    }
+    const message = await hook("Stop", progress, launch)
+    assert.match(message.reason, /自动交接未完成/)
+    assert.equal(started, 0)
+    assert.equal((await state()).count, 1)
+    assert.equal(await hook("Stop", progress, launch), undefined)
+  }
+})
+
+test("已创建聊天却未收到启动确认时保留入口，新一轮任务可以再次交接", async t => {
+  const { hook, generate, report, state } = await fixture(t)
+  const turn = { turn_id: "work", last_assistant_message: "已完成交接文件。" }
+  await generate("sample", 200000, turn)
+  const original = document((await hook("Stop", turn)).reason)
+  await writeFile(report, original + "\n" + transferMarker)
+  const result = await hook("Stop", turn, async (_, prepare) => {
+    await prepare("created")
+    throw new Error("timed out")
+  })
+  assert.match(result.reason, /codex:\/\/threads\/created/)
+  await generate("notice", 201000, turn)
+  assert.equal(await hook("Stop", turn), undefined)
+  const next = { ...turn, turn_id: "retry" }
+  await generate("retry", 200000, next)
+  assert.notEqual(document((await hook("Stop", next)).reason), original)
+  assert.equal((await state()).count, 3)
 })
 
 test("缺失、跨项目、过期、缺节、过大和换窗时被篡改的交接文件均不能续接", async t => {

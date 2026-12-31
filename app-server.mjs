@@ -15,6 +15,23 @@ const events = new Set([
   "item/reasoning/summaryTextDelta", "item/reasoning/summaryPartAdded", "item/reasoning/textDelta",
 ])
 
+export function independentThread(info, cwd, model, provider, previous) {
+  const { thread, runtimeWorkspaceRoots } = info
+  if (!thread?.id || thread.id !== thread.sessionId || previous.has(thread.id) || thread.ephemeral ||
+      thread.forkedFromId || thread.parentThreadId || thread.attachedToThreadId || thread.turns?.length) {
+    throw new Error("Codex 未创建独立的新会话，已停止。")
+  }
+  if (info.model !== model || thread.model !== model || info.modelProvider !== provider || thread.modelProvider !== provider) {
+    throw new Error("请先在 Codex 中通过 magpie 接入 " + model + "。")
+  }
+  const inProject = path => typeof path === "string" && relative(cwd, path) === ""
+  if (!inProject(info.cwd) || !inProject(thread.cwd) || !Array.isArray(runtimeWorkspaceRoots) ||
+      runtimeWorkspaceRoots.length !== 1 || !runtimeWorkspaceRoots.every(inProject)) {
+    throw new Error("Codex 返回的沙箱工作目录与当前项目不一致，已停止。")
+  }
+  return thread.id
+}
+
 function spawnServer(cwd, inspect = false) {
   // The hook inspector needs the local Codex profile and executable search
   // paths, without inheriting gateway or provider credentials from Magpie.

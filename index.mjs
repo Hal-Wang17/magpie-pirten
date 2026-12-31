@@ -6,6 +6,7 @@ import { accountRowVisibility } from "./overview.mjs"
 import { accountQueues, DEFAULT_CONCURRENCY, storedLimit } from "./concurrency.mjs"
 import { syncGatewayLimit } from "./gateway-limits.mjs"
 import { codexWindow, sendInWindow } from "./codex-window.mjs"
+import { pirtenResponse } from "./pirten-errors.mjs"
 import { parsePayload, redactRequest, redactionOptions } from "./redaction.mjs"
 import { CONTEXT_WINDOW, checkClient, discoverModels, listedModels, nativeCatalog, routingStamp, savedRoutes, selectedRoute } from "./models.mjs"
 
@@ -17,7 +18,6 @@ const SDK = "@ai-sdk/openai"
 const WEBSITE = "https://free.pirten.com/"
 const KEYS_URL = WEBSITE + "contribute"
 const API = WEBSITE + "v1"
-const DAILY_QUOTA_EXHAUSTED = /(?:今日|今天|每日|当日)的?(?:免费)?额度(?:已经?)?(?:用完|用尽|耗尽)/
 
 function keyOf(auth) {
   const key = auth?.key ?? auth?.access
@@ -30,56 +30,6 @@ function parseJson(text) {
   } catch {
     return undefined
   }
-}
-
-async function readQuotaError(response) {
-  // Limit the copy even when the upstream omits Content-Length or compresses the body.
-  const limit = 64 * 1024
-  if (Number(response.headers.get("content-length")) > limit) return
-  const reader = response.clone().body.getReader()
-  const chunks = []
-  let size = 0
-  while (true) {
-    const { value, done } = await reader.read()
-    if (done) return new Blob(chunks).text()
-    size += value.byteLength
-    if (size > limit) {
-      // Cancellation of a tee can wait for the original body to be consumed.
-      reader.cancel().catch(() => {})
-      return
-    }
-    chunks.push(value)
-  }
-}
-
-async function withQuotaReset(response) {
-  if (response?.status !== 429 || !response.body) return response
-  const { headers, status, statusText } = response
-  if (/^text\/event-stream/i.test(headers.get("content-type"))) return response
-  for (const [name, value] of headers) {
-    const rateLimitReset = name.includes("ratelimit") && name.includes("reset")
-    if (value && (name === "retry-after" || name === "retry-after-ms" || rateLimitReset)) return response
-  }
-
-  const received = Date.now()
-  const text = await readQuotaError(response).catch(() => undefined)
-  if (!text) return response
-  const data = parseJson(text) ?? { error: { message: text } }
-  const detail = data.error ?? data
-  if (typeof detail.message !== "string" || !DAILY_QUOTA_EXHAUSTED.test(detail.message)) return response
-  if ([detail, data].some(item => item.resets_at || item.resets_in_seconds)) return response
-
-  const dayMs = 86_400_000
-  const offsetMs = 8 * 3_600_000 // Beijing is UTC+8 year-round.
-  const midnight = (Math.floor((received + offsetMs) / dayMs) + 1) * dayMs - offsetMs
-  // Magpie caps Retry-After at one hour, but honors a quota's absolute resets_at.
-  detail.resets_at = midnight / 1000
-  const updated = new Headers(headers)
-  updated.set("retry-after", new Date(midnight).toUTCString())
-  updated.set("content-type", "application/json; charset=utf-8")
-  updated.delete("content-length")
-  updated.delete("content-encoding")
-  return Response.json(data, { status, statusText, headers: updated })
 }
 
 function isCompaction(metadata) {
@@ -378,7 +328,7 @@ export const PirtenPlugin = async (input = {}, options = {}) => {
         const outgoing = changedUrl ? new Request(url, request.clone()) : request ?? url
         const send = () => fetchImpl(outgoing, { ...init, method, signal, headers, redirect: "manual" })
         if (!post) return send()
-        const enqueue = () => queues.queueFor(auth).send(signal, async () => withQuotaReset(await send()), async () => {
+        const enqueue = bound => queues.queueFor(auth).send(signal, async () => pirtenResponse(await send(), bound), async () => {
           const current = await getAuth()
           if (keyOf(current) !== keyOf(auth) || current.metadata?.pirtenOwner !== auth.metadata?.pirtenOwner ||
               (savedRoutes(auth).length && !savedRoutes(current).some(route => route.key === key))) {
@@ -418,11 +368,11 @@ export const PirtenPlugin = async (input = {}, options = {}) => {
         },
         {
           key: "auto_handoff", label: "Codex 自动交接", default: true, placement: "top",
-          description: "在「用量 → 概览」安装交接，在 /hooks 信任后重启 Codex。开启后会自动补齐 Pirten 模型缺失的换窗设置。仅主线程满 80 次成功生成或最近输入 200K tokens 时交接。",
+          description: "在「用量 → 概览」安装交接，在 /hooks 信任后重启 Codex。主线程满 80 次成功生成或最近输入达 200K tokens 时，保存 HANDOFF.md 并为未完成的任务创建独立新聊天。",
         },
         {
-          key: "auto_continue", label: "换窗后自动继续", default: false, placement: "top",
-          description: "自动交接开启时生效。关闭后等待你在原聊天输入下一条消息。自动继续可能产生单独判卷的短会话。",
+          key: "auto_continue", label: "新聊天自动继续", default: false, placement: "top",
+          description: "自动交接开启时生效。开启后在独立新聊天中执行下一步，关闭后等你打开新聊天并输入消息。自动继续可能产生单独判卷的短会话。",
         },
         {
           key: "codex_window_strict", label: "Codex 窗内严格绑定", default: false, placement: "top",

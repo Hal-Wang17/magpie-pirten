@@ -5,6 +5,7 @@ import { isAbsolute, join } from "node:path"
 import { setTimeout as delay } from "node:timers/promises"
 import { withAccountLock } from "./account-lock.mjs"
 import { readConfigObject, saveConfig } from "./config-file.mjs"
+import { accountLabel, dailyMessage, dailyNotices, isDailyReply } from "./pirten-errors.mjs"
 
 const DAY = 86_400_000
 const digest = value => createHash("sha256").update(JSON.stringify(value)).digest("hex")
@@ -27,10 +28,10 @@ export function codexWindow(headers, data, slot, auth) {
   const hasHistory = Array.isArray(data.input) && data.input.some(item =>
     item?.type === "reasoning" && typeof item.encrypted_content === "string" &&
     item.encrypted_content.startsWith("pirten_ref:"))
-  const history = hasHistory && typeof session === "string" && session && typeof data.model === "string"
-    ? { session, subagent, model: data.model.replace(/^pirten\//, ""), accountId: auth.accountId }
+  const scope = typeof session === "string" && session && typeof data.model === "string"
+    ? { session, subagent, model: data.model.replace(/^pirten\//, "") }
     : undefined
-  return { directory, file: join(directory, key + ".json"), account, history }
+  return { directory, file: join(directory, key + ".json"), account, label: accountLabel(auth), scope, hasHistory }
 }
 
 function replyAccount(row, { session, subagent, model }) {
@@ -109,23 +110,69 @@ async function sweep(directory) {
   }
 }
 
-function unavailable(message = "当前 Codex 窗口已绑定另一个 Pirten 账号。请恢复该账号后重试，或换窗继续。") {
-  // Magpie has already selected a candidate. Decline locally so the gateway
-  // can try the bound account without resting or signing out this one.
-  return Response.json({ error: {
-    type: "invalid_request_error", code: "pirten_window_bound",
-    message,
-  } }, { status: 422, headers: { "X-Magpie-Shape-Refused": "1" } })
+// A fallback candidate may be the last reply the gateway shows. Remember
+// only a recent status for this window and owner, never the response body.
+const recentErrors = new Map()
+
+function rememberError(key, response) {
+  recentErrors.delete(key)
+  const status = response.status
+  let reason
+  if (status === 401) reason = "账号认证失败，请检查登录状态。"
+  else if (status === 403) reason = "账号访问被拒绝，请检查线路权限。"
+  else if (status === 429 && !isDailyReply(response)) reason = "请求受限，请稍后重试。"
+  else if (status >= 500) reason = "上游服务异常，请稍后重试。"
+  if (!reason) return
+  const entry = { message: "本窗口绑定的 Pirten 账号刚刚收到 HTTP " + status + "，" + reason }
+  recentErrors.set(key, entry)
+  setTimeout(() => {
+    if (recentErrors.get(key) === entry) recentErrors.delete(key)
+  }, 15000).unref()
 }
 
-async function sendBound(send, signal) {
-  const response = await send()
-  if (response.status !== 429) return response
+async function unavailable(window, signal, binding, historyOwner) {
+  // Magpie has already selected a candidate. Decline locally so the gateway
+  // can try the bound account without resting or signing out this one.
+  const notices = await dailyNotices(join(window.directory, ".."))
+  let until
+  if (binding?.owner) {
+    for (const [label, time] of notices) {
+      if (digest(label) === binding.owner) until = time
+    }
+  } else if (notices.size) {
+    // Bindings created by v0.20.2 only have the account fingerprint.
+    const owner = historyOwner ?? (window.scope && await previousAccount(window.directory, window.scope, signal))
+    until = notices.get(owner)
+  }
+  const key = window.file + (historyOwner ? digest(historyOwner) : binding.account)
+  const recent = recentErrors.get(key)
+  let code = "pirten_window_bound"
+  let message = historyOwner
+    ? "本次请求带有 Pirten 历史引用。请恢复该会话上次成功应答的账号后重试，或新建独立聊天。"
+    : "本窗口只能使用原绑定的 Pirten 账号。请检查该账号的可用状态，或新建独立聊天继续。"
+  if (until) {
+    code = "pirten_daily_spent"
+    message = dailyMessage(until)
+  } else if (recent) {
+    code = "pirten_bound_error"
+    message = recent.message
+  }
+  return Response.json({ error: { type: "invalid_request_error", code, message } }, {
+    status: 422, headers: { "X-Magpie-Shape-Refused": "1" },
+  })
+}
+
+async function sendBound(window, signal, send, historyOwner) {
+  let response = await send(true)
   const seconds = Number(response.headers.get("retry-after"))
-  if (!(seconds > 0 && seconds <= 3)) return response
-  await response.body?.cancel().catch(() => {})
-  await delay(seconds * 1000, undefined, { signal })
-  return send()
+  if (response.status === 429 && !isDailyReply(response) && seconds > 0 && seconds <= 3) {
+    await response.body?.cancel().catch(() => {})
+    await delay(seconds * 1000, undefined, { signal })
+    response = await send(true)
+  }
+  const key = window.file + (historyOwner ? digest(historyOwner) : window.account)
+  rememberError(key, response)
+  return response
 }
 
 // A Responses stream can return HTTP 200 and fail before any output. Read
@@ -170,7 +217,8 @@ async function answered(response) {
   }
 }
 
-export async function sendInWindow({ directory, file, account, history }, signal, send) {
+export async function sendInWindow(window, signal, send) {
+  const { directory, file, account, label, scope, hasHistory } = window
   await mkdir(directory, { recursive: true, mode: 0o700 })
   sweep(directory).catch(() => {})
   // Serialize first attempts even across plugin hosts. A failed attempt
@@ -178,7 +226,7 @@ export async function sendInWindow({ directory, file, account, history }, signal
   const first = await withAccountLock(file + ".lock", signal, async () => {
     const { info, config, source } = await readConfigObject(file)
     if (info && Date.now() - info.mtimeMs <= 30 * DAY) {
-      if (config.account !== account) return unavailable()
+      if (config.account !== account) return unavailable(window, signal, config)
       if (Date.now() - info.mtimeMs >= DAY) {
         const now = new Date()
         await utimes(file, now, now)
@@ -187,16 +235,15 @@ export async function sendInWindow({ directory, file, account, history }, signal
     }
     // Strict mode may have been enabled while this window was already active.
     // Let Magpie try the original account before sending any vault references.
-    if (history) {
-      const owner = await previousAccount(directory, history, signal)
-      if (owner && owner !== history.accountId?.trim().toLowerCase()) {
-        return unavailable("本次请求带有 Pirten 历史引用。请恢复该会话上次成功应答的账号后重试，或新开会话。")
-      }
+    const owner = hasHistory && scope && await previousAccount(directory, scope, signal)
+    if (owner && owner !== label) {
+      return unavailable(window, signal, undefined, owner)
     }
-    const response = await send()
+    const response = owner ? await sendBound(window, signal, send, owner) : await send()
     if (await answered(response)) {
       try {
-        const saved = await saveConfig(file, info, source, JSON.stringify({ account }))
+        const binding = { account, owner: label && digest(label) }
+        const saved = await saveConfig(file, info, source, JSON.stringify(binding))
         if (!saved) throw new Error("无法保存 Pirten 窗口绑定")
       } catch (error) {
         response.body?.cancel().catch(() => {})
@@ -205,5 +252,5 @@ export async function sendInWindow({ directory, file, account, history }, signal
     }
     return response
   })
-  return first ?? sendBound(send, signal)
+  return first ?? sendBound(window, signal, send)
 }

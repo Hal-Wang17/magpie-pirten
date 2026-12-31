@@ -10,11 +10,12 @@ export const catalogNames = ["magpie-models.json", "magpie-desktop-models.json"]
 
 // ModelTokenBudgetConfig requires the reminder and fallback fields as well as
 // enabled. Codex reads these defaults at session startup. The hooks own timing.
+const legacyGuidance = "收到 Pirten 交接指令时，请按该指令保存进度并换窗。"
 const defaults = {
   enabled: true,
   reminder_threshold_tokens: 8192,
   reminder_message_template: "当前上下文还剩 {n_remaining} tokens，请留出保存进度所需的空间。",
-  guidance_message: "收到 Pirten 交接指令时，请按该指令保存进度并换窗。",
+  guidance_message: "收到 Pirten 交接指令时，请按指令保存进度并结束本轮，由钩子创建独立新聊天。",
   auto_compact_fallback_prompt: "上下文即将用尽，请保存当前进度并按已有交接指令继续。",
   auto_compact_fallback_buffer_tokens: 4096,
 }
@@ -29,8 +30,9 @@ function originalShape(model) {
 
 function owned(budget) {
   const shape = budget?.magpie_pirten_handoff
+  const guidance = budget?.guidance_message === legacyGuidance ? legacyGuidance : defaults.guidance_message
   return ["absent", "null", "null-budget", "present"].includes(shape) &&
-    isDeepStrictEqual(budget, { ...defaults, magpie_pirten_handoff: shape })
+    isDeepStrictEqual(budget, { ...defaults, guidance_message: guidance, magpie_pirten_handoff: shape })
 }
 
 function restore(model, shape) {
@@ -60,6 +62,13 @@ function planModel(model, operation, plan) {
   if (budget.enabled === true) plan.enabled++
   if (!owned(budget)) return false
   plan.owned++
+  if (budget.guidance_message === legacyGuidance) {
+    plan.legacy = true
+    if (operation === "install") {
+      budget.guidance_message = defaults.guidance_message
+      return true
+    }
+  }
   if (operation !== "remove") return false
   restore(model, budget.magpie_pirten_handoff)
   return true

@@ -3,6 +3,7 @@ import { fields, RESUME } from "./rules.mjs"
 export const headings = Object.values(fields).map(title => "## " + title)
 export const marker = id => "# HANDOFF · Pirten " + id
 export const completedMarker = "<!-- pirten-handoff: ready-for-review -->"
+export const transferMarker = "<!-- pirten-handoff: continue -->"
 const label = "[pirten-handoff 自动指令]"
 
 export function resumeMessage(id) {
@@ -23,10 +24,11 @@ export function handoffMessage({ count, inputTokens, notice, autoContinue }) {
     marker(notice), ...headings,
     "只写必要的目标、相对路径、结果和约束，省略密钥、私人信息、原始日志与聊天全文。",
     "若任务已完成可供验收，在文件末尾单独追加一行 " + completedMarker + " 并直接答复。若需用户决定，记录待确认事项并停下。",
+    "仅在任务仍需继续且无需用户决定时，在文件末尾单独写入 " + transferMarker + "，回读后用简短进度回复结束本轮。",
     autoContinue
-      ? "若工作可继续，单独调用内置 new_context 工具一次，本地换窗后按交接记录继续。"
-      : "若工作可继续，先简短报告进度并告知用户换窗后会在本聊天等候下一条反馈，再单独调用内置 new_context 工具一次。",
-    "若无法写文件、工具不可用或换窗被拒绝，请说明进度并停下，提示用户新建聊天后发送「" + RESUME + "」。禁止请求上游压缩。",
+      ? "交接钩子将在本轮结束时创建独立新聊天，自动读取交接记录继续。"
+      : "交接钩子将在本轮结束时创建独立新聊天，在新聊天等候下一条反馈。",
+    "请勿调用 new_context 或请求上游压缩。无法写文件时请说明进度，提示用户新建聊天后发送「" + RESUME + "」。",
   ].join("\n")
 }
 

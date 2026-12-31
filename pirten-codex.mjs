@@ -2,7 +2,7 @@
 import { realpathSync } from "node:fs"
 import { relative } from "node:path"
 import { pathToFileURL } from "node:url"
-import { AppServer } from "./app-server.mjs"
+import { AppServer, independentThread } from "./app-server.mjs"
 import { CONTEXT_WINDOW } from "./index.mjs"
 import {
   HANDOFF_INPUT_TOKENS, HANDOFF_RESPONSES, REPORT, RESUME, STEER, SessionUsage,
@@ -36,23 +36,15 @@ async function startThread(server, cwd, previous) {
     cwd, runtimeWorkspaceRoots: [cwd], experimentalRawEvents: true,
     sandbox: "workspace-write", approvalPolicy: "never",
   })
-  const { thread, sandbox, runtimeWorkspaceRoots } = info
+  const id = independentThread(info, cwd, model, provider, previous)
+  const { sandbox } = info
   const inProject = path => typeof path === "string" && relative(cwd, path) === ""
-  if (!thread?.id || thread.id !== thread.sessionId || previous.has(thread.id) ||
-      thread.forkedFromId || thread.parentThreadId || thread.attachedToThreadId || thread.turns?.length) {
-    throw new Error("Codex 未创建独立的新会话，已停止。")
-  }
-  if (info.model !== model || thread.model !== model || info.modelProvider !== provider || thread.modelProvider !== provider) {
-    throw new Error("请先在 Codex 中通过 magpie 接入 pirten/gpt-6.3-astra。")
-  }
-  if (!inProject(info.cwd) || !inProject(thread.cwd) || !Array.isArray(runtimeWorkspaceRoots) ||
-      runtimeWorkspaceRoots.length !== 1 || !runtimeWorkspaceRoots.every(inProject) ||
-      info.approvalPolicy !== "never" || sandbox?.type !== "workspaceWrite" || sandbox.networkAccess !== false ||
+  if (info.approvalPolicy !== "never" || sandbox?.type !== "workspaceWrite" || sandbox.networkAccess !== false ||
       !sandbox.writableRoots?.every(inProject)) {
     throw new Error("Codex 返回的工作目录或沙箱策略不符合项目写入模式，已停止。")
   }
-  previous.add(thread.id)
-  return thread.id
+  previous.add(id)
+  return id
 }
 
 async function runTurn(server, session, text, options = {}) {

@@ -148,7 +148,7 @@ test("只绑定同一会话、窗口和请求模型，重载后仍生效，关�
   const files = await readdir(directory)
   assert.equal(files.length, 1)
   assert.match(files[0], /^[a-f0-9]{64}\.json$/)
-  assert.match(await readFile(join(directory, files[0]), "utf8"), /^\{"account":"[a-f0-9]{64}"\}$/)
+  assert.match(await readFile(join(directory, files[0]), "utf8"), /^\{"account":"[a-f0-9]{64}","owner":"[a-f0-9]{64}"\}$/)
   assert.equal((await b({ window: "window-two" })).status, 200)
   assert.equal((await b({ session: "thread-two" })).status, 200)
   assert.equal((await b({ model: "gpt-6.2-sol" })).status, 200)
@@ -213,4 +213,119 @@ test("HTTP 200 中的流错误不绑定，工具应答可流式透传", async t 
   assert.equal(await (await a()).text(), stream("response.failed"))
   assert.equal(await (await b()).text(), stream("response.output_item.added"))
   assert.equal((await a()).status, 422)
+})
+
+test("两种 100 次拒绝均保留 HTTP 400 和独立新聊天提示，不向账户路由报告额度错误", async t => {
+  const { client, calls } = await setup(t)
+  for (const [message, unit] of [
+    ["当前会话已达 100 轮上限，请新开会话继续。上限按历史助手轮数计算。", "100 轮"],
+    ["本会话累计调用已达 100 次上限，跨日不清零，重发也可能计次。", "100 次"],
+  ]) {
+    const a = await client("A", () => Response.json({ error: { code: "session_turn_limit_exceeded", message } }, { status: 400 }))
+    const r = await a()
+    assert.equal(r.status, 400)
+    const { error } = await r.json()
+    assert.equal(error.code, "pirten_session_full")
+    assert.ok(error.message.includes(unit))
+    assert.match(error.message, /新建独立聊天/)
+    assert.doesNotMatch(JSON.stringify(error), /上限|额度|exceeded|quota|换窗或/)
+  }
+  assert.equal((await (await client("B"))()).status, 200)
+  assert.deepEqual(calls.map(row => row.account), ["A", "A", "B"])
+})
+
+test("严格绑定和恢复历史账号时，日报错使用北京时间，冷却只影响原账号，兼容旧绑定", async t => {
+  const { root, client, calls } = await setup(t)
+  const now = Date.now()
+  const tomorrow = new Date(now + 32 * 3600000).toISOString().slice(0, 10)
+  const midnight = Date.parse(tomorrow + "T00:00:00+08:00")
+  t.mock.method(Date, "now", () => now)
+  const a = await client("A")
+  const b = await client("B")
+  await a()
+  const spent = await client("A", () => Response.json({ error: { message: "你今日的免费额度已用完，北京时间零点恢复" } }, { status: 429 }))
+  const response = await spent()
+  const { error } = await response.json()
+  assert.equal(response.status, 429)
+  assert.equal(error.code, "pirten_daily_spent")
+  assert.equal(error.resets_at, midnight / 1000)
+  assert.ok(error.message.includes(tomorrow + " 00:00（北京时间）"))
+  const dir = join(root, "magpie")
+  const notices = join(dir, "limit-notices.json")
+  const notice = { status: 429, why: "quota", error: error.message, until: new Date(midnight) }
+  const rest = async (entry, label = "a") => writeFile(notices, JSON.stringify({ ["pirten@pirten · 账号 " + label]: entry }))
+  await rest(notice, "c")
+  assert.equal((await (await b()).json()).error.code, "pirten_window_bound")
+  await rest(notice)
+  const denied = await b()
+  assert.equal(denied.status, 422)
+  assert.equal(denied.headers.get("x-magpie-shape-refused"), "1")
+  assert.equal((await denied.json()).error.message, error.message)
+  const windows = join(dir, "pirten-windows")
+  const file = join(windows, (await readdir(windows))[0])
+  const { account } = JSON.parse(await readFile(file, "utf8"))
+  await writeFile(file, JSON.stringify({ account }))
+  await history(root, [{}])
+  await rest({ ...notice, error: "你今日的免费额度已用完" })
+  assert.equal((await (await b()).json()).error.message, error.message)
+  assert.equal((await (await b({ input, window: "restored" })).json()).error.message, error.message)
+  assert.equal((await (await spent({ input, window: "restored" })).json()).error.message, error.message)
+  await rest({ ...notice, until: new Date(now - 1) })
+  assert.equal((await (await b()).json()).error.code, "pirten_window_bound")
+  assert.equal((await b({ session: "new" })).status, 200)
+  assert.deepEqual(calls.map(c => c.account), ["A", "A", "A", "B"])
+})
+
+test("找回历史账号时短时 429 在同一账号重试一次，上游指定时间优先", async t => {
+  const { root, client, calls } = await setup(t)
+  await history(root, [{}])
+  const a = await client("A", () => calls.length === 1
+    ? new Response("临时限流", { status: 429, headers: { "retry-after": "0.01" } })
+    : ok())
+  assert.equal((await a({ input })).status, 200)
+  assert.equal(calls.length, 2)
+  const until = Date.parse("2099-03-01T12:30:00+08:00")
+  const spent = await client("A", () => Response.json({ error: { message: "今日免费额度耗尽", resets_at: until / 1000 } }, { status: 429 }))
+  assert.match((await (await spent()).json()).error.message, /2099-03-01 12:30/)
+})
+
+test("已绑定账号的每日耗尽优先采用可用的恢复时间，即使只有一秒也不自动重发", async t => {
+  const { client, calls } = await setup(t)
+  const now = Date.now()
+  t.mock.method(Date, "now", () => now)
+  await (await client("A"))()
+  for (const [fields, headers, until] of [
+    [{ resets_at: "invalid" }, { "retry-after": "1" }, now + 1000],
+    [{ resets_at: "2099-04-01T12:30:00+08:00" }, {}, Date.parse("2099-04-01T12:30:00+08:00")],
+    [{ resets_at: now + 7200000 }, {}, now + 7200000],
+    [{}, { "x-ratelimit-reset-requests": "5400s" }, now + 5400000],
+  ]) {
+    const spent = await client("A", () => Response.json({ error: { message: "今日免费额度用尽", ...fields } }, { status: 429, headers }))
+    const { error } = await (await spent()).json()
+    assert.equal(error.resets_at, until / 1000)
+    assert.equal(error.code, "pirten_daily_spent")
+  }
+  assert.equal(calls.length, 5)
+})
+
+test("后续候选只转达绑定账号刚收到的错误状态，同一账号恢复后清除", async t => {
+  const { client, calls } = await setup(t)
+  const a = await client("A")
+  const b = await client("B")
+  await a()
+  await a({ window: "sibling" })
+  for (const status of [401, 403, 429, 503]) {
+    const fail = await client("A", () => Response.json({ error: { message: "private data" } }, { status }))
+    assert.equal((await fail()).status, status)
+    const rejected = await b()
+    assert.equal(rejected.status, 422)
+    const { error } = await rejected.json()
+    assert.equal(error.code, "pirten_bound_error")
+    assert.ok(error.message.includes("HTTP " + status))
+    assert.doesNotMatch(error.message, /private data/)
+    assert.equal((await (await b({ window: "sibling" })).json()).error.code, "pirten_window_bound")
+  }
+  await a()
+  assert.equal((await (await b()).json()).error.code, "pirten_window_bound")
+  assert.ok(calls.every(item => item.account === "A"))
 })

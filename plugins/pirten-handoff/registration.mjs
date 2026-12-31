@@ -215,8 +215,9 @@ export function handoffManager(directory, enabled, {
   }
 
   async function refill() {
-    if (!enabled() || !(await catalogPlan(home)).missing) return
-    await change("refill")
+    if (!enabled()) return
+    const { missing, legacy } = await catalogPlan(home)
+    if (missing || legacy) await change("refill")
   }
 
   async function actions() {

@@ -221,6 +221,28 @@ test("升级既有钩子时保留其他设置，移除时保留安装后用户�
   assert.deepEqual(models[1].model_messages, { tools: { note: "keep" } })
 })
 
+test("只替换插件原样管理的旧换窗提示，升级前后移除均可还原", async t => {
+  const manager = await fixture(t)
+  const file = join(manager.home, "magpie-models.json")
+  const original = { slug: "pirten/a", model_messages: null }
+  await writeFile(file, JSON.stringify({ models: [original] }))
+  await manager.action("handoff-install")
+  const read = async () => JSON.parse(await readFile(file, "utf8")).models
+  const [legacy] = await read()
+  legacy.model_messages.token_budget.guidance_message = "收到 Pirten 交接指令时，请按该指令保存进度并换窗。"
+  const edited = structuredClone(legacy)
+  edited.slug = "pirten/edited"
+  edited.model_messages.token_budget.reminder_threshold_tokens = 3200
+  await writeFile(file, JSON.stringify({ models: [legacy, edited] }))
+  await manager.actions()
+  const [upgraded, preserved] = await read()
+  assert.match(upgraded.model_messages.token_budget.guidance_message, /独立新聊天/)
+  assert.deepEqual(preserved, edited)
+  await writeFile(file, JSON.stringify({ models: [upgraded, { ...legacy, slug: "pirten/b" }, edited] }))
+  await manager.action("handoff-remove")
+  assert.deepEqual(await read(), [original, { ...original, slug: "pirten/b" }, edited])
+})
+
 test("目录损坏或多重链接时中止安装，保留其他目录和钩子", async t => {
   const { home, action } = await fixture(t)
   const catalog = join(home, "magpie-models.json")

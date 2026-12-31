@@ -41,10 +41,11 @@ export function recordDesktopUsage(previous, event) {
   const input = event.token_usage?.input_tokens
   const inputTokens = Number.isSafeInteger(input) && input >= 0 ? input : previous?.inputTokens ?? 0
   const count = (previous?.count ?? 0) + 1
-  // A review can finish without a window switch. Only a new, counted response
-  // in another turn retires that task. Usage and deduplication span the window.
-  const afterReview = previous?.reviewTurn && validId(event.turnId) && event.turnId !== previous.reviewTurn
-  const active = afterReview ? undefined : previous
+  // A user may resume after a review, a question or a failed handoff. Only
+  // a counted response in a new turn retires the previous notification.
+  const priorTurn = previous?.reviewTurn ?? (previous?.notified && previous.workTurn)
+  const newTurn = priorTurn && validId(event.turnId) && event.turnId !== priorTurn
+  const active = newTurn ? undefined : previous
   const next = {
     ...active,
     sessionId: event.session_id,
