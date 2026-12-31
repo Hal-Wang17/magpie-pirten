@@ -143,9 +143,13 @@ async function acquire(path) {
     try {
       return await open(path, "wx", 0o600)
     } catch (error) {
-      if (error.code !== "EEXIST") throw error
-      const info = await lstat(path).catch(() => null)
-      if (info?.isFile() && Date.now() - info.mtimeMs > 60000) await unlink(path).catch(() => {})
+      // Windows can briefly return EPERM while another hook releases the lock.
+      if (error.code === "EEXIST") {
+        const info = await lstat(path).catch(() => null)
+        if (info?.isFile() && Date.now() - info.mtimeMs > 60000) await unlink(path).catch(() => {})
+      } else if (process.platform !== "win32" || error.code !== "EPERM" || attempt >= 4) {
+        throw error
+      }
       await delay(25)
     }
   }

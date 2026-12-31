@@ -42,6 +42,8 @@ test("以原项目和模型创建持久独立聊天，自动执行或静默保�
     const last = requests.at(-1).params
     assert.equal(last.threadId, "fresh")
     assert.match(JSON.stringify(last), /阅读 HANDOFF.md 继续执行.*ab123456-001/)
+    const prompt = run ? last.input[0].text : last.items[0].content[0].text
+    assert.match(prompt, /先交付已有成果.*具体问题/)
     assert.equal(rpc.listenerCount("notice"), 0)
   }
 })

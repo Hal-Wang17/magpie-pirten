@@ -127,6 +127,8 @@ test("第 80 次响应触发交接，第 81 次收尾，第 82 次写报告，�
     ["session-1", "turn-1", STEER], ["session-2", "turn-3", STEER],
   ])
   assert.deepEqual(server.turns.map(s => s.input[0].text), ["原始任务", REPORT, RESUME, REPORT, RESUME])
+  assert.match(STEER, /先交付已有成果.*具体问题/)
+  assert.match(REPORT, /逐项.*发现.*依据/)
   assert.equal(server.turns[0].additionalContext.progress, undefined)
   for (const index of [0, 2, 4]) {
     assert.deepEqual(server.turns[index].runtimeWorkspaceRoots, [cwd])
@@ -142,6 +144,7 @@ test("第 80 次响应触发交接，第 81 次收尾，第 82 次写报告，�
     assert.deepEqual(params.sandboxPolicy, { type: "readOnly", networkAccess: false })
     const progress = server.turns[index + 1].additionalContext.progress
     assert.deepEqual(progress, { kind: "untrusted", name: "handoff_md", value: parseReport(JSON.stringify(data)).markdown })
+    assert.match(server.turns[index + 1].additionalContext.instructions.value, /只读最后一条回复/)
   }
   assert.equal(await readFile(file, "utf8"), server.turns[4].additionalContext.progress.value)
   assert.ok(logs.some(line => line.includes("已生成 80 次")))

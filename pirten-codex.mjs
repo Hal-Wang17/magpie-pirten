@@ -4,6 +4,7 @@ import { relative } from "node:path"
 import { pathToFileURL } from "node:url"
 import { AppServer, independentThread } from "./app-server.mjs"
 import { CONTEXT_WINDOW } from "./index.mjs"
+import { deliverResults } from "./plugins/pirten-handoff/messages.mjs"
 import {
   HANDOFF_INPUT_TOKENS, HANDOFF_RESPONSES, REPORT, RESUME, STEER, SessionUsage,
   parseReport, reportSchema, saveReport, verifyReport, withProjectLock,
@@ -181,7 +182,10 @@ export async function runTask(server, cwd, task, log = console.log) {
     const additionalContext = { project: { kind: "application", value: projectInstructions } }
     if (handoff) {
       await verifyReport(cwd, handoff)
-      additionalContext.instructions = { kind: "application", value: "先通读本次交接文件与其中提到的关键源码，再按下一步继续原任务。" }
+      additionalContext.instructions = {
+        kind: "application",
+        value: "先通读本次交接文件与其中提到的关键源码，再按下一步继续原任务。结束任务或需要用户决定时，按以下要求答复。\n" + deliverResults,
+      }
       additionalContext.progress = { kind: "untrusted", name: "handoff_md", value: handoff }
     }
     log("已启动第 " + threads.size + " 个独立 Pirten 会话。")

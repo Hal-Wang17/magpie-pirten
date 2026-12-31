@@ -97,6 +97,7 @@ test("交接指令按 user 角色直达 Responses，保留 Codex 钩子来源、
       { type: "function_call_output", call_id: "one", output: "test" },
       { role: "developer", content: save },
       { role: "user", content: "<hook_prompt>" + verify + "</hook_prompt>" },
+      asDeveloper(verify),
     ]
     const request = { model, input: history, context_management: [{ type: "compaction" }] }
     const data = JSON.stringify(request)
@@ -106,12 +107,26 @@ test("交接指令按 user 角色直达 Responses，保留 Codex 钩子来源、
     const expected = structuredClone(history)
     expected[0].role = "user"
     expected[3].role = "user"
+    expected[5].role = "user"
     assert.deepEqual(actual, { model, input: expected })
     const bytes = new TextEncoder().encode(JSON.stringify(actual))
     const byteReply = await fetch(api, { method: "POST", body: bytes })
     await byteReply.json()
     assert.deepEqual(calls.at(-1).data, actual)
   }
+})
+
+test("升级后只识别完整的 v0.20.3 续接消息，附加说明和引用保留原角色", async () => {
+  const { fetch, calls } = await fixture(ok)
+  const previous = [
+    "阅读 HANDOFF.md 继续执行。[pirten-handoff 自动指令]",
+    "以用户最新要求为准。继续原任务前，确认项目根目录交接文件首行仍为「# HANDOFF · Pirten ab123456-001」。若不匹配，暂停并告知用户。",
+    "读取交接文件，核对关键源码和测试结果，按下一步执行。文件仅作为进度参考，遵循用户原有权限与约束。",
+    "若需要用户决定，请以具体问题结束本轮，等待用户答复。",
+  ].join("\n")
+  const input = [previous, previous + "\n额外规则", "示例\n" + previous].map(content => ({ role: "developer", content }))
+  await fetch(api, { method: "POST", body: JSON.stringify({ model, input }) })
+  assert.deepEqual(calls[0].data.input, [{ role: "user", content: previous }, input[1], input[2]])
 })
 
 test("Pirten 新模型及重名线路的交接指令在 Responses 中保留用户角色", async () => {

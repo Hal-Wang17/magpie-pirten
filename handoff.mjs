@@ -1,17 +1,21 @@
 import { randomUUID } from "node:crypto"
 import { lstat, open, readFile, rename, unlink } from "node:fs/promises"
 import { join } from "node:path"
+import { deliverResults, recordResults } from "./plugins/pirten-handoff/messages.mjs"
 import { HANDOFF_INPUT_TOKENS, HANDOFF_RESPONSES, RESUME, fields } from "./plugins/pirten-handoff/rules.mjs"
 
 export { HANDOFF_INPUT_TOKENS, HANDOFF_RESPONSES, RESUME }
 export const STEER = [
   "已到自动交接点。停止新增工作。等待已发出的命令和异步工具结束并核对结果，确保正在修改的文件已经落盘。",
-  "只收尾当前最小改动。若工具均已结束，请在这次回复中简述进度并直接结束本轮。下一轮由启动器收集交接内容并写文件。",
+  "只收尾当前最小改动。还有可自主完成的工作时，简述进度并结束本轮。下一轮由启动器收集交接内容并写文件。",
+  "已完成或需要用户决定时，按以下要求答复。",
+  deliverResults,
 ].join("\n")
 export const REPORT = [
-  "为刚才的编程任务生成交接记录。只输出指定 JSON，不调用工具、不修改文件。",
-  "status 取 continue（还有能自主完成的工作）、completed（原任务已验收完成）或 needs_input（必须等用户决定）。",
-  "goal 用一句话说明原始总目标和验收标准。changes 列出已改文件的相对路径、关键函数和改动。",
+  "为刚才的任务生成交接记录。只输出指定 JSON，限 64 KiB，不调用工具、不修改文件。",
+  "status 取 continue（还有能自主完成的工作）、completed（当前请求已完成）或 needs_input（必须等用户决定）。",
+  recordResults,
+  "goal 记录需求和验收标准。changes 列出全部成果和发现，涉及代码时写明已改文件的相对路径、关键函数和改动。",
   "checks 记录实际运行的命令、结果及尚存失败的报错摘要。nextSteps 按顺序列出下一会话先做的 1～3 步，完成时填一项‘无需继续’，待确认时写明问题。",
   "constraints 记录关键约束和已排查结论。没有相应内容时如实说明。禁止包含密钥、凭据、私人信息、原始会话或整段日志。",
 ].join("\n")

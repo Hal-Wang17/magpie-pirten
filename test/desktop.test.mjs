@@ -249,6 +249,34 @@ test("交接点恰好完成时，校验五节文件后验收并结束", async t 
   assert.equal(await hook("Stop", turn), undefined)
 })
 
+test("排查交接保留完整清单，最终验收要求逐项交付并先给出决策依据", async t => {
+  const { generate, hook, report, launches, state } = await fixture(t)
+  const turn = { turn_id: "investigation" }
+  const findings = ["默认开启封装", "阈值跨会话共享", "任务重复归档", "增量上下文丢失", "流式响应延迟"]
+  await generate("investigated", 200000, turn)
+  const save = await hook("Stop", { ...turn, last_assistant_message: findings.join("、") })
+  assert.match(save.reason, /原始请求.*补充要求/)
+  assert.match(save.reason, /逐项.*发现.*依据/)
+  assert.match(save.reason, /仅.*下一步.*1 至 3 项/)
+  assert.match(save.reason, /先交付已有成果.*具体问题/)
+
+  const list = findings.map(item => "- " + item).join("\n")
+  const markdown = document(save.reason).replace("已核对 " + fields.checks, list)
+  await writeFile(report, markdown + "\n" + completedMarker)
+  await generate("saved", 201000, turn)
+  const review = await hook("Stop", { ...turn, last_assistant_message: "排查完成，发现五项问题。" })
+  assert.equal(review.decision, "block")
+  assert.match(review.reason, /只读最后一条回复/)
+  assert.match(review.reason, /排查.*逐项.*影响.*依据.*修复建议/)
+  assert.match(review.reason, /清单.*数量一致/)
+  assert.match(review.reason, /先交付已有成果.*具体问题/)
+  assert.match(review.reason, /自动验证.*用户验收/)
+  assert.doesNotMatch(review.reason, /需要用户决定，直接说明状态/)
+  assert.equal(await hook("Stop", { ...turn, last_assistant_message: list }), undefined)
+  assert.equal(launches.length, 0)
+  assert.doesNotMatch(JSON.stringify(await state()), /任务重复归档/)
+})
+
 test("第 80 次生成时完成验收，新任务沿用窗口计数，只能领取一次新交接", async t => {
   const { generate, hook, report, state } = await fixture(t)
   const first = { turn_id: "first", last_assistant_message: "第一项已完成。" }
