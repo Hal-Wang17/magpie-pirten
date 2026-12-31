@@ -66,6 +66,29 @@ test("多线路重名模型保留可选择的独立别名，实际请求恢复�
   assert.equal(JSON.parse(seen.init.body).model, "gpt-6.3-astra")
 })
 
+test("线路别名还原、压缩选项移除和正文脱敏共用一份流式输入，保留精确数字及原始请求", async () => {
+  const data = routes().slice(0, 1)
+  data.push({ ...data[0], id: "alternate-004", key: randomUUID() })
+  const alias = [...modelRoutes(data).keys()][1]
+  const payload = { model: alias, input: "X-Api-Key: " + "probe", context_management: [{ type: "compaction" }] }
+  const metadata = '"metadata":{"id":9007199254740993,"weight":0.123456789123456789}'
+  const source = JSON.stringify(payload).slice(0, -1) + "," + metadata + "}"
+  const request = new Request("https://free.pirten.com/v1/responses", { method: "POST", body: source })
+  const hooks = await plugin({ fetch: async (target, init) => {
+    const copy = new Request(target, init)
+    assert.equal(copy.headers.get("authorization"), "Bearer " + data[1].key)
+    const raw = await copy.text()
+    assert.ok(raw.includes(metadata))
+    assert.equal(raw.includes("probe"), false)
+    assert.equal(JSON.parse(raw).model, "gpt-6.3-astra")
+    assert.equal(JSON.parse(raw).context_management, undefined)
+    return new Response(null, { status: 204 })
+  } })
+  const loaded = await hooks.auth.loader(() => ({ access: data[0].key, pirten: { routes: data } }))
+  assert.equal((await loaded.fetch(request)).status, 204)
+  assert.equal(await request.text(), source)
+})
+
 test("同一账号按请求模型选择对应密钥，Gemini 和 Anthropic 保留原生路径与鉴权头", async () => {
   const data = routes()
   const calls = []

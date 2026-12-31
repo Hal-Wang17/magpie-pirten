@@ -55,6 +55,10 @@ test("Magpie 注册登录选项，未读取账号目录前没有默认模型", a
   assert.deepEqual(hooks.auth.options.map(o => [o.key, o.default, o.placement]), [
     ["follow_upstream_concurrency", false, "top"],
     ["auto_handoff", true, "top"], ["auto_continue", false, "top"],
+    ["redact_sensitive", true, "top"],
+    ["redact_tool_outputs", true, undefined], ["redact_user_messages", true, undefined],
+    ["redact_assistant_messages", false, undefined], ["redact_tool_arguments", false, undefined],
+    ["redaction_stats", true, undefined],
   ])
   assert.equal(hooks.auth.options[0].label, "跟随上游并发")
   assert.deepEqual(await hooks.auth.loader(async () => undefined), {})

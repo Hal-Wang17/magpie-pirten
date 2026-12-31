@@ -5,6 +5,7 @@ import { webAccount } from "./account.mjs"
 import { accountRowVisibility } from "./overview.mjs"
 import { accountQueues, DEFAULT_CONCURRENCY, storedLimit } from "./concurrency.mjs"
 import { syncGatewayLimit } from "./gateway-limits.mjs"
+import { parsePayload, redactRequest, redactionOptions } from "./redaction.mjs"
 import { CONTEXT_WINDOW, checkClient, discoverModels, listedModels, nativeCatalog, routingStamp, savedRoutes, selectedRoute } from "./models.mjs"
 
 export { CONTEXT_WINDOW }
@@ -109,24 +110,36 @@ function setHandoffRoles(input) {
   return changed
 }
 
-async function prepareResponses(request, init, headers, signal, handoffEnabled, auth) {
-  if (isCompaction(headers.get("x-codex-turn-metadata")) ||
-      ["compact", "compaction"].includes(headers.get("x-openai-subagent"))) return unsupportedCompaction()
+function jsonBody(headers) {
   const mediaType = headers.get("content-type")?.split(";", 1)[0].trim().toLowerCase()
-  if (mediaType && mediaType !== "text/plain" && !mediaType.endsWith("/json") && !mediaType.endsWith("+json")) return init
+  return !mediaType || mediaType === "text/plain" || mediaType.endsWith("/json") || mediaType.endsWith("+json")
+}
 
-  // Codex also carries the turn metadata in the body. Inspect protocol fields
-  // only, since normal messages and tool results can quote compaction requests.
+// Routing, Codex handoff and redaction share a single read. A stream supplied
+// in init can only be consumed once, so retain its bytes even on a no-op.
+async function readModelBody(request, init, signal, redact) {
   let body = init.body ?? request?.clone().body
   if (body instanceof ReadableStream) {
     const stream = signal ? body.pipeThrough(new TransformStream(), { signal }) : body
     body = new Uint8Array(await new Response(stream).arrayBuffer())
-    if (init.body != null) init = { ...init, body }
+    init = { ...init, body }
   }
   if (body instanceof Blob) body = await body.text()
   if (body instanceof ArrayBuffer || ArrayBuffer.isView(body)) body = new TextDecoder().decode(body)
-  if (typeof body !== "string" || (!body.includes("compaction") && !body.includes("pirten-handoff"))) return init
-  const data = parseJson(body)
+  signal?.throwIfAborted()
+  const data = parsePayload(body)
+  if (redact && data === undefined && typeof body === "string" && /^\s*[[{]/.test(body)) {
+    // Don't forward a truncated JSON request that we couldn't inspect.
+    return Response.json({ error: {
+      type: "invalid_request_error", code: "pirten_invalid_json",
+      message: "Pirten 请求正文脱敏失败，请检查客户端发送的 JSON 是否完整。",
+    } }, { status: 400 })
+  }
+  return { init, data }
+}
+
+function prepareResponses(data, handoffEnabled, auth) {
+  // Normal messages and tool results can themselves quote compaction requests.
   if (isCompaction(data?.client_metadata?.["x-codex-turn-metadata"]) ||
       (Array.isArray(data?.input) && data.input.some(item => item?.type === "compaction_trigger"))) {
     return unsupportedCompaction()
@@ -143,8 +156,9 @@ async function prepareResponses(request, init, headers, signal, handoffEnabled, 
     const other = management.filter(item => item?.type !== "compaction")
     if (other.length) data.context_management = other
     else delete data.context_management
-  } else if (!changed) return init
-  return { ...init, body: JSON.stringify(data) }
+    return true
+  }
+  return changed
 }
 
 export const PirtenPlugin = async (input = {}, options = {}) => {
@@ -157,6 +171,11 @@ export const PirtenPlugin = async (input = {}, options = {}) => {
 
   function option(key) {
     return options[key] ?? input.magpie?.options?.(PROVIDER)?.[key] ?? input.magpie?.option?.(PROVIDER, key)
+  }
+
+  async function logRedaction(summary) {
+    if (option("redaction_stats") === false) return
+    await input.client?.app?.log?.({ body: { service: PROVIDER, level: "info", message: "请求脱敏 · " + summary } })
   }
 
   // Magpie can refresh the catalog and account statistics in different hosts.
@@ -284,43 +303,69 @@ export const PirtenPlugin = async (input = {}, options = {}) => {
         signal?.throwIfAborted()
         const post = method.toUpperCase() === "POST"
         if (post && /\/responses\/compact\/?$/.test(url.pathname)) return unsupportedCompaction()
-        if (post && savedRoutes(auth).length) {
-          let source = init.body ?? request?.clone().body
-          if (source instanceof ReadableStream) {
-            const stream = signal ? source.pipeThrough(new TransformStream(), { signal }) : source
-            source = new Uint8Array(await new Response(stream).arrayBuffer())
-            init = { ...init, body: source }
-          }
-          if (source instanceof Blob) source = await source.text()
-          if (source instanceof ArrayBuffer || ArrayBuffer.isView(source)) source = new TextDecoder().decode(source)
-          const data = typeof source === "string" ? parseJson(source) : undefined
-          const pathModel = url.pathname.match(/\/models\/(.+):(?:streamGenerateContent|generateContent|countTokens)$/)?.[1]
-          const model = data?.model ?? (pathModel ? decodeURIComponent(pathModel) : undefined)
-          const route = selectedRoute(auth, model, url.pathname, discovered.get(routingStamp(savedRoutes(auth))) ?? savedRoutes(auth))
-          checkClient(route.route, headers)
-          key = route.route.key
-          if (model !== route.model.id) {
-            if (pathModel) url.pathname = url.pathname.replace(pathModel, encodeURIComponent(route.model.id))
-            if (data?.model) init = { ...init, body: JSON.stringify({ ...data, model: route.model.id }) }
-          }
+        const responses = post && /\/responses\/?$/.test(url.pathname)
+        const messages = /\/messages\/?$/.test(url.pathname)
+        const pathModel = url.pathname.match(/\/models\/(.+):(?:streamGenerateContent|generateContent|countTokens)$/)?.[1]
+        const modelRequest = responses || messages || pathModel || /\/chat\/completions\/?$/.test(url.pathname)
+        // Fetch normally takes the media type from a Blob. Keep it when the
+        // redacted copy becomes a string, including vendor-specific JSON.
+        if (post && modelRequest && !headers.has("content-type") && init.body instanceof Blob && init.body.type) {
+          headers.set("content-type", init.body.type)
         }
-        url.searchParams.delete("key")
-        headers.set("authorization", "Bearer " + key)
-        if (/\/messages\/?$/.test(url.pathname)) {
-          headers.set("x-api-key", key)
-          if (!headers.has("anthropic-version")) headers.set("anthropic-version", "2023-06-01")
-        } else if (/\/models\/.+:(?:streamGenerateContent|generateContent|countTokens)$/.test(url.pathname)) {
-          headers.set("x-goog-api-key", key)
-        }
-        if (post && /\/responses\/?$/.test(url.pathname)) {
+        if (responses) {
+          if (isCompaction(headers.get("x-codex-turn-metadata")) ||
+              ["compact", "compaction"].includes(headers.get("x-openai-subagent"))) return unsupportedCompaction()
           if (!headers.has("content-type") && (init.body != null || request?.body) &&
               !(init.body instanceof FormData) && !(init.body instanceof URLSearchParams)) {
             headers.set("content-type", "application/json")
           }
-          const prepared = await prepareResponses(request, init, headers, signal, handoffEnabled(), auth)
-          signal?.throwIfAborted()
+        }
+        const routes = post ? savedRoutes(auth) : []
+        const json = post && jsonBody(headers)
+        const redact = json && modelRequest && option("redact_sensitive") !== false
+        if (routes.length || (json && responses) || redact) {
+          const prepared = await readModelBody(request, init, signal, redact)
           if (prepared instanceof Response) return prepared
-          init = prepared
+          init = prepared.init
+          const data = prepared.data
+          let changed = false
+          if (routes.length) {
+            const model = data?.model ?? (pathModel ? decodeURIComponent(pathModel) : undefined)
+            const route = selectedRoute(auth, model, url.pathname, discovered.get(routingStamp(routes)) ?? routes)
+            checkClient(route.route, headers)
+            key = route.route.key
+            if (model !== route.model.id) {
+              if (pathModel) url.pathname = url.pathname.replace(pathModel, encodeURIComponent(route.model.id))
+              if (data?.model) {
+                data.model = route.model.id
+                changed = true
+              }
+            }
+          }
+          if (responses && json && data) {
+            const result = prepareResponses(data, handoffEnabled(), auth)
+            if (result instanceof Response) return result
+            changed ||= result
+          }
+          if (redact && data) {
+            const summary = redactRequest(data, option)
+            if (summary) {
+              changed = true
+              logRedaction(summary).catch(() => {})
+            }
+          }
+          if (changed) {
+            if (!headers.has("content-type")) headers.set("content-type", "application/json")
+            init = { ...init, body: JSON.stringify(data) }
+          }
+        }
+        url.searchParams.delete("key")
+        headers.set("authorization", "Bearer " + key)
+        if (messages) {
+          headers.set("x-api-key", key)
+          if (!headers.has("anthropic-version")) headers.set("anthropic-version", "2023-06-01")
+        } else if (pathModel) {
+          headers.set("x-goog-api-key", key)
         }
         const changedUrl = request && request.url !== url.href
         const outgoing = changedUrl ? new Request(url, request.clone()) : request ?? url
@@ -371,6 +416,7 @@ export const PirtenPlugin = async (input = {}, options = {}) => {
           key: "auto_continue", label: "换窗后自动继续", default: false, placement: "top",
           description: "自动交接开启时生效。关闭后等待你在原聊天输入下一条消息。自动继续可能产生单独判卷的短会话。",
         },
+        ...redactionOptions,
       ],
       loader,
       methods: [{

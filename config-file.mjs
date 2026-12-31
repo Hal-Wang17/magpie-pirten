@@ -3,8 +3,17 @@ import { randomUUID } from "node:crypto"
 import { constants, copyFile, link, lstat, open, readFile, rename, rm } from "node:fs/promises"
 import { setTimeout as delay } from "node:timers/promises"
 
-// Only edit a standalone UTF-8 JSON object. Preserve numbers that cannot
-// round-trip through a JavaScript number, including other vendors' metadata.
+// Config files and model requests can both contain 64-bit IDs. Keep the
+// original JSON literal when a JavaScript number would lose information.
+export function parseExactJson(source) {
+  return JSON.parse(source, (_, value, context) => {
+    if (typeof value !== "number" || Number.isSafeInteger(value) && !Object.is(value, -0)) return value
+    if (!context?.source || !JSON.rawJSON) throw new Error("Cannot preserve number")
+    return JSON.rawJSON(context.source)
+  })
+}
+
+// Only edit a standalone UTF-8 JSON object.
 export async function readConfigObject(file) {
   const info = await lstat(file).catch(error => {
     if (error.code !== "ENOENT") throw error
@@ -22,11 +31,7 @@ export async function readConfigObject(file) {
   }
   if (!isUtf8(bytes)) throw new Error("Invalid encoding")
   const source = bytes.toString("utf8")
-  const config = JSON.parse(source.replace(/^\uFEFF/, ""), (_, value, context) => {
-    if (typeof value !== "number" || Number.isSafeInteger(value)) return value
-    if (!context?.source || !JSON.rawJSON) throw new Error("Cannot preserve number")
-    return JSON.rawJSON(context.source)
-  })
+  const config = parseExactJson(source.replace(/^\uFEFF/, ""))
   if (!config || typeof config !== "object" || Array.isArray(config)) throw new Error("Invalid JSON object")
   return { file, info, config, source }
 }
