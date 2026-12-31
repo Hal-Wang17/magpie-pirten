@@ -15,6 +15,7 @@ const SDK = "@ai-sdk/openai"
 const WEBSITE = "https://free.pirten.com/"
 const KEYS_URL = WEBSITE + "contribute"
 const API = WEBSITE + "v1"
+const DAILY_QUOTA_EXHAUSTED = /(?:今日|今天|每日|当日)的?(?:免费)?额度(?:已经?)?(?:用完|用尽|耗尽)/
 
 function keyOf(auth) {
   const key = auth?.key ?? auth?.access
@@ -27,6 +28,56 @@ function parseJson(text) {
   } catch {
     return undefined
   }
+}
+
+async function readQuotaError(response) {
+  // Limit the copy even when the upstream omits Content-Length or compresses the body.
+  const limit = 64 * 1024
+  if (Number(response.headers.get("content-length")) > limit) return
+  const reader = response.clone().body.getReader()
+  const chunks = []
+  let size = 0
+  while (true) {
+    const { value, done } = await reader.read()
+    if (done) return new Blob(chunks).text()
+    size += value.byteLength
+    if (size > limit) {
+      // Cancellation of a tee can wait for the original body to be consumed.
+      reader.cancel().catch(() => {})
+      return
+    }
+    chunks.push(value)
+  }
+}
+
+async function withQuotaReset(response) {
+  if (response?.status !== 429 || !response.body) return response
+  const { headers, status, statusText } = response
+  if (/^text\/event-stream/i.test(headers.get("content-type"))) return response
+  for (const [name, value] of headers) {
+    const rateLimitReset = name.includes("ratelimit") && name.includes("reset")
+    if (value && (name === "retry-after" || name === "retry-after-ms" || rateLimitReset)) return response
+  }
+
+  const received = Date.now()
+  const text = await readQuotaError(response).catch(() => undefined)
+  if (!text) return response
+  const data = parseJson(text) ?? { error: { message: text } }
+  const detail = data.error ?? data
+  if (typeof detail.message !== "string" || !DAILY_QUOTA_EXHAUSTED.test(detail.message)) return response
+  if ([detail, data].some(item => item.resets_at || item.resets_in_seconds)) return response
+
+  const dayMs = 86_400_000
+  const offsetMs = 8 * 3_600_000 // Beijing is UTC+8 year-round.
+  const midnight = (Math.floor((received + offsetMs) / dayMs) + 1) * dayMs - offsetMs
+  // Magpie caps Retry-After at one hour, but honors a quota's absolute resets_at.
+  detail.resets_at = midnight / 1000
+  const updated = new Headers(headers)
+  updated.set("retry-after", new Date(midnight).toUTCString())
+  updated.set("content-type", "application/json; charset=utf-8")
+  updated.delete("content-length")
+  updated.delete("content-encoding")
+  return Response.json(data, { status, statusText, headers: updated })
 }
 
 function isCompaction(metadata) {
@@ -275,7 +326,7 @@ export const PirtenPlugin = async (input = {}, options = {}) => {
         const outgoing = changedUrl ? new Request(url, request.clone()) : request ?? url
         const send = () => fetchImpl(outgoing, { ...init, method, signal, headers, redirect: "manual" })
         if (!post) return send()
-        return queues.queueFor(auth).send(signal, send, async () => {
+        return queues.queueFor(auth).send(signal, async () => withQuotaReset(await send()), async () => {
           const current = await getAuth()
           if (keyOf(current) !== keyOf(auth) || current.metadata?.pirtenOwner !== auth.metadata?.pirtenOwner ||
               (savedRoutes(auth).length && !savedRoutes(current).some(route => route.key === key))) {

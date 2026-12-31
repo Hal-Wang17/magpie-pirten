@@ -256,6 +256,62 @@ test("流式请求收到 Pirten 的压缩拒绝时，保留 HTTP 400、响应头
   assert.deepEqual(calls.map(call => call.raw), [streamed, body])
 })
 
+const dailyQuota = "Pirten开发者计划: 你今日的免费额度已用完，北京时间零点恢复"
+
+test("每日额度用尽的 429 默认休息到下一个北京时间零点，保留错误信息且只请求一次", async t => {
+  let now
+  t.mock.method(Date, "now", () => now)
+  const refusal = { error: { code: null, message: dailyQuota, type: "rate_limit_error" }, id: "test" }
+  for (const [received, reset, data] of [
+    ["2026-12-30T15:35:56+08:00", "2026-12-31T00:00:00+08:00", refusal],
+    ["2026-12-30T23:30:24+08:00", "2026-12-31T00:00:00+08:00", refusal],
+    ["2026-12-31T00:00:00+08:00", "2027-01-01T00:00:00+08:00", { message: "今日免费额度已耗尽" }],
+    ["2026-12-31T23:59:59.999+08:00", "2027-01-01T00:00:00+08:00", dailyQuota],
+  ]) {
+    now = Date.parse(received)
+    const plain = typeof data === "string"
+    const raw = plain ? data : JSON.stringify(data) + "\n"
+    const headers = {
+      "content-type": plain ? "text/plain" : "application/json", "x-request-id": "example",
+      "content-length": String(Buffer.byteLength(raw)), "content-encoding": "gzip",
+    }
+    const { calls, send } = await fixture(() => new Response(raw, { status: 429, statusText: "Too Many Requests", headers }))
+    const result = await send()
+    assert.equal(result.status, 429)
+    assert.equal(result.statusText, "Too Many Requests")
+    assert.equal(result.headers.get("x-request-id"), "example")
+    assert.equal(result.headers.has("content-encoding"), false)
+    assert.equal(result.headers.has("content-length"), false)
+    assert.match(result.headers.get("content-type"), /^application\/json/)
+    assert.equal(result.headers.get("retry-after"), new Date(reset).toUTCString())
+    const expected = plain ? { error: { message: data } } : structuredClone(data)
+    const detail = expected.error ?? expected
+    detail.resets_at = Date.parse(reset) / 1000
+    assert.deepEqual(await result.json(), expected)
+    assert.equal(calls.length, 1)
+  }
+})
+
+test("每日额度用尽时优先使用上游的恢复时间，普通限流和其他错误透传", async () => {
+  for (const upstream of [
+    new Response(dailyQuota, { status: 429, headers: { "retry-after": "300" } }),
+    new Response(dailyQuota, { status: 429, headers: { "retry-after-ms": "1500" } }),
+    new Response(dailyQuota, { status: 429, headers: { "x-ratelimit-reset-requests": "300s" } }),
+    Response.json({ error: { message: dailyQuota, resets_at: 1_900_000_000 } }, { status: 429 }),
+    Response.json({ error: { message: dailyQuota }, resets_in_seconds: 600 }, { status: 429 }),
+    Response.json({ error: { message: "请求过于频繁，请稍后再试" } }, { status: 429 }),
+    Response.json({ error: { message: "本月免费额度已用完" } }, { status: 429 }),
+    new Response("当前并发已达上限", { status: 429 }),
+    new Response(dailyQuota, { status: 403 }),
+    new Response(dailyQuota, { status: 429, headers: { "content-type": "text/event-stream" } }),
+  ]) {
+    const { send } = await fixture(() => upstream)
+    assert.equal(await send(), upstream)
+    assert.equal(upstream.bodyUsed, false)
+    await upstream.body.cancel()
+  }
+})
+
 test("累计调用、普通限流与客户端错误直接透传，后续请求保持原文", async () => {
   for (const fields of [
     { max_turns: 10, message: "单会话累计上限 100 次调用，请新开会话继续。" },
