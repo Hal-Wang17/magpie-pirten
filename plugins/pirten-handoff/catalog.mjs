@@ -6,7 +6,7 @@ import { isPirtenModel } from "./usage.mjs"
 
 // Both files belong to Magpie. Never create a missing catalog or follow a path
 // supplied by a project, and never set a feature flag in a shared config.toml.
-const catalogs = ["magpie-models.json", "magpie-desktop-models.json"]
+export const catalogNames = ["magpie-models.json", "magpie-desktop-models.json"]
 
 // ModelTokenBudgetConfig requires the reminder and fallback fields as well as
 // enabled. Codex reads these defaults at session startup. The hooks own timing.
@@ -67,7 +67,7 @@ function planModel(model, operation, plan) {
 
 export async function catalogPlan(home, operation = "check") {
   const plan = { total: 0, enabled: 0, owned: 0, missing: 0, changes: [] }
-  for (const name of catalogs) {
+  for (const name of catalogNames) {
     try {
       const current = await readConfigObject(join(home, name))
       if (!current.info) continue
@@ -92,10 +92,10 @@ export async function catalogPlan(home, operation = "check") {
   return plan
 }
 
-export function catalogReport(plan, tokenBudget) {
+export function catalogReport(plan, tokenBudget, enabled) {
   if (!plan.total) return "未找到 Pirten 模型条目，请在 Magpie 接入 Codex、刷新 Pirten 模型目录后再检查 token_budget。"
   let text = "Pirten 模型目录换窗已开启 " + plan.enabled + "/" + plan.total + " 项。"
-  if (plan.missing) text += "请刷新卡片并点击「修复 Codex 交接」。"
+  if (plan.missing && enabled) text += "缺失的换窗设置会自动补齐。刷新用量后若仍有「修复 Codex 交接」，请点击修复。"
   if (plan.enabled + plan.missing < plan.total) text += "部分条目保留了已有的停用或自定义设置。"
   if (tokenBudget === true) text += "Codex 默认配置已开启 token_budget，其他供应商也可能启用换窗。"
   return text

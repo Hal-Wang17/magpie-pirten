@@ -167,11 +167,11 @@ magpie provider refresh pirten
 请使用支持账号卡片操作的 Magpie、Node.js 22 或更高版本，以及支持 `PostModelRequest` 和 `/hooks` 的 Codex CLI。确保 Magpie 能在 PATH 中找到 `node` 和 `codex`，Codex 桌面端也能找到 `node`。使用自定义 `CODEX_HOME` 时，三个应用应指向同一目录。
 
 1. 在 Magpie 更新 **Pirten开发者计划**，登录并刷新模型目录，确认 Codex 已接入 Magpie。已使用旧版独立 Codex 交接插件的用户，请先按下方说明迁移。
-2. 打开 **用量 → 概览**，展开任一 Pirten 账号卡片，点击 **安装 Codex 交接** 并确认。已安装过钩子的用户点击 **修复 Codex 交接**。所有本机 Pirten 账号共用 `$CODEX_HOME/hooks.json` 中的五项钩子和按模型配置的换窗功能。
+2. 打开 **用量 → 概览**，展开任一 Pirten 账号卡片，点击 **安装 Codex 交接** 并确认。已安装过钩子的用户可直接检查交接状态。所有本机 Pirten 账号共用 `$CODEX_HOME/hooks.json` 中的五项钩子和按模型配置的换窗功能。
 3. 在终端启动 `codex`，输入 `/hooks`，审核并信任指向 `plugins/pirten-handoff/hook.mjs` 的五项命令。重启 Codex 桌面端。
 4. 点击 **检查 Codex 交接**，确认五项均已信任、**Codex 自动交接** 已开启，并核对模型目录中的换窗启用数量。用 Pirten 模型新建聊天。希望换窗后立即继续时，在插件选项中开启 **换窗后自动继续**。
 
-**已信任 0/5** 表示 Codex 已识别注册，仍需在 `/hooks` 中完成审核。按钮显示 **修复 Codex 交接** 时，点击可补齐缺失的钩子、消除重复注册或更新脚本路径。修复后再检查一次信任状态。卡片仍显示旧按钮时，刷新用量即可。[Codex 钩子与信任说明](https://developers.openai.com/codex/hooks/)
+**已信任 0/5** 表示 Codex 已识别注册，仍需在 `/hooks` 中完成审核。钩子缺失、重复、路径变更或换窗设置自动补齐失败时，卡片会提供 **修复 Codex 交接**。修复后再检查一次信任状态。卡片仍显示旧按钮时，刷新用量即可。[Codex 钩子与信任说明](https://developers.openai.com/codex/hooks/)
 
 卸载供应商插件前，在任一 Pirten 账号卡片上点击 **移除 Codex 交接**，再重启 Codex。移除操作清理插件注册的钩子和仍为插件原值的换窗配置，保留其他钩子、用户修改过的预算、项目的 `HANDOFF.md` 和历史计数。
 
@@ -188,7 +188,9 @@ codex plugin marketplace remove pirten-tools
 
 ### 按模型启用原聊天换窗
 
-安装和修复会检查 Codex 用户目录下已有的 `magpie-models.json` 和 `magpie-desktop-models.json`，只给缺少 `model_messages.token_budget` 的 Pirten 模型补充默认值。可以在任意项目使用，插件保留已有的模型设置。若 Magpie 重建模型目录或新增模型，刷新账号卡片后点 **修复 Codex 交接**，再重启 Codex。
+安装和修复会检查 Codex 用户目录下已有的 `magpie-models.json` 和 `magpie-desktop-models.json`，只给缺少 `model_messages.token_budget` 的 Pirten 模型补充默认值。插件保留其他模型及已有的自定义或停用设置。
+
+五项钩子完整且 **Codex 自动交接** 开启时，运行中的 Magpie 插件会在模型目录重建或新增模型后自动补齐，刷新账号卡片也会立即检查。关闭自动交接或移除钩子后停止补齐。**换窗后自动继续** 只决定换窗后是否继续工作。若 Codex 在补齐前已加载缺少换窗设置的目录，请重启 Codex 后新建聊天。
 
 Codex 在启动聊天时决定是否提供 `new_context`。同一聊天中途更换供应商时，工具仍沿用启动时的设置。跨供应商使用时，请用目标模型新建聊天。钩子会按每次事件的当前模型决定是否处理交接。
 
@@ -202,7 +204,7 @@ Codex 用户或项目配置中的显式 `features.token_budget` 优先于模型�
 
 | 开关 | 默认 | 作用 |
 | --- | --- | --- |
-| Codex 自动交接 | 开 | 启用 80 次成功生成或 200K 输入触发的交接、续接与最终验收。关闭后停止自动交接，重新开启后从新收到的事件计数 |
+| Codex 自动交接 | 开 | 自动补齐 Pirten 模型缺失的换窗设置，启用 80 次成功生成或 200K 输入触发的交接、续接与最终验收。关闭后停止补齐和自动交接，重新开启后从新收到的事件计数 |
 | 换窗后自动继续 | 关 | 开启后，原聊天换窗并校验交接文件成功时立即续接。关闭时等待你在原聊天发送下一条任务要求或验收反馈 |
 
 自动继续要求交接开始和换窗完成时都已开启。全自动续接可能产生单独判卷的短会话。首次配置直接使用 Magpie 开关即可。旧项目仍可沿用 `.codex/pirten-handoff.json` 的 `auto_continue`，Magpie 已保存的同名开关优先，包括手动关闭。
@@ -242,7 +244,7 @@ Pirten 建议每段至少有 2 轮真实用户交流和 15 轮助手操作，包
 准备 Node.js 22 或更高版本和可从终端调用的 `codex`。在目标项目的根目录运行下列命令，将引号中的任务替换成自己的编程任务。
 
 ```sh
-npx --yes --package="https://github.com/Hal-Wang17/magpie-pirten/archive/refs/tags/v0.19.1.tar.gz" pirten-codex "修复当前项目中失败的测试，运行测试并汇报结果"
+npx --yes --package="https://github.com/Hal-Wang17/magpie-pirten/archive/refs/tags/v0.19.2.tar.gz" pirten-codex "修复当前项目中失败的测试，运行测试并汇报结果"
 ```
 
 `npx` 从 GitHub 版本标签的源码包 获取指定版本的启动器。升级时请同时更新 Magpie 中的 Pirten 插件和上述命令的版本。启动器管理从这条命令开始的任务。

@@ -1,8 +1,9 @@
 import assert from "node:assert/strict"
-import { link, mkdir, mkdtemp, readFile, readdir, rm, writeFile } from "node:fs/promises"
+import { link, mkdir, mkdtemp, readFile, readdir, rename, rm, stat, writeFile } from "node:fs/promises"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
 import test from "node:test"
+import { setTimeout as delay } from "node:timers/promises"
 import { handoffManager } from "../plugins/pirten-handoff/registration.mjs"
 
 async function fixture(t) {
@@ -38,7 +39,7 @@ async function fixture(t) {
 
 const ids = async manager => (await manager.actions()).map(item => item.id)
 
-test("两个目录只处理 Pirten 条目，检查只读，修复重建的目录，移除后还原原始结构", async t => {
+test("检查只读，刷新卡片自动补齐两个目录的 Pirten 条目，移除后还原原始结构", async t => {
   const manager = await fixture(t)
   const { action, home, file, status } = manager
   status.tokenBudget = false
@@ -79,19 +80,123 @@ test("两个目录只处理 Pirten 条目，检查只读，修复重建的目录
   }
   const hooks = await readFile(file, "utf8")
   await writeFile(main, source)
-  assert.match((await action("handoff-check")).message, /3\/6.*修复 Codex 交接/)
-  const repair = (await manager.actions()).find(item => item.label === "修复 Codex 交接")
-  assert.ok(repair.confirm)
+  assert.match((await action("handoff-check")).message, /3\/6.*自动补齐/)
   assert.equal(await readFile(main, "utf8"), source)
-  await action(repair.id)
-  assert.deepEqual(await read(main), installed)
-  assert.equal(await readFile(file, "utf8"), hooks)
+  await writeFile(desktop, JSON.stringify(other))
   assert.deepEqual(await ids(manager), ["handoff-check", "handoff-remove"])
+  assert.deepEqual(await read(main), installed)
+  assert.deepEqual(await read(desktop), desk)
+  assert.equal(await readFile(file, "utf8"), hooks)
+  const before = await stat(main)
+  assert.deepEqual(await ids(manager), ["handoff-check", "handoff-remove"])
+  assert.equal((await stat(main)).mtimeMs, before.mtimeMs)
   await action("handoff-remove")
   assert.deepEqual(await read(main), original)
   assert.deepEqual(await read(desktop), other)
   assert.equal(await readFile(main, "utf8"), source)
   assert.deepEqual((await readdir(home)).sort(), ["hooks.json", "magpie-desktop-models.json", "magpie-models.json"])
+})
+
+test("未安装、注册不完整、关闭开关和移除后均不自动补齐，恢复开关后多张卡片可同时刷新", async t => {
+  const manager = await fixture(t)
+  const { action, create, home, read, write } = manager
+  const path = join(home, "magpie-models.json")
+  const original = JSON.stringify({ models: [{ slug: "pirten/a" }] })
+  await writeFile(path, original)
+  assert.deepEqual(await ids(manager), ["handoff-check", "handoff-install"])
+  assert.equal(await readFile(path, "utf8"), original)
+  await action("handoff-install")
+  const config = await read()
+  await writeFile(path, original)
+  await write({ hooks: { Stop: config.hooks.Stop } })
+  assert.equal((await manager.actions())[0].label, "修复 Codex 交接")
+  assert.equal(await readFile(path, "utf8"), original)
+  await write(config)
+  const disabled = create(() => false)
+  assert.deepEqual(await ids(disabled), ["handoff-check", "handoff-remove"])
+  assert.doesNotMatch((await disabled.action("handoff-check")).message, /修复 Codex 交接/)
+  assert.equal(await readFile(path, "utf8"), original)
+  const cards = await Promise.all([manager, create(), create()].map(ids))
+  for (const card of cards) assert.deepEqual(card, ["handoff-check", "handoff-remove"])
+  assert.match((await action("handoff-check")).message, /1\/1/)
+  await action("handoff-remove")
+  assert.deepEqual(await ids(manager), ["handoff-check", "handoff-install"])
+  assert.equal(await readFile(path, "utf8"), original)
+})
+
+test("目录不可安全修改时保留手动修复，修正文件后自动恢复", async t => {
+  const manager = await fixture(t)
+  await manager.action("handoff-install")
+  const main = join(manager.home, "magpie-models.json")
+  const extra = join(manager.home, "magpie-desktop-models.json")
+  const original = JSON.stringify({ models: [{ slug: "pirten/a" }] })
+  await writeFile(main, original)
+  await writeFile(extra, "{")
+  const repair = (await manager.actions()).find(item => item.label === "修复 Codex 交接")
+  assert.ok(repair.confirm)
+  assert.equal(await readFile(main, "utf8"), original)
+  assert.equal(await readFile(extra, "utf8"), "{")
+  await rm(extra)
+  assert.deepEqual(await ids(manager), ["handoff-check", "handoff-remove"])
+  assert.match((await manager.action("handoff-check")).message, /1\/1/)
+})
+
+test("等待交接锁期间关闭自动交接或移除钩子，待执行的补齐不会把它们装回来", async t => {
+  const { action, home, create, write } = await fixture(t)
+  await action("handoff-install")
+  const main = join(home, "magpie-models.json")
+  const lock = join(home, ".magpie-pirten-hooks.lock")
+  const source = JSON.stringify({ models: [{ slug: "pirten/a" }] })
+  await writeFile(main, source)
+  let enabled = true
+  for (const cancel of [() => { enabled = false }, () => write({ hooks: {} })]) {
+    enabled = true
+    await writeFile(lock, JSON.stringify({ pid: process.pid, nonce: "busy" }))
+    const started = Promise.withResolvers()
+    const card = create(() => {
+      started.resolve()
+      return enabled
+    })
+    const pending = card.actions()
+    await started.promise
+    await cancel()
+    await rm(lock)
+    await pending
+    assert.equal(await readFile(main, "utf8"), source)
+  }
+  assert.deepEqual(await ids(create()), ["handoff-check", "handoff-install"])
+})
+
+test("后台在未打开卡片时补齐新建和原子替换的目录，并读取实时开关", async t => {
+  const { action, home, create } = await fixture(t)
+  const main = join(home, "magpie-models.json")
+  const staging = join(home, "next.json")
+  const reset = async slug => {
+    await writeFile(staging, JSON.stringify({ models: [{ slug, model_messages: { persistent_turn_budget: { keep: true } } }] }))
+    await rename(staging, main)
+  }
+  const current = async () => JSON.parse(await readFile(main, "utf8")).models[0].model_messages
+  async function waitForBudget() {
+    const until = Date.now() + 8000
+    while (!(await current()).token_budget && Date.now() < until) await delay(100)
+    const messages = await current()
+    assert.equal(messages.token_budget?.enabled, true)
+    assert.deepEqual(messages.persistent_turn_budget, { keep: true })
+  }
+  await action("handoff-install")
+  let enabled = false
+  const timer = create(() => enabled).watchCatalogs()
+  t.after(() => clearInterval(timer))
+  await reset("pirten/a")
+  await delay(2300)
+  assert.equal((await current()).token_budget, undefined)
+  enabled = true
+  await waitForBudget()
+  await reset("pirten/b")
+  await waitForBudget()
+  await action("handoff-remove")
+  await delay(2300)
+  assert.equal((await current()).token_budget, undefined)
 })
 
 test("升级既有钩子时保留其他设置，移除时保留安装后用户手动修改的预算", async t => {

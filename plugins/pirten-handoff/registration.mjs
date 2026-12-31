@@ -1,5 +1,5 @@
 import { execFile } from "node:child_process"
-import { access, mkdir } from "node:fs/promises"
+import { access, lstat, mkdir } from "node:fs/promises"
 import { homedir } from "node:os"
 import { isAbsolute, join, relative } from "node:path"
 import { fileURLToPath } from "node:url"
@@ -8,7 +8,7 @@ import { withAccountLock } from "../../account-lock.mjs"
 import { AppServer } from "../../app-server.mjs"
 import { readConfigObject, saveConfig } from "../../config-file.mjs"
 import { WebError } from "../../routes.mjs"
-import { catalogPlan, catalogReport } from "./catalog.mjs"
+import { catalogNames, catalogPlan, catalogReport } from "./catalog.mjs"
 
 const run = promisify(execFile)
 const events = {
@@ -116,7 +116,7 @@ function report(result, command, enabled, catalogs) {
   const trusted = registered.filter(hook => hook.trustStatus === "trusted").length
   const trust = trusted === 5 ? "5 项交接钩子均已信任。" : "已信任 " + trusted + "/5 项，交接尚未就绪。" + review
   const option = enabled ? "Magpie 自动交接已开启。" : "请在 Pirten 插件选项中开启自动交接。"
-  return trust + option + catalogReport(catalogs, tokenBudget)
+  return trust + option + catalogReport(catalogs, tokenBudget, enabled)
 }
 
 const check = { id: "handoff-check", label: "检查 Codex 交接" }
@@ -172,29 +172,82 @@ export function handoffManager(directory, enabled, {
     return status
   }
 
+  async function registration() {
+    const { config } = await readConfig(file)
+    return plan(config, command(), false)
+  }
+
+  // The host can replace either catalog after a card has already refreshed.
+  // Poll metadata only, including the file ID for same-size atomic replacements.
+  // Read live options so switching handoff back on also triggers a scan.
+  function watchCatalogs() {
+    if (!isAbsolute(home)) return
+    const files = [file, ...catalogNames.map(name => join(home, name))]
+    let previous
+    let retryAt = Infinity
+    let busy = false
+    async function scan() {
+      if (busy) return
+      busy = true
+      try {
+        if (!enabled()) {
+          previous = undefined
+          return
+        }
+        const stamp = await Promise.all(files.map(async path => {
+          const info = await lstat(path).catch(error => {
+            if (error.code !== "ENOENT") throw error
+          })
+          return info && [info.ino, info.mtimeMs, info.size]
+        }))
+        if (isDeepStrictEqual(previous, stamp) && Date.now() < retryAt) return
+        previous = stamp
+        if ((await registration()).complete) await refill()
+        retryAt = Infinity
+      } catch {
+        // A changed file is retried immediately. Back off for persistent errors.
+        retryAt = Date.now() + 30_000
+      } finally {
+        busy = false
+      }
+    }
+    return setInterval(scan, 2000).unref()
+  }
+
+  async function refill() {
+    if (!enabled() || !(await catalogPlan(home)).missing) return
+    await change("refill")
+  }
+
   async function actions() {
     try {
       if (!isAbsolute(home)) return [check]
-      const { config } = await readConfig(file)
-      const { count, complete } = plan(config, command(), false)
-      const catalogs = await catalogPlan(home)
-      if (!count) return catalogs.owned ? [check, install, remove] : [check, install]
+      const { count, complete } = await registration()
+      if (!count) return (await catalogPlan(home)).owned ? [check, install, remove] : [check, install]
       if (!complete) return [repair, remove]
-      if (catalogs.missing) return [check, repair, remove]
-      return [check, remove]
     } catch {
       return [check]
     }
+    try {
+      await refill()
+      return [check, remove]
+    } catch {
+      return [check, repair, remove]
+    }
   }
 
-  async function change(installing, signal) {
-    if (installing) await mkdir(home, { recursive: true, mode: 0o700 })
+  async function change(operation, signal) {
+    if (operation === "install") await mkdir(home, { recursive: true, mode: 0o700 })
     const lock = join(home, ".magpie-pirten-hooks.lock")
     const timeout = AbortSignal.timeout(5000)
     const stop = signal ? AbortSignal.any([signal, timeout]) : timeout
     return withAccountLock(lock, stop, async () => {
       const { info, source, config } = await readConfig(file)
+      const installing = operation !== "remove"
       const { count, complete, next } = plan(config, command(), installing)
+      // A removal or option change can win the lock while a scan is pending.
+      // Never register hooks, create catalogs or repair paths in the background.
+      if (operation === "refill" && (!complete || !enabled())) return
       const catalogs = await catalogPlan(home, installing ? "install" : "remove")
       const hooksChanged = installing ? !complete : count > 0
       const changes = [...catalogs.changes]
@@ -204,6 +257,7 @@ export function handoffManager(directory, enabled, {
         const output = JSON.stringify(next, null, 2).replaceAll("\n", newline) + newline
         changes.push({ file, info, source, output })
       }
+      if (operation === "refill" && !enabled()) return
       await applyChanges(changes, stop)
       return { hooksChanged, catalogChanged: catalogs.changes.length > 0 }
     })
@@ -215,12 +269,11 @@ export function handoffManager(directory, enabled, {
       signal?.throwIfAborted()
       if (!isAbsolute(home)) throw new WebError("CODEX_HOME 需要是绝对路径。")
       if (id === remove.id) {
-        const { hooksChanged, catalogChanged } = await change(false, signal)
+        const { hooksChanged, catalogChanged } = await change("remove", signal)
         return { message: hooksChanged || catalogChanged ? "已移除 Pirten 交接钩子和插件管理的换窗设置，请重启 Codex。" : "交接钩子已移除。" }
       }
       await checkNode(directory)
-      const { config } = await readConfig(file)
-      const state = plan(config, command(), false)
+      const state = await registration()
       const status = await inspectCodex(signal)
       if (id === check.id) {
         if (!state.complete) {
@@ -229,7 +282,7 @@ export function handoffManager(directory, enabled, {
         return { message: report(status, command(), enabled(), await catalogPlan(home)) }
       }
 
-      const { hooksChanged, catalogChanged } = await change(true, signal)
+      const { hooksChanged, catalogChanged } = await change("install", signal)
       let prefix = hooksChanged ? "已注册五项交接钩子。" : ""
       if (catalogChanged) prefix += "已更新 Pirten 换窗设置，请重启 Codex 后新建聊天。"
       try {
@@ -245,5 +298,5 @@ export function handoffManager(directory, enabled, {
       throw new WebError(invalid)
     }
   }
-  return { actions, action }
+  return { actions, action, watchCatalogs }
 }

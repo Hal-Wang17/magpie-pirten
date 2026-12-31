@@ -1,6 +1,6 @@
 {
   "name": "magpie-pirten",
-  "version": "0.19.1",
+  "version": "0.19.2",
   "description": "Pirten 开发者计划的 Magpie 供应商插件，支持单账号多线路、原生协议、质量用量与 Codex 自动会话交接。",
   "repository": {
     "type": "git",

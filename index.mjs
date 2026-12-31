@@ -269,6 +269,7 @@ export const PirtenPlugin = async (input = {}, options = {}) => {
   const handoff = input.project?.id === "magpie" && input.magpie?.cardActions && input.directory
     ? handoffManager(input.directory, handoffEnabled)
     : undefined
+  handoff?.watchCatalogs()
 
   async function usage(getAuth, provider, context) {
     const card = await web.usage(getAuth, provider, context)
@@ -410,7 +411,7 @@ export const PirtenPlugin = async (input = {}, options = {}) => {
         },
         {
           key: "auto_handoff", label: "Codex 自动交接", default: true, placement: "top",
-          description: "在「用量 → 概览」展开 Pirten 账号，安装或修复 Codex 交接，在 /hooks 信任后重启 Codex。仅 Pirten 主线程触发，满 80 次成功生成或最近输入 200K tokens 时交接。",
+          description: "在「用量 → 概览」安装交接，在 /hooks 信任后重启 Codex。开启后会自动补齐 Pirten 模型缺失的换窗设置。仅主线程满 80 次成功生成或最近输入 200K tokens 时交接。",
         },
         {
           key: "auto_continue", label: "换窗后自动继续", default: false, placement: "top",
