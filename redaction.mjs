@@ -159,6 +159,12 @@ function redactText(text, hit) {
     .replace(magpieMark, () => omit("Magpie 标记"))
 }
 
+export function redactErrorText(text, routeKey) {
+  // Custom gateways can echo a key with no recognizable prefix or field name.
+  const safe = routeKey ? text.replaceAll(routeKey, removed) : text
+  return redactText(safe, () => {})
+}
+
 // Only visit model-visible content. IDs, signatures, encrypted reasoning,
 // schemas, media and route metadata belong to the surrounding protocol.
 function visitContent(data, edit) {

@@ -1,14 +1,22 @@
 import { join } from "node:path"
 import { readConfigObject } from "./config-file.mjs"
+import { redactErrorText } from "./redaction.mjs"
 
 const DAY = 86_400_000
 const BEIJING = 8 * 3_600_000
 const daily = /(?:今日|今天|每日|当日)的?(?:免费)?(?:额度|配额)(?:已经?)?(?:用完|用尽|耗尽)/
 const sessionFull = /(?:当前|本|单)会话\s*(?:累计(?:调用)?)?(?:已达(?:到)?)?\s*100\s*(轮|次)(?:的)?上限/
+const unsafeMessage = /^[ \t]*(?:<|data:|event:)|[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]/im
 const dailyReplies = new WeakSet()
+const boundMessages = new WeakMap()
+const ERROR_BODY_LIMIT = 64 * 1024
 
 export function isDailyReply(response) {
   return dailyReplies.has(response)
+}
+
+export function boundMessage(response) {
+  return boundMessages.get(response)
 }
 
 export function accountLabel(auth) {
@@ -45,25 +53,52 @@ export function dailyMessage(until) {
   return "本窗口绑定的 Pirten 账号今日免费配额已用完。" + when
 }
 
-async function readError(response) {
-  const limit = 64 * 1024
-  if (Number(response.headers.get("content-length")) > limit) return
+// Inspect one bounded copy before the queue starts watching the original body.
+async function readError(response, signal) {
+  const type = (response.headers.get("content-type") ?? "").split(";", 1)[0].trim().toLowerCase()
+  const json = type === "application/json" || type.endsWith("+json")
+  if (type && !json && type !== "text/plain") return
+  if (signal?.aborted || Number(response.headers.get("content-length")) > ERROR_BODY_LIMIT) return
   const reader = response.clone().body.getReader()
-  const chunks = []
+  const decoder = new TextDecoder("utf-8", { fatal: true })
+  let text = ""
   let size = 0
+  let stopped = false
+  const stop = () => {
+    stopped = true
+    // Cancelling a tee can wait for the other branch to be consumed.
+    reader.cancel().catch(() => {})
+  }
+  const timer = setTimeout(stop, 1000)
+  signal?.addEventListener("abort", stop, { once: true })
   try {
     while (true) {
       const { value, done } = await reader.read()
+      if (stopped) return
       if (done) break
       size += value.byteLength
-      if (size > limit) return
-      chunks.push(value)
+      if (size > ERROR_BODY_LIMIT) return
+      text += decoder.decode(value, { stream: true })
     }
-    const text = await new Blob(chunks).text()
-    try { return JSON.parse(text) } catch { return { error: { message: text } } }
+    text = (text + decoder.decode()).trim()
+    if (!text) return
+    // A malformed object must never become a plain-text error message.
+    const data = json || /^[\[{"]/.test(text) ? JSON.parse(text) : text
+    return typeof data === "string" ? { error: { message: data } } : data
   } finally {
-    // Cancellation of a tee can wait for the original body to be consumed.
-    reader.cancel().catch(() => {})
+    clearTimeout(timer)
+    signal?.removeEventListener("abort", stop)
+    if (!stopped) stop()
+  }
+}
+
+function errorDetail(data) {
+  // Some APIs return a short code in error alongside a human-readable message.
+  for (const field of [data?.error, data, data?.detail]) {
+    if (typeof field?.message === "string" && field.message.trim()) return field
+  }
+  for (const message of [data?.detail, data?.error]) {
+    if (typeof message === "string" && message.trim()) return { message }
   }
 }
 
@@ -102,24 +137,7 @@ function resetTime(data, detail, headers, now) {
   }
 }
 
-export async function pirtenResponse(response, bound) {
-  if (![400, 429].includes(response?.status) || !response.body) return response
-  if (/^text\/event-stream/i.test(response.headers.get("content-type"))) return response
-  const now = Date.now()
-  const data = await readError(response).catch(() => undefined)
-  const detail = data?.error ?? data
-  if (typeof detail?.message !== "string") return response
-  if (response.status === 400) {
-    const match = sessionFull.exec(detail.message)
-    if (!match) return response
-    const count = match[1] === "次" ? "累计调用 100 次，跨日不清零，重发也可能计次" : "达到 100 轮，工具调用也可能计入轮次"
-    // The gateway treats “上限” in a 400 as an account-wide quota.
-    return replaceError(response, { error: {
-      type: "invalid_request_error", code: "pirten_session_full",
-      message: "本会话已" + count + "。请新建独立聊天继续，原聊天换窗无法重置计数。",
-    } })
-  }
-  if (!daily.test(detail.message)) return response
+function dailyResponse(response, data, detail, bound, now) {
   const reset = resetTime(data, detail, response.headers, now)
   if (reset !== undefined && !bound) return response
   const midnight = (Math.floor((now + BEIJING) / DAY) + 1) * DAY - BEIJING
@@ -130,8 +148,30 @@ export async function pirtenResponse(response, bound) {
   }
   // Magpie caps Retry-After at one hour but honors an absolute resets_at.
   detail.resets_at = until / 1000
+  if (detail !== data) data.error = detail
   const result = replaceError(response, data)
   dailyReplies.add(result)
   if (reset === undefined) result.headers.set("retry-after", new Date(midnight).toUTCString())
   return result
+}
+
+export async function pirtenResponse(response, bound, routeKey, signal) {
+  const status = response?.status
+  if (!response?.body || status < 400 || (!bound && status !== 400 && status !== 429)) return response
+  const now = Date.now()
+  const data = await readError(response, signal).catch(() => undefined)
+  const detail = errorDetail(data)
+  if (!detail || unsafeMessage.test(detail.message)) return response
+  let message = detail.message
+  if (status === 429 && daily.test(message)) return dailyResponse(response, data, detail, bound, now)
+  const match = status === 400 && sessionFull.exec(message)
+  if (match) {
+    const count = match[1] === "次" ? "累计调用 100 次，跨日不清零，重发也可能计次" : "达到 100 轮，工具调用也可能计入轮次"
+    // The gateway treats “上限” in a 400 as an account-wide quota.
+    message = "本会话已" + count + "。请新建独立聊天继续，原聊天换窗无法重置计数。"
+    response = replaceError(response, { error: { type: "invalid_request_error", code: "pirten_session_full", message } })
+  }
+  // Keep only the display text for a possible local refusal, never the raw payload.
+  if (bound) boundMessages.set(response, redactErrorText(message, routeKey))
+  return response
 }

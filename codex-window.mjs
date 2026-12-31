@@ -5,7 +5,7 @@ import { isAbsolute, join } from "node:path"
 import { setTimeout as delay } from "node:timers/promises"
 import { withAccountLock } from "./account-lock.mjs"
 import { readConfigObject, saveConfig } from "./config-file.mjs"
-import { accountLabel, dailyMessage, dailyNotices, isDailyReply } from "./pirten-errors.mjs"
+import { accountLabel, boundMessage, dailyMessage, dailyNotices, isDailyReply } from "./pirten-errors.mjs"
 
 const DAY = 86_400_000
 const digest = value => createHash("sha256").update(JSON.stringify(value)).digest("hex")
@@ -111,19 +111,15 @@ async function sweep(directory) {
 }
 
 // A fallback candidate may be the last reply the gateway shows. Remember
-// only a recent status for this window and owner, never the response body.
+// only a recent safe message for this window and owner.
 const recentErrors = new Map()
 
 function rememberError(key, response) {
   recentErrors.delete(key)
   const status = response.status
-  let reason
-  if (status === 401) reason = "账号认证失败，请检查登录状态。"
-  else if (status === 403) reason = "账号访问被拒绝，请检查线路权限。"
-  else if (status === 429 && !isDailyReply(response)) reason = "请求受限，请稍后重试。"
-  else if (status >= 500) reason = "上游服务异常，请稍后重试。"
-  if (!reason) return
-  const entry = { message: "本窗口绑定的 Pirten 账号刚刚收到 HTTP " + status + "，" + reason }
+  if (status < 400 || isDailyReply(response)) return
+  const message = boundMessage(response) || "本窗口绑定的 Pirten 账号刚刚收到 HTTP " + status + "。"
+  const entry = { message, status }
   recentErrors.set(key, entry)
   setTimeout(() => {
     if (recentErrors.get(key) === entry) recentErrors.delete(key)
@@ -146,18 +142,16 @@ async function unavailable(window, signal, binding, historyOwner) {
   }
   const key = window.file + (historyOwner ? digest(historyOwner) : binding.account)
   const recent = recentErrors.get(key)
-  let code = "pirten_window_bound"
-  let message = historyOwner
+  const message = historyOwner
     ? "本次请求带有 Pirten 历史引用。请恢复该会话上次成功应答的账号后重试，或新建独立聊天。"
     : "本窗口只能使用原绑定的 Pirten 账号。请检查该账号的可用状态，或新建独立聊天继续。"
+  let error = { code: "pirten_window_bound", message }
   if (until) {
-    code = "pirten_daily_spent"
-    message = dailyMessage(until)
+    error = { code: "pirten_daily_spent", message: dailyMessage(until) }
   } else if (recent) {
-    code = "pirten_bound_error"
-    message = recent.message
+    error = { code: "pirten_bound_error", message: recent.message, upstream_status: recent.status }
   }
-  return Response.json({ error: { type: "invalid_request_error", code, message } }, {
+  return Response.json({ error: { type: "invalid_request_error", ...error } }, {
     status: 422, headers: { "X-Magpie-Shape-Refused": "1" },
   })
 }

@@ -1,4 +1,5 @@
 import assert from "node:assert/strict"
+import { randomUUID } from "node:crypto"
 import { mkdir, mkdtemp, readFile, readdir, rm, writeFile } from "node:fs/promises"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
@@ -18,7 +19,7 @@ async function setup(t) {
     await rm(root, { recursive: true, force: true })
   })
   const calls = []
-  async function client(account, handler = ok, enabled = true) {
+  async function client(account, handler = ok, enabled = true, attributes = {}) {
     const hooks = await plugin({
       magpie: { account: () => account, options: () => ({ codex_window_strict: enabled }) },
       async fetch(_, init) {
@@ -26,7 +27,7 @@ async function setup(t) {
         return handler()
       },
     })
-    const auth = { key: "fixture-key-" + account, accountId: "Pirten · 账号 " + account }
+    const auth = { key: "fixture-key-" + account, accountId: "Pirten · 账号 " + account, ...attributes }
     const loader = await hooks.auth.loader(() => auth)
     return ({ session = "thread-one", window = "window-one", model = "gpt-6.3-astra", agent = "codex", signal, input = [], subagent } = {}) => {
       const headers = { "content-type": "application/json", "session-id": session, "x-magpie-caller-agent": agent }
@@ -308,24 +309,238 @@ test("已绑定账号的每日耗尽优先采用可用的恢复时间，即使�
   assert.equal(calls.length, 5)
 })
 
-test("后续候选只转达绑定账号刚收到的错误状态，同一账号恢复后清除", async t => {
-  const { client, calls } = await setup(t)
+test("绑定账号原样返回上游错误，后续候选转达原文，同一账号恢复后清除", async t => {
+  const { client, calls, root } = await setup(t)
   const a = await client("A")
   const b = await client("B")
   await a()
   await a({ window: "sibling" })
-  for (const status of [401, 403, 429, 503]) {
-    const fail = await client("A", () => Response.json({ error: { message: "private data" } }, { status }))
-    assert.equal((await fail()).status, status)
+  const agreement = "尚未签署当前版本的编程对话授权协议。请登录后打开 https://free.pirten.com/contribute 阅读并同意，再重试。"
+  for (const [status, message] of [
+    [403, agreement], [401, "登录已失效，请重新登录。"], [429, "请求过于频繁，稍后再试。"],
+    [500, "服务内部错误"], [502, "网关连接失败"], [503, "系统维护中"],
+    [400, "历史上下文引用无效。"], [418, "未知错误，请提供请求编号。"],
+  ]) {
+    const raw = JSON.stringify({ error: { message, code: "upstream_code", debug: "private data" } }) + "\n"
+    const upstream = new Response(raw, {
+      status, headers: { "content-type": "application/json", "retry-after": "6", "x-request-id": "source" },
+    })
+    const fail = await client("A", () => upstream)
+    const original = await fail()
+    assert.equal(original, upstream)
+    assert.equal(original.bodyUsed, false)
+    assert.equal(original.headers.get("retry-after"), "6")
+    assert.equal(await original.text(), raw)
     const rejected = await b()
     assert.equal(rejected.status, 422)
+    assert.equal(rejected.headers.get("x-magpie-shape-refused"), "1")
+    assert.equal(rejected.headers.has("retry-after"), false)
     const { error } = await rejected.json()
     assert.equal(error.code, "pirten_bound_error")
-    assert.ok(error.message.includes("HTTP " + status))
-    assert.doesNotMatch(error.message, /private data/)
+    assert.equal(error.message, message)
+    assert.equal(error.upstream_status, status)
+    assert.doesNotMatch(JSON.stringify(error), /private data|upstream_code/)
     assert.equal((await (await b({ window: "sibling" })).json()).error.code, "pirten_window_bound")
+  }
+  const directory = join(root, "magpie", "pirten-windows")
+  for (const file of await readdir(directory)) {
+    assert.deepEqual(Object.keys(JSON.parse(await readFile(join(directory, file), "utf8"))).sort(), ["account", "owner"])
   }
   await a()
   assert.equal((await (await b()).json()).error.code, "pirten_window_bound")
   assert.ok(calls.every(item => item.account === "A"))
+})
+
+test("恢复历史账号时只转达最后一次重试的具体原因，成功后清除", async t => {
+  const { root, client, calls } = await setup(t)
+  await history(root, [{}])
+  const b = await client("B")
+  const a = await client("A", () => calls.length === 1
+    ? new Response("先限流", { status: 429, headers: { "retry-after": "0.01" } })
+    : Response.json({ message: "授权已过期" }, { status: 401 }))
+  const failure = await a({ input })
+  assert.equal(failure.status, 401)
+  assert.deepEqual(await failure.json(), { message: "授权已过期" })
+  const { error } = await (await b({ input })).json()
+  assert.equal(error.message, "授权已过期")
+  assert.equal(error.upstream_status, 401)
+  const recovered = await client("A")
+  await recovered({ input })
+  assert.equal((await (await b({ input })).json()).error.code, "pirten_window_bound")
+  assert.deepEqual(calls.map(row => row.account), ["A", "A", "A"])
+})
+
+test("单会话拒绝转达改写后的提示，每日耗尽清除旧错误并优先使用账号休息记录", async t => {
+  const { client, root } = await setup(t)
+  const b = await client("B")
+  await (await client("A"))()
+  const full = await client("A", () => new Response("当前会话已达 100 轮上限", { status: 400 }))
+  const rewritten = (await (await full()).json()).error
+  const relayed = (await (await b()).json()).error
+  assert.equal(rewritten.code, "pirten_session_full")
+  assert.equal(relayed.message, rewritten.message)
+  assert.doesNotMatch(relayed.message, /上限/)
+  assert.equal(relayed.upstream_status, 400)
+
+  const until = new Date(Date.now() + 3600000)
+  const message = "今日免费额度已耗尽"
+  const spent = await client("A", () => Response.json({ error: message, id: "source", resets_at: until.getTime() / 1000 }, { status: 429 }))
+  const result = await (await spent()).json()
+  assert.equal(result.id, "source")
+  assert.equal(result.error.code, "pirten_daily_spent")
+  assert.equal(result.error.resets_at, until.getTime() / 1000)
+  assert.equal((await (await b()).json()).error.code, "pirten_window_bound")
+  const notices = { "pirten@pirten · 账号 a": { status: 429, why: "quota", error: message, until } }
+  await writeFile(join(root, "magpie", "limit-notices.json"), JSON.stringify(notices))
+  const daily = (await (await b()).json()).error
+  assert.equal(daily.message, result.error.message)
+  assert.equal(daily.code, "pirten_daily_spent")
+  assert.equal(daily.upstream_status, undefined)
+})
+
+test("转达有效期从最后一次失败起算，15 秒后回到普通绑定提示", async t => {
+  const { client } = await setup(t)
+  await (await client("A"))()
+  const b = await client("B")
+  const fail = await client("A", () => new Response("服务暂停", { status: 403 }))
+  t.mock.timers.enable({ apis: ["setTimeout"] })
+  await (await fail()).text()
+  t.mock.timers.tick(10000)
+  await (await fail()).text()
+  t.mock.timers.tick(5000)
+  assert.equal((await (await b()).json()).error.message, "服务暂停")
+  t.mock.timers.tick(10000)
+  assert.equal((await (await b()).json()).error.code, "pirten_window_bound")
+})
+
+test("转达纯文本和字符串错误，过滤响应中回显的凭据，原始响应可照常读取", async t => {
+  const { client } = await setup(t)
+  await (await client("A"))()
+  const b = await client("B")
+  const marker = "{{" + "SECRET_" + "abcdefgh" + "}}"
+  for (const [body, expected] of [
+    ["服务维护，预计 10 分钟后恢复。", "服务维护，预计 10 分钟后恢复。"],
+    [JSON.stringify("当前模型暂不可用"), "当前模型暂不可用"],
+    [JSON.stringify({ error: "线路已暂停" }), "线路已暂停"],
+    [JSON.stringify({ error: "permission_denied", message: "未签署协议" }), "未签署协议"],
+    [JSON.stringify({ detail: "参数无效" }), "参数无效"],
+    ["请检查 " + marker + " 的授权", "请检查 （已移除） 的授权"],
+  ]) {
+    const fail = await client("A", () => new Response(body, { status: 403 }))
+    assert.equal(await (await fail()).text(), body)
+    assert.equal((await (await b()).json()).error.message, expected)
+  }
+})
+
+test("无可转达的正文时只提示 HTTP 状态，跳过流、网页、损坏及过大的正文", async t => {
+  const { client } = await setup(t)
+  await (await client("A"))()
+  const b = await client("B")
+  for (const [status, body, type] of [
+    [401, null, "application/json"],
+    [403, "<html>private data</html>", "text/html"],
+    [403, "<html>private data</html>", "text/plain"],
+    [403, JSON.stringify({ error: { message: "  <!DOCTYPE html><p>private data</p>" } }), "application/json"],
+    [403, "\0private data", "text/plain"],
+    [403, '{"error":{"message":"private data"', "application/json"],
+    [403, '{"error":{"message":"private data"', "text/plain"],
+    [429, JSON.stringify({ debug: "private data" }), "application/json"],
+    [500, "private data", "application/octet-stream"],
+    [502, "data: private data\n\n", "text/event-stream"],
+    [502, ": keepalive\n\nevent: error\ndata: private data\n\n", "text/plain"],
+    [503, "private data".repeat(6000), "text/plain"],
+  ]) {
+    const upstream = new Response(body, { status, headers: { "content-type": type } })
+    const fail = await client("A", () => upstream)
+    assert.equal(await fail(), upstream)
+    assert.equal(upstream.bodyUsed, false)
+    assert.equal(await upstream.text(), body ?? "")
+    const { error } = await (await b()).json()
+    assert.equal(error.code, "pirten_bound_error")
+    assert.ok(error.message.includes("HTTP " + status))
+    assert.doesNotMatch(error.message, /private data/)
+  }
+})
+
+test("错误流中断或 UTF-8 解码失败时保留原始流的结果，只转达状态", async t => {
+  const { client } = await setup(t)
+  await (await client("A"))()
+  const b = await client("B")
+  const broken = new ReadableStream({
+    start(controller) { controller.enqueue(new TextEncoder().encode("部分正文")) },
+    pull(controller) { controller.error(new Error("读取中断")) },
+  })
+  const fail = await client("A", () => new Response(broken, { status: 500 }))
+  await assert.rejects((await fail()).text(), /读取中断/)
+  assert.match((await (await b()).json()).error.message, /HTTP 500/)
+  const bytes = Uint8Array.of(0x61, 0x62, 0xff)
+  const invalid = await client("A", () => new Response(bytes, { status: 502 }))
+  assert.deepEqual(new Uint8Array(await (await invalid()).arrayBuffer()), bytes)
+  assert.match((await (await b()).json()).error.message, /HTTP 502/)
+})
+
+test("多线路账号按实际发送的密钥过滤回显", async t => {
+  const { client, calls } = await setup(t)
+  const primary = { id: "first", name: "OpenAI", key: randomUUID(), models: [{ id: "gpt-6.2-sol" }] }
+  const selected = { id: "second", name: "OpenAI", key: randomUUID(), models: [{ id: model }] }
+  const message = "线路已停用 " + selected.key
+  const a = await client("A", () => calls.length === 1 ? ok() : new Response(message, { status: 403 }), true, {
+    key: primary.key, pirten: { routes: [primary, selected] },
+  })
+  const b = await client("B")
+  await (await a()).text()
+  assert.equal(await (await a()).text(), message)
+  assert.ok(calls[1].init.headers.get("authorization") === "Bearer " + selected.key)
+  assert.equal((await (await b()).json()).error.message, "线路已停用 （已移除）")
+})
+
+test("错误副本读取超时只转达状态，原正文读完后排队请求继续", { timeout: 8000 }, async t => {
+  const { client, calls } = await setup(t)
+  let stream
+  const partial = "未读完的错误正文"
+  const upstream = new Response(new ReadableStream({
+    start(controller) {
+      stream = controller
+      stream.enqueue(new TextEncoder().encode(partial))
+    },
+  }), { status: 502 })
+  const a = await client("A", () => calls.length === 2 ? upstream : ok(), true, {
+    metadata: { pirtenOwner: randomUUID() }, pirten: { concurrency: { at: 1, limit: 1 } },
+  })
+  const b = await client("B")
+  await (await a()).text()
+  const returned = await a()
+  assert.equal(returned, upstream)
+  assert.equal(returned.bodyUsed, false)
+  const queued = a()
+  const { error } = await (await b()).json()
+  assert.match(error.message, /HTTP 502/)
+  assert.ok(!error.message.includes(partial))
+  assert.equal(calls.length, 2)
+  stream.close()
+  assert.equal(await returned.text(), partial)
+  assert.equal((await queued).status, 200)
+  assert.equal(calls.length, 3)
+})
+
+test("取消错误副本读取时不转达截断的正文", { timeout: 5000 }, async t => {
+  const { client } = await setup(t)
+  await (await client("A"))()
+  const reading = Promise.withResolvers()
+  const upstream = new Response(new ReadableStream({
+    start(controller) { controller.enqueue(new TextEncoder().encode("未读完的错误正文")) },
+    pull() { reading.resolve() },
+  }), { status: 503 })
+  const a = await client("A", () => upstream)
+  const b = await client("B")
+  const controller = new AbortController()
+  t.mock.timers.enable({ apis: ["setTimeout"] })
+  const request = a({ signal: controller.signal })
+  await reading.promise
+  controller.abort()
+  assert.equal(await request, upstream)
+  await upstream.body.cancel()
+  const { error } = await (await b()).json()
+  assert.match(error.message, /HTTP 503/)
+  assert.doesNotMatch(error.message, /未读完/)
 })

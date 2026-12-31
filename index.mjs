@@ -328,14 +328,16 @@ export const PirtenPlugin = async (input = {}, options = {}) => {
         const outgoing = changedUrl ? new Request(url, request.clone()) : request ?? url
         const send = () => fetchImpl(outgoing, { ...init, method, signal, headers, redirect: "manual" })
         if (!post) return send()
-        const enqueue = bound => queues.queueFor(auth).send(signal, async () => pirtenResponse(await send(), bound), async () => {
+        const recheck = async () => {
           const current = await getAuth()
           if (keyOf(current) !== keyOf(auth) || current.metadata?.pirtenOwner !== auth.metadata?.pirtenOwner ||
               (savedRoutes(auth).length && !savedRoutes(current).some(route => route.key === key))) {
             throw new Error("排队期间 Pirten 账号或线路已变更，请重新发起请求")
           }
           return storedLimit(current)
-        })
+        }
+        const enqueue = bound => queues.queueFor(auth).send(signal,
+          async () => pirtenResponse(await send(), bound, key, signal), recheck)
         return window ? sendInWindow(window, signal, enqueue) : enqueue()
       },
     }
