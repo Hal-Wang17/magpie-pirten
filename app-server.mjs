@@ -8,7 +8,7 @@ import packageInfo from "./package.json" with { type: "json" }
 const events = new Set([
   "turn/started", "turn/completed", "item/started", "item/completed",
   "rawResponse/completed", "rawResponseItem/completed", "thread/tokenUsage/updated",
-  "model/rerouted", "thread/compacted",
+  "model/rerouted", "thread/compacted", "error",
   "turn/diff/updated", "turn/plan/updated", "item/agentMessage/delta", "item/plan/delta",
   "item/commandExecution/outputDelta", "item/commandExecution/terminalInteraction",
   "item/fileChange/outputDelta", "item/mcpToolCall/progress",

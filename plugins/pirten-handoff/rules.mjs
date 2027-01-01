@@ -1,5 +1,24 @@
-export const HANDOFF_RESPONSES = 80
-export const HANDOFF_INPUT_TOKENS = 200_000
+import { contextWindowFor, protocolOf } from "../../models.mjs"
+
+export const SESSION_CALLS = 95
+export const SESSION_ASSISTANT_TURNS = 80
+const threshold = limit => Math.ceil(limit * 80 / 100)
+export const HANDOFF_CALLS = threshold(SESSION_CALLS)
+export const HANDOFF_ASSISTANT_TURNS = threshold(SESSION_ASSISTANT_TURNS)
+// Compatibility for users of the launcher module's original GPT exports.
+export const HANDOFF_RESPONSES = HANDOFF_ASSISTANT_TURNS
+export const HANDOFF_INPUT_TOKENS = threshold(contextWindowFor("openai"))
+
+export function handoffInputTokens(model) {
+  const [id, route] = String(model ?? "").replace(/^pirten\//, "").split("@", 2)
+  return threshold(contextWindowFor(protocolOf(id, { name: route })))
+}
+
+export function handoffDue(calls, assistantTurns, inputTokens, model) {
+  return calls >= HANDOFF_CALLS || assistantTurns >= HANDOFF_ASSISTANT_TURNS ||
+    inputTokens >= handoffInputTokens(model)
+}
+
 export const RESUME = "阅读 HANDOFF.md 继续执行"
 
 export const fields = {

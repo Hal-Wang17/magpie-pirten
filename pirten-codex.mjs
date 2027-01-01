@@ -6,7 +6,7 @@ import { AppServer, independentThread } from "./app-server.mjs"
 import { CONTEXT_WINDOW } from "./index.mjs"
 import { deliverResults } from "./plugins/pirten-handoff/messages.mjs"
 import {
-  HANDOFF_INPUT_TOKENS, HANDOFF_RESPONSES, REPORT, RESUME, STEER, SessionUsage,
+  HANDOFF_ASSISTANT_TURNS, HANDOFF_CALLS, HANDOFF_INPUT_TOKENS, REPORT, RESUME, STEER, SessionUsage,
   parseReport, reportSchema, saveReport, verifyReport, withProjectLock,
 } from "./handoff.mjs"
 
@@ -14,7 +14,7 @@ const model = "pirten/gpt-6.3-astra"
 const provider = "magpie"
 const turnEvents = new Set([
   "turn/completed", "item/started", "item/completed", "rawResponseItem/completed",
-  "rawResponse/completed", "thread/tokenUsage/updated", "model/rerouted", "thread/compacted",
+  "rawResponse/completed", "thread/tokenUsage/updated", "error", "model/rerouted", "thread/compacted",
 ])
 const input = text => [{ type: "text", text, text_elements: [] }]
 const projectInstructions = [
@@ -90,8 +90,9 @@ async function runTurn(server, session, text, options = {}) {
     if (!usage.reached) return
     if (cleanupLimit === undefined) {
       // Allow one cleanup response after the count trigger, then a separate report.
-      cleanupLimit = Math.min(HANDOFF_RESPONSES + 1, count + 3)
-      log("达到交接点，已生成 " + count + " 次，最近输入 " + usage.inputTokens + " tokens。")
+      const remaining = Math.min(HANDOFF_ASSISTANT_TURNS - usage.assistantTurns, HANDOFF_CALLS - usage.calls)
+      cleanupLimit = count + Math.min(3, 1 + Math.max(0, remaining))
+      log("达到交接点，已观测 " + usage.calls + " 次调用，估计 " + usage.assistantTurns + " 轮助手回复，最近输入 " + usage.inputTokens + " tokens。")
       // Replay the entire turn/start backlog before deciding whether the turn is still active.
       queueMicrotask(steer)
     } else if (count > cleanupLimit) {
@@ -106,6 +107,10 @@ async function runTurn(server, session, text, options = {}) {
     resetIdle()
     // Streaming deltas count as progress, but never keep their contents in the backlog.
     if (!turnEvents.has(method)) return
+    if (method === "error") {
+      if (params.willRetry !== true) return
+      params = { threadId, turnId: id, willRetry: true }
+    }
     // Only the turn/start reply identifies this turn reliably, even if turn/started is missing.
     if (!turnId) {
       early.push([method, params])
@@ -134,7 +139,7 @@ async function runTurn(server, session, text, options = {}) {
       if (phase == null) unphasedAnswer = text
       if (!reporting && text) log(text)
     }
-    if (method === "rawResponse/completed" || method === "thread/tokenUsage/updated") {
+    if (method === "rawResponse/completed" || method === "thread/tokenUsage/updated" || method === "error") {
       recordUsage(method, params)
     }
   }
@@ -178,7 +183,7 @@ export async function runTask(server, cwd, task, log = console.log) {
   while (true) {
     if (handoff) await verifyReport(cwd, handoff)
     const threadId = await startThread(server, cwd, threads)
-    const session = { threadId, cwd, usage: new SessionUsage(), log }
+    const session = { threadId, cwd, usage: new SessionUsage(model), log }
     const additionalContext = { project: { kind: "application", value: projectInstructions } }
     if (handoff) {
       await verifyReport(cwd, handoff)
@@ -222,7 +227,7 @@ async function main(args) {
   const task = args.join(" ").trim()
   if (!task || task === "--help" || task === "-h") {
     console.log(`用法   pirten-codex "编程任务"
-在当前项目启动 Codex。成功生成 ${HANDOFF_RESPONSES} 次或最近输入达到 ${HANDOFF_INPUT_TOKENS} tokens 时自动写入 HANDOFF.md 并交接未完成的任务。`)
+在当前项目启动 Codex。达到 ${HANDOFF_CALLS} 次调用、${HANDOFF_ASSISTANT_TURNS} 轮助手回复或 GPT 最近输入 ${HANDOFF_INPUT_TOKENS} tokens 时自动写入 HANDOFF.md 并交接未完成的任务。`)
     if (!task) process.exitCode = 1
     return
   }

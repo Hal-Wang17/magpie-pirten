@@ -374,7 +374,7 @@ export const PirtenPlugin = async (input = {}, options = {}) => {
         },
         {
           key: "auto_handoff", label: "Codex 自动交接", default: true, placement: "top",
-          description: "在「用量 → 概览」安装交接，在 /hooks 信任后重启 Codex。主线程满 80 次成功生成或最近输入达 200K tokens 时，保存 HANDOFF.md 并为未完成的任务创建独立新聊天。",
+          description: "在「用量 → 概览」安装交接，在 /hooks 信任后重启 Codex。主线程达到任一上限的 80%（76 次调用、64 轮助手回复、GPT 输入 200K 或 Gemini 输入 800K tokens）时，保存 HANDOFF.md 并为未完成的任务创建独立新聊天。",
         },
         {
           key: "auto_continue", label: "新聊天自动继续", default: false, placement: "top",

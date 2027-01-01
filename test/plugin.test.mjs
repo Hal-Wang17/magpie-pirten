@@ -210,8 +210,13 @@ test("交接指令按 user 角色直达 Responses，保留 Codex 钩子来源、
   const resume = resumeMessage(notice)
   const verify = reviewMessage(notice)
   const asDeveloper = text => ({ type: "message", role: "developer", content: [{ type: "input_text", text }] })
-  for (const autoContinue of [true, false]) {
-    const save = handoffMessage({ notice, count: 80, inputTokens: 1200, autoContinue })
+  for (const counters of [
+    { count: 80, autoContinue: true },
+    { count: 80, autoContinue: false },
+    { calls: 76, assistantTurns: 63, autoContinue: true },
+    { calls: 65, assistantTurns: 64, autoContinue: false },
+  ]) {
+    const save = handoffMessage({ notice, inputTokens: 1200, ...counters })
     const history = [
       asDeveloper(resume),
       { type: "function_call", name: "read_file", arguments: "{}", call_id: "one" },

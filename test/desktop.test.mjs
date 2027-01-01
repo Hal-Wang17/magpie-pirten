@@ -4,7 +4,7 @@ import { mkdtemp, mkdir, readdir, readFile, rm, writeFile } from "node:fs/promis
 import { join } from "node:path"
 import test from "node:test"
 import { handleHook } from "../plugins/pirten-handoff/desktop.mjs"
-import { completedMarker, transferMarker } from "../plugins/pirten-handoff/messages.mjs"
+import { completedMarker, isDesktopMessage, transferMarker } from "../plugins/pirten-handoff/messages.mjs"
 import { fields } from "../plugins/pirten-handoff/rules.mjs"
 
 async function fixture(t) {
@@ -67,17 +67,17 @@ test("并发生成去重，200K 触发后工具与结束回调竞争，只有一
   assert.equal(await hook("PostToolUse"), undefined)
 })
 
-test("第 80 次生成后默认在独立会话等待，旧会话结束回调和迟到响应不能重复交接", async t => {
+test("第 64 次生成后默认在独立会话等待，旧会话结束回调和迟到响应不能重复交接", async t => {
   const { generate, report, hook, state, launches } = await fixture(t)
-  for (let n = 1; n <= 79; n++) await generate(String(n), 8500)
+  for (let n = 1; n <= 63; n++) await generate(String(n), 8500)
   assert.equal(await hook("Stop"), undefined)
-  await generate("80", 12000)
+  await generate("64", 12000)
   const request = await hook("PostToolUse")
   assert.equal(request.hookSpecificOutput.hookEventName, "PostToolUse")
   assert.match(request.hookSpecificOutput.additionalContext, /等候下一条反馈/)
   const markdown = document(request.hookSpecificOutput.additionalContext)
   await writeFile(report, markdown.replaceAll("\n", "\r\n") + "\r\n" + transferMarker)
-  await generate("81", 12500)
+  await generate("65", 12500)
   const completed = { last_assistant_message: "交接文件已保存。" }
   const responses = await Promise.all([hook("Stop", completed), hook("Stop", completed)])
   assert.equal(responses.filter(Boolean).length, 1)
@@ -86,12 +86,12 @@ test("第 80 次生成后默认在独立会话等待，旧会话结束回调和�
   assert.equal(launches[0].started, false)
   assert.equal((await state()).resume.id, launches[0].notice)
   assert.equal((await state()).count, 0)
-  await generate("82", 200000, { session_id: "fixture-thread", thread_id: "fixture-thread" })
-  assert.equal((await state("fixture-thread")).count, 81)
-  await generate("83", 750)
+  await generate("66", 200000, { session_id: "fixture-thread", thread_id: "fixture-thread" })
+  assert.equal((await state("fixture-thread")).count, 65)
+  await generate("67", 750)
   assert.equal((await state()).count, 1)
   assert.equal(await hook("Stop"), undefined)
-  await generate("84", 200000)
+  await generate("68", 200000)
   const second = await hook("Stop")
   assert.equal(second.decision, "block")
   assert.notEqual(document(second.reason), markdown)
@@ -277,11 +277,11 @@ test("排查交接保留完整清单，最终验收要求逐项交付并先给�
   assert.doesNotMatch(JSON.stringify(await state()), /任务重复归档/)
 })
 
-test("第 80 次生成时完成验收，新任务沿用窗口计数，只能领取一次新交接", async t => {
+test("第 64 次生成时完成验收，新任务沿用窗口计数，只能领取一次新交接", async t => {
   const { generate, hook, report, state } = await fixture(t)
   const first = { turn_id: "first", last_assistant_message: "第一项已完成。" }
   const second = { turn_id: "second", last_assistant_message: "继续第二项。" }
-  for (let i = 1; i <= 80; i++) await generate(String(i), 9000, first)
+  for (let i = 1; i <= 64; i++) await generate(String(i), 9000, first)
   const previous = document((await hook("Stop", first)).reason)
   await writeFile(report, previous + "\n" + completedMarker)
   assert.match((await hook("Stop", first)).reason, /最终验收/)
@@ -292,7 +292,7 @@ test("第 80 次生成时完成验收，新任务沿用窗口计数，只能领�
   await generate("review", 200000, { ...second, request_id: "retry" })
   await generate("next", 200000, { ...second, status: "failed" })
   assert.equal(await hook("PostToolUse", second), undefined)
-  assert.equal((await state()).count, 81)
+  assert.equal((await state()).count, 65)
 
   await generate("next", 12000, second)
   assert.equal(await hook("Stop", first), undefined)
@@ -300,7 +300,7 @@ test("第 80 次生成时完成验收，新任务沿用窗口计数，只能领�
   const notices = results.filter(Boolean)
   assert.equal(notices.length, 1)
   const prompt = notices[0].reason ?? notices[0].hookSpecificOutput.additionalContext
-  assert.match(prompt, /本窗口已成功生成 82 次，最近输入 12000 tokens/)
+  assert.match(prompt, /本窗口已观测 66 次调用，估计 66 轮助手回复，最近输入 12000 tokens/)
   const current = document(prompt)
   assert.notEqual(current, previous)
   const check = () => hook("PreToolUse", { ...second, tool_name: "new_context" })
@@ -439,4 +439,41 @@ test("缺失、跨项目、过期、缺节、过大和换窗时被篡改的交�
   const start = await hook("SessionStart", { source: "compact" })
   assert.equal(start.continue, false)
   assert.equal(start.hookSpecificOutput, undefined)
+})
+
+test("第 76 个请求触发，重试没有多计回复，交接文案可被网关精确识别", async t => {
+  const { generate, hook, state } = await fixture(t)
+  for (let i = 1; i <= 13; i++) {
+    await generate(null, 0, { status: "failed", request_id: "failed-" + i })
+  }
+  for (let i = 1; i <= 62; i++) await generate(String(i), 400)
+  assert.equal(await hook("Stop"), undefined)
+  await generate("63", 450)
+  const result = await hook("Stop")
+  assert.equal(result.decision, "block")
+  assert.match(result.reason, /76 次调用，估计 63 轮助手回复/)
+  assert.ok(isDesktopMessage(result.reason))
+  assert.ok(!isDesktopMessage(result.reason + " extra"))
+  assert.equal(await hook("PostToolUse"), undefined)
+  assert.doesNotMatch(JSON.stringify(await state()), /failed-13/)
+})
+
+test("一次有输出的中断加上 63 次生成，工具结束时只交接一次", async t => {
+  const { generate, hook, state } = await fixture(t)
+  await generate("partial", 0, { status: "cancelled", request_id: "interrupted", token_usage: { output_tokens: 1 } })
+  for (let i = 1; i <= 62; i++) await generate(String(i), 500)
+  assert.equal(await hook("PostToolUse"), undefined)
+  await generate("63", 500)
+  const responses = await Promise.all([hook("PostToolUse"), hook("Stop")])
+  assert.equal(responses.filter(Boolean).length, 1)
+  assert.equal((await state()).assistantTurns, 64)
+})
+
+test("桌面钩子 Gemini 在 799999 不交接，达到 800000 输入时交接", async t => {
+  const { generate, hook } = await fixture(t)
+  const options = { model: "pirten/gemini-4-neon-high@secondary" }
+  await generate("a", 799999, options)
+  assert.equal(await hook("Stop", options), undefined)
+  await generate("b", 800000, options)
+  assert.equal((await hook("Stop", options)).decision, "block")
 })

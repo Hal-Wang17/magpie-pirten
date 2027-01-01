@@ -2,9 +2,11 @@ import { randomUUID } from "node:crypto"
 import { lstat, open, readFile, rename, unlink } from "node:fs/promises"
 import { join } from "node:path"
 import { deliverResults, recordResults } from "./plugins/pirten-handoff/messages.mjs"
-import { HANDOFF_INPUT_TOKENS, HANDOFF_RESPONSES, RESUME, fields } from "./plugins/pirten-handoff/rules.mjs"
+import { fields, handoffDue } from "./plugins/pirten-handoff/rules.mjs"
 
-export { HANDOFF_INPUT_TOKENS, HANDOFF_RESPONSES, RESUME }
+export {
+  HANDOFF_ASSISTANT_TURNS, HANDOFF_CALLS, HANDOFF_INPUT_TOKENS, HANDOFF_RESPONSES, RESUME,
+} from "./plugins/pirten-handoff/rules.mjs"
 export const STEER = [
   "已到自动交接点。停止新增工作。等待已发出的命令和异步工具结束并核对结果，确保正在修改的文件已经落盘。",
   "只收尾当前最小改动。还有可自主完成的工作时，简述进度并结束本轮。下一轮由启动器收集交接内容并写文件。",
@@ -38,6 +40,20 @@ export class SessionUsage {
   responses = new Set()
   inputTokens = 0
   reached = false
+  retries = 0
+
+  constructor(model) {
+    this.model = model
+  }
+
+  get calls() {
+    return this.responses.size + this.retries
+  }
+
+  get assistantTurns() {
+    // Count a sampled reply once even when it dispatches several tools.
+    return this.responses.size
+  }
 
   record(method, params) {
     let input
@@ -48,9 +64,12 @@ export class SessionUsage {
       input = params.usage?.inputTokens
     } else if (method === "thread/tokenUsage/updated") {
       input = params.tokenUsage?.last?.inputTokens
+    } else if (method === "error" && params.willRetry === true) {
+      // Each retry notice accounts for an attempt without a completed sample.
+      this.retries++
     }
     if (Number.isSafeInteger(input) && input >= 0) this.inputTokens = input
-    this.reached ||= this.responses.size >= HANDOFF_RESPONSES || this.inputTokens >= HANDOFF_INPUT_TOKENS
+    this.reached ||= handoffDue(this.calls, this.assistantTurns, this.inputTokens, this.model)
   }
 }
 

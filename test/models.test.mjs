@@ -19,7 +19,7 @@ function routes() {
   ]
 }
 
-test("所有线路默认使用 250K 上下文，各模型保留原生协议、输出上限和倍率", () => {
+test("Gemini 使用 1M 上下文，其他线路默认使用 250K，各模型保留原生协议、输出上限和倍率", () => {
   const data = routes()
   const catalog = nativeCatalog(data, "https://example.org/v1")
   assert.equal(catalog["gpt-6.3-astra"].api.npm, "@ai-sdk/openai")
@@ -27,7 +27,7 @@ test("所有线路默认使用 250K 上下文，各模型保留原生协议、�
   assert.deepEqual(catalog["gpt-6.3-astra"].limit, { context: 250_000, output: 128_000 })
   assert.equal(catalog["gemini-4-neon"].api.npm, "@ai-sdk/google")
   assert.equal(catalog["gemini-4-neon"].api.url, "https://example.org/v1beta")
-  assert.deepEqual(catalog["gemini-4-neon"].limit, { context: 250_000, output: 65_000 })
+  assert.deepEqual(catalog["gemini-4-neon"].limit, { context: 1_000_000, output: 65_000 })
   assert.equal(catalog["gemini-4-neon"].rate, 0.5)
   assert.equal(catalog["claude-sonnet-4"].api.npm, "@ai-sdk/anthropic")
   assert.equal(catalog["claude-sonnet-4"].limit.context, 250_000)
@@ -36,7 +36,7 @@ test("所有线路默认使用 250K 上下文，各模型保留原生协议、�
   for (const route of data) assert.equal(JSON.stringify(catalog).includes(route.key), false)
 })
 
-test("旧账号缓存中的新模型和同名线路别名都采用 250K 上下文和 Codex 多代理 V1", async () => {
+test("旧账号缓存中的同名模型按各自线路选择上下文，保留 Codex 多代理 V1", async () => {
   const data = routes().slice(0, 2)
   for (const route of data) {
     route.models = [{ id: "future-model", context_window: 922_000, max_output_tokens: 32_000 }]
@@ -46,7 +46,8 @@ test("旧账号缓存中的新模型和同名线路别名都采用 250K 上下�
   const catalog = await hooks.provider.models({}, { auth, local: true })
   assert.deepEqual(Object.keys(catalog), ["future-model", "future-model@gemini-002"])
   for (const model of Object.values(catalog)) {
-    assert.deepEqual(model.limit, { context: 250_000, output: 32_000 })
+    const context = model.id === "future-model@gemini-002" ? 1_000_000 : 250_000
+    assert.deepEqual(model.limit, { context, output: 32_000 })
     assert.equal(model.multiAgentVersion, "v1")
   }
 })

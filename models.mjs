@@ -2,6 +2,12 @@ import { createHash } from "node:crypto"
 import { WebError } from "./routes.mjs"
 
 export const CONTEXT_WINDOW = 250_000
+export const GEMINI_CONTEXT_WINDOW = 1_000_000
+
+export function contextWindowFor(protocol) {
+  return protocol === "gemini" ? GEMINI_CONTEXT_WINDOW : CONTEXT_WINDOW
+}
+
 
 const sdk = { openai: "@ai-sdk/openai", anthropic: "@ai-sdk/anthropic", gemini: "@ai-sdk/google" }
 const allowedModel = /^[a-zA-Z0-9][a-zA-Z0-9_./:+-]{0,159}$/
@@ -162,7 +168,7 @@ export function nativeCatalog(routes, baseUrl) {
     result[id] = {
       id, name: model.id + " · " + route.name + rate,
       api: { id, url, npm }, provider: { api: url, npm },
-      limit: { context: CONTEXT_WINDOW, output }, reasoning: true, tool_call: true,
+      limit: { context: contextWindowFor(protocol), output }, reasoning: true, tool_call: true,
       // Codex V1 sends subagent tasks as text across Pirten routes.
       multiAgentVersion: "v1",
       modalities: { input: ["text"], output: ["text"] },

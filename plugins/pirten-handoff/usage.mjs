@@ -1,7 +1,7 @@
-import { HANDOFF_INPUT_TOKENS, HANDOFF_RESPONSES } from "./rules.mjs"
+import { SESSION_CALLS, handoffDue } from "./rules.mjs"
 
 const validId = value => typeof value === "string" && value.trim() !== ""
-const remember = (items, item) => [...items, item].slice(-HANDOFF_RESPONSES)
+const remember = (items, item) => [...items, item].slice(-SESSION_CALLS)
 
 // Hook events and Magpie's Codex catalogs both carry the provider-qualified slug.
 export function isPirtenModel(slug) {
@@ -13,56 +13,114 @@ export function isPirtenRoot(event) {
     !event.agent_id && !event.agent_type && (!event.thread_id || event.session_id === event.thread_id)
 }
 
+// A sampling attempt and an assistant reply are distinct. Retries can bill a
+// new request even when the eventual response ID has already been seen.
+function matchResponse(recent, responseId, requestId) {
+  return recent.find(entry => responseId && entry.responseId === responseId) ??
+    recent.find(entry => (!responseId || !entry.responseId) && entry.requestIds.includes(requestId))
+}
+
+function recordAttempt(previous, event, requestId, responseId) {
+  const recent = previous?.recent ?? []
+  const pending = previous?.pending ?? []
+  const match = matchResponse(recent, responseId, requestId)
+  const attempted = pending.find(entry => requestId
+    ? entry.requestId === requestId
+    : entry.responseId === responseId)
+  const knownRequest = attempted || recent.some(entry => entry.requestIds.includes(requestId))
+  const completed = event.status === "completed" && !event.error
+  const count = previous?.count ?? 0
+  const calls = previous?.calls ?? count
+
+  if (!completed) {
+    // A rejected request has no successful response to consume. A cancelled
+    // stream may already have put an assistant message or tool in the history.
+    if (!requestId || knownRequest) return previous
+    const partial = !match && (event.status === "cancelled" || event.status === "interrupted") &&
+      (Boolean(responseId) || event.token_usage?.output_tokens > 0)
+    return {
+      ...previous, sessionId: event.session_id, count, calls: calls + 1,
+      inputTokens: previous?.inputTokens ?? 0, recent,
+      pending: remember(pending, { requestId, responseId, partial }),
+    }
+  }
+
+  // A completion can arrive with just one ID, followed by the fully populated
+  // event. Filling in that missing ID must not consume a second call.
+  const isRetry = requestId && match?.requestIds.length > 0
+  const nextCalls = !knownRequest && (!match || isRetry) ? calls + 1 : calls
+  const resolvedId = responseId ?? match?.responseId ?? null
+  const requestIds = new Set(match?.requestIds)
+  if (requestId) requestIds.add(requestId)
+  const unresolved = pending.filter(entry => {
+    if (entry !== attempted && !(entry.partial && resolvedId && entry.responseId === resolvedId)) return true
+    requestIds.add(entry.requestId)
+    return false
+  })
+  const response = { responseId: resolvedId, requestIds: [...requestIds].slice(-SESSION_CALLS) }
+  if (match) {
+    if (resolvedId === match.responseId && requestIds.size === match.requestIds.length &&
+        unresolved.length === pending.length) return previous
+    return {
+      ...previous, calls: nextCalls, pending: unresolved,
+      recent: recent.map(entry => entry === match ? response : entry),
+    }
+  }
+
+  const input = event.token_usage?.input_tokens
+  const inputTokens = Number.isSafeInteger(input) && input >= 0 ? input : previous?.inputTokens ?? 0
+  // Only a new success can retire an old notice or review. Keep the session
+  // counters across tasks in the same chat, including after an upgrade.
+  const priorTurn = previous?.reviewTurn ?? (previous?.notified && previous.workTurn)
+  const newTurn = priorTurn && validId(event.turnId) && event.turnId !== priorTurn
+  const next = {
+    ...(newTurn ? undefined : previous),
+    sessionId: event.session_id,
+    recent: remember(recent, response),
+    pending: unresolved,
+    count: count + 1,
+    calls: Math.max(nextCalls, count + 1),
+    inputTokens,
+  }
+  if (!next.notified && validId(event.turnId)) next.workTurn = event.turnId
+  return next
+}
+
 export function recordDesktopUsage(previous, event) {
   if (!isPirtenRoot(event) || event.hook_event_name !== "PostModelRequest" ||
       event.thread_id !== event.session_id || event.kind !== "sampling" ||
-      event.status !== "completed" || event.error) return previous
+      !["completed", "failed", "cancelled", "interrupted"].includes(event.status)) return previous
   if (previous && previous.sessionId !== event.session_id) return previous
 
   const responseId = validId(event.response_id) ? event.response_id : null
   const requestId = validId(event.request_id) ? event.request_id : null
   if (!responseId && !requestId) return previous
 
-  const recent = previous?.recent ?? []
-  // The response ID wins. Pair request-only completions with later notifications
-  // that supply the response ID, including when a retry has a new request ID.
-  const match = recent.find(entry => responseId && entry.responseId === responseId) ??
-    recent.find(entry => (!responseId || !entry.responseId) && entry.requestIds.includes(requestId))
-  if (match) {
-    const addRequest = requestId && !match.requestIds.includes(requestId)
-    if (!addRequest && (!responseId || match.responseId)) return previous
-    const updated = {
-      responseId: responseId ?? match.responseId,
-      requestIds: addRequest ? remember(match.requestIds, requestId) : match.requestIds,
-    }
-    return { ...previous, recent: recent.map(entry => entry === match ? updated : entry) }
-  }
-
+  const next = recordAttempt(previous, event, requestId, responseId)
+  if (next === previous) return previous
+  const interrupted = new Set(next.pending.filter(entry => entry.partial)
+    .map(entry => entry.responseId ?? entry.requestId))
+  next.assistantTurns = next.count + interrupted.size
+  // A failed attempt, a duplicate, or a missing usage report must not apply
+  // a different model's input limit to the previous sample.
   const input = event.token_usage?.input_tokens
-  const inputTokens = Number.isSafeInteger(input) && input >= 0 ? input : previous?.inputTokens ?? 0
-  const count = (previous?.count ?? 0) + 1
-  // A user may resume after a review, a question or a failed handoff. Only
-  // a counted response in a new turn retires the previous notification.
-  const priorTurn = previous?.reviewTurn ?? (previous?.notified && previous.workTurn)
-  const newTurn = priorTurn && validId(event.turnId) && event.turnId !== priorTurn
-  const active = newTurn ? undefined : previous
-  const next = {
-    ...active,
-    sessionId: event.session_id,
-    recent: remember(recent, { responseId, requestIds: requestId ? [requestId] : [] }),
-    count,
-    inputTokens,
-    reached: active?.reached === true || count >= HANDOFF_RESPONSES || inputTokens >= HANDOFF_INPUT_TOKENS,
-  }
-  if (!next.notified && validId(event.turnId)) next.workTurn = event.turnId
+  const freshInput = next.count > (previous?.count ?? 0) && Number.isSafeInteger(input) && input >= 0
+  next.reached ||= handoffDue(next.calls, next.assistantTurns, freshInput ? input : 0, event.model)
   return next
 }
 
 export function claimDesktopHandoff(state, event) {
-  if (!state?.reached || state.notified || !isPirtenRoot(event) || state.sessionId !== event.session_id ||
+  if (!state || state.notified || !isPirtenRoot(event) || state.sessionId !== event.session_id ||
       (state.workTurn && event.turnId && state.workTurn !== event.turnId) ||
       !["PostToolUse", "Stop"].includes(event.hook_event_name)) {
     return { state, notify: false }
   }
-  return { state: { ...state, notified: true }, notify: true }
+  // Upgrades can resume just before a tool or Stop callback, without a new
+  // sample. Re-evaluate old counters with the new thresholds before claiming.
+  const calls = state.calls ?? state.count
+  const assistantTurns = state.assistantTurns ?? state.count
+  if (!state.reached && !handoffDue(calls, assistantTurns, 0, event.model)) {
+    return { state, notify: false }
+  }
+  return { state: { ...state, calls, assistantTurns, reached: true, notified: true }, notify: true }
 }

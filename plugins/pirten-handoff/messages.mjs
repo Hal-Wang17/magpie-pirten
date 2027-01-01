@@ -49,10 +49,12 @@ export function resumeMessage(id, wording = current) {
   ].join("\n")
 }
 
-export function handoffMessage({ count, inputTokens, notice, autoContinue }, wording = current) {
+export function handoffMessage({ count, calls, assistantTurns, inputTokens, notice, autoContinue }, wording = current) {
   return [
     label + " 请写入 HANDOFF.md，准备交接。",
-    "本窗口已成功生成 " + count + " 次，最近输入 " + inputTokens + " tokens。",
+    calls == null
+      ? "本窗口已成功生成 " + count + " 次，最近输入 " + inputTokens + " tokens。"
+      : "本窗口已观测 " + calls + " 次调用，估计 " + assistantTurns + " 轮助手回复，最近输入 " + inputTokens + " tokens。",
     "暂停新增工作，等现有工具结束，核对改动及真实测试结果。通过项目编辑工具在项目根目录写入 HANDOFF.md 并回读。",
     "第一行逐字使用下列交接标记，随后按顺序逐字使用以下五个二级标题，每节写入具体内容。" + wording.steps,
     marker(notice), ...headings,
@@ -94,6 +96,11 @@ export function isDesktopMessage(text) {
   if (typeof text !== "string" || !text.includes(label)) return false
   const id = text.match(/# HANDOFF · Pirten ([0-9a-f]{8}-[0-9a-f]{3})/)?.[1]
   if (!id) return false
+  const usage = text.match(/^本窗口已观测 (\d+) 次调用，估计 (\d+) 轮助手回复，最近输入 (\d+) tokens。$/m)
+  if (usage) {
+    const data = { notice: id, calls: Number(usage[1]), assistantTurns: Number(usage[2]), inputTokens: Number(usage[3]) }
+    return [true, false].some(autoContinue => text === handoffMessage({ ...data, autoContinue }))
+  }
   const stats = text.match(/^本窗口已成功生成 (\d+) 次，最近输入 (\d+) tokens。$/m)
   if (!stats) {
     return supportedWording.some(wording => text === resumeMessage(id, wording) || text === reviewMessage(id, wording))

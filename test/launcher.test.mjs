@@ -86,13 +86,13 @@ function answer(data) {
   }
 }
 
-test("第 80 次响应触发交接，第 81 次收尾，第 82 次写报告，新线程重置计数后由输入量触发", async t => {
+test("第 64 次响应触发交接，第 65 次收尾，第 66 次写报告，新线程重置计数后由输入量触发", async t => {
   function manyResponses({ send, response, finish }) {
     send("rawResponse/completed", { threadId: "other", responseId: "other", usage: { inputTokens: 200000 } })
-    for (let i = 1; i <= 79; i++) response(100, i)
+    for (let i = 1; i <= 63; i++) response(100, i)
     response(200000, 1)
-    response(100, 80)
-    response(100, 81)
+    response(100, 64)
+    response(100, 65)
     setImmediate(() => finish("收尾完成"))
   }
   function tokenUpdate({ send, response, finish }) {
@@ -147,19 +147,19 @@ test("第 80 次响应触发交接，第 81 次收尾，第 82 次写报告，�
     assert.match(server.turns[index + 1].additionalContext.instructions.value, /只读最后一条回复/)
   }
   assert.equal(await readFile(file, "utf8"), server.turns[4].additionalContext.progress.value)
-  assert.ok(logs.some(line => line.includes("已生成 80 次")))
+  assert.ok(logs.some(line => line.includes("估计 64 轮助手回复")))
   assert.ok(logs.some(line => line.includes("最近输入 200000")))
   assert.ok(!logs.join("").includes(report.goal))
   assert.equal(logs.at(-1), "任务已完成")
   assert.equal(server.listenerCount("notice"), 0)
 })
 
-test("79 次响应且最近输入 199999 时正常结束，即使累计输入很大也不创建交接文件", async t => {
+test("63 次响应且最近输入 199999 时正常结束，即使累计输入很大也不创建交接文件", async t => {
   const { run, server, cwd } = await fixture(t, ({ send, response, finish }) => {
     setImmediate(() => {
       send("thread/tokenUsage/updated", { tokenUsage: { total: { inputTokens: 999999 }, last: { inputTokens: 4500 } } })
-      for (let i = 1; i < 79; i++) response(180000, i)
-      response(199999, 79)
+      for (let i = 1; i < 63; i++) response(180000, i)
+      response(199999, 63)
       finish("本次任务完成")
     })
   })
@@ -168,13 +168,13 @@ test("79 次响应且最近输入 199999 时正常结束，即使累计输入很
   assert.deepEqual(await readdir(cwd), [])
 })
 
-test("完成通知先于第 80 次响应或最后输入用量，仍然交接且跳过已结束轮次的收尾指令", async t => {
+test("完成通知先于第 64 次响应或最后输入用量，仍然交接且跳过已结束轮次的收尾指令", async t => {
   const completed = answer({ ...report, status: "completed" })
   for (const step of [
     ({ response, finish }) => {
-      for (let i = 1; i <= 79; i++) response(500, i)
+      for (let i = 1; i <= 63; i++) response(500, i)
       finish("完成最后一次生成")
-      setImmediate(() => response(500, 80))
+      setImmediate(() => response(500, 64))
     },
     ({ send, response, finish }) => {
       response(199999)
@@ -279,7 +279,7 @@ test("最终响应与交接指令相撞，完成或需要用户输入时保存�
   }
 })
 
-test("收尾最多追加 3 次响应且须在第 81 次内结束，报告只能响应一次且禁止调用工具", async t => {
+test("收尾最多追加 3 次响应且须在第 65 次内结束，报告只能响应一次且禁止调用工具", async t => {
   function cleanup({ response, finish }) {
     response(200000)
     for (let i = 2; i <= 4; i++) response(200000, i)
@@ -290,7 +290,7 @@ test("收尾最多追加 3 次响应且须在第 81 次内结束，报告只能�
   assert.equal(valid.server.steers.length, 1)
   for (const [reason, ...steps] of [
     [/持续生成/, ({ response, finish }) => {
-      for (let i = 1; i <= 82; i++) response(100, i)
+      for (let i = 1; i <= 66; i++) response(100, i)
       finish("超过收尾次数上限")
     }],
     [/持续生成/, ({ response, finish }) => {
@@ -389,4 +389,17 @@ test("缺少计数、压缩、模型切换、失败和用户中断均停止，�
   const denied = await fixture(t, ({ response }) => response(200000))
   denied.server.onSteer = () => { throw new Error("指令被拒绝") }
   await assert.rejects(denied.run(), /指令被拒绝/)
+})
+
+test("启动器只计算本线程本轮的重试，第 76 次调用开始收尾", async t => {
+  const { server, run, logs } = await fixture(t, ({ send, response, finish }) => {
+    send("error", { threadId: "unrelated", willRetry: true })
+    send("error", { turnId: "unrelated", willRetry: true })
+    for (let i = 0; i < 13; i++) send("error", { willRetry: true })
+    for (let i = 1; i <= 63; i++) response(100, i)
+    setImmediate(() => finish("已收尾"))
+  }, answer({ ...report, status: "completed" }))
+  assert.equal(await run(), "completed")
+  assert.equal(server.steers.length, 1)
+  assert.ok(logs.some(line => line.includes("76 次调用，估计 63 轮助手回复")))
 })

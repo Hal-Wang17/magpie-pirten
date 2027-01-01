@@ -5,7 +5,7 @@ import { redactErrorText } from "./redaction.mjs"
 const DAY = 86_400_000
 const BEIJING = 8 * 3_600_000
 const daily = /(?:今日|今天|每日|当日)的?(?:免费)?(?:额度|配额)(?:已经?)?(?:用完|用尽|耗尽)/
-const sessionFull = /(?:当前|本|单)会话\s*(?:累计(?:调用)?)?(?:已达(?:到)?)?\s*100\s*(轮|次)(?:的)?上限/
+const sessionFull = /(?:当前|本|单)会话\s*(?:累计(?:调用)?)?(?:已达(?:到)?)?\s*(80|95|100)\s*(轮|次)(?:调用)?(?:的)?上限/
 const unsafeMessage = /^[ \t]*(?:<|data:|event:)|[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]/im
 const dailyReplies = new WeakSet()
 const boundMessages = new WeakMap()
@@ -157,16 +157,18 @@ function dailyResponse(response, data, detail, bound, now) {
 
 export async function pirtenResponse(response, bound, routeKey, signal) {
   const status = response?.status
-  if (!response?.body || status < 400 || (!bound && status !== 400 && status !== 429)) return response
+  if (!response?.body || status < 400 || (!bound && status !== 400 && status !== 422 && status !== 429)) return response
   const now = Date.now()
   const data = await readError(response, signal).catch(() => undefined)
   const detail = errorDetail(data)
   if (!detail || unsafeMessage.test(detail.message)) return response
   let message = detail.message
   if (status === 429 && daily.test(message)) return dailyResponse(response, data, detail, bound, now)
-  const match = status === 400 && sessionFull.exec(message)
+  const match = (status === 400 || status === 422) && sessionFull.exec(message)
   if (match) {
-    const count = match[1] === "次" ? "累计调用 100 次，跨日不清零，重发也可能计次" : "达到 100 轮，工具调用也可能计入轮次"
+    const count = match[2] === "次"
+      ? "累计调用 " + match[1] + " 次，跨日不清零，重发也可能计次"
+      : "达到 " + match[1] + " 轮，工具调用也可能计入轮次"
     // The gateway treats “上限” in a 400 as an account-wide quota.
     message = "本会话已" + count + "。请新建独立聊天继续，原聊天换窗无法重置计数。"
     response = replaceError(response, { error: { type: "invalid_request_error", code: "pirten_session_full", message } })

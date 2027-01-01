@@ -548,3 +548,20 @@ test("取消错误副本读取时不转达截断的正文", { timeout: 5000 }, a
   assert.match(error.message, /HTTP 503/)
   assert.doesNotMatch(error.message, /未读完/)
 })
+
+test("新会话限制兼容 400 与 422，保留服务端实际轮数和调用数", async t => {
+  const { client } = await setup(t)
+  for (const [status, message, unit] of [
+    [422, "当前会话已达 80 轮上限，请新开会话继续。", "80 轮"],
+    [400, "本会话累计调用已达 95 次上限，跨日不清零。", "95 次"],
+    [422, "单会话已达到 95 次调用上限。", "95 次"],
+  ]) {
+    const send = await client("A", () => Response.json({ error: { message } }, { status }))
+    const response = await send()
+    assert.equal(response.status, status)
+    const { error } = await response.json()
+    assert.equal(error.code, "pirten_session_full")
+    assert.ok(error.message.includes(unit))
+    assert.doesNotMatch(error.message, /100|额度/)
+  }
+})

@@ -186,7 +186,7 @@ async function handoff(event, state, digest, cwd, directory, settingsPath, launc
     }
     const sessionId = hash(id)
     const target = stateFile(directory, sessionId, cwd)
-    const initial = { sessionId, count: 0, inputTokens: 0, reached: false, recent: [], resume: { id: notice, digest } }
+    const initial = { sessionId, count: 0, calls: 0, assistantTurns: 0, inputTokens: 0, reached: false, recent: [], resume: { id: notice, digest } }
     // A replay or a nonempty destination must never launch a second turn.
     await writeFile(target, JSON.stringify(initial), { flag: "wx", mode: 0o600 })
     await saveState(file, { ...state, transferred: true })

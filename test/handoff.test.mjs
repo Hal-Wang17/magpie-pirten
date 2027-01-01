@@ -11,17 +11,17 @@ async function project(t) {
   return cwd
 }
 
-test("第 80 个不同的响应触发交接，重复响应不更新用量", () => {
+test("第 64 个不同的响应触发交接，重复响应不更新用量", () => {
   const usage = new SessionUsage()
   const record = (responseId, inputTokens) =>
     usage.record("rawResponse/completed", { responseId, usage: { inputTokens } })
-  for (let i = 1; i <= 79; i++) record(String(i), 5000)
+  for (let i = 1; i <= 63; i++) record(String(i), 5000)
   record("1", 200000)
-  assert.equal(usage.responses.size, 79)
+  assert.equal(usage.responses.size, 63)
   assert.equal(usage.inputTokens, 5000)
   assert.equal(usage.reached, false)
-  record("80", 10)
-  assert.equal(usage.responses.size, 80)
+  record("64", 10)
+  assert.equal(usage.responses.size, 64)
   assert.equal(usage.reached, true)
   assert.throws(() => record(undefined, 10), /响应 ID/)
 })
@@ -106,4 +106,26 @@ test("项目锁拒绝重入，成功和异常后均释放", async t => {
   assert.equal(value, 42)
   await assert.rejects(withProjectLock(cwd, async () => { throw new Error("任务中断") }), /任务中断/)
   assert.deepEqual(await readdir(cwd), [])
+})
+
+test("独立会话在第 76 次可见调用或第 64 轮助手回复交接", () => {
+  const usage = new SessionUsage("pirten/gpt-test")
+  for (let i = 1; i <= 13; i++) usage.record("error", { willRetry: true })
+  usage.record("error", { willRetry: false })
+  for (let i = 1; i <= 62; i++) usage.record("rawResponse/completed", { responseId: String(i) })
+  assert.equal(usage.calls, 75)
+  assert.equal(usage.assistantTurns, 62)
+  assert.equal(usage.reached, false)
+  usage.record("rawResponse/completed", { responseId: "63" })
+  assert.equal(usage.calls, 76)
+  assert.equal(usage.assistantTurns, 63)
+  assert.equal(usage.reached, true)
+})
+
+test("会话使用当前模型的 80% 输入限额，累计用量不触发", () => {
+  const usage = new SessionUsage("pirten/gemini-4-neon-high@route")
+  usage.record("thread/tokenUsage/updated", { tokenUsage: { last: { inputTokens: 799999 }, total: { inputTokens: 900000 } } })
+  assert.equal(usage.reached, false)
+  usage.record("rawResponse/completed", { responseId: "boundary", usage: { inputTokens: 800000 } })
+  assert.equal(usage.reached, true)
 })
