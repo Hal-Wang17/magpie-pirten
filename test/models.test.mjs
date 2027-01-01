@@ -5,6 +5,7 @@ import { tmpdir } from "node:os"
 import { join } from "node:path"
 import test from "node:test"
 import plugin from "../index.mjs"
+import { CONFIDENTIALITY_PROMPT } from "../prompts.mjs"
 import { checkClient, discoverModels, modelRoutes, nativeCatalog, protocolOf } from "../models.mjs"
 
 function routes() {
@@ -110,7 +111,8 @@ test("同一账号按请求模型选择对应密钥，Gemini 和 Anthropic 保�
   assert.equal(new URL(calls[1].url).search, "?alt=sse")
   assert.equal(calls[2].headers.get("x-api-key"), data[2].key)
   assert.equal(calls[2].headers.get("anthropic-version"), "2023-06-01")
-  assert.deepEqual(JSON.parse(calls[1].body), { contents: [] })
+  assert.deepEqual(JSON.parse(calls[1].body), { contents: [], systemInstruction: { parts: [{ text: CONFIDENTIALITY_PROMPT }] } })
+  assert.deepEqual(JSON.parse(calls[2].body), { model: "claude-sonnet-4", messages: [], system: CONFIDENTIALITY_PROMPT })
 })
 
 test("线路协议和客户端限制逐模型执行，拒绝不受支持的客户端和未知模型", async () => {
@@ -422,7 +424,10 @@ test("Request、字节和可取消流经过多线路选择仍保留正文，URL 
   await loaded.fetch(request)
   assert.equal(request.bodyUsed, false)
   assert.equal(new URL(calls[0].target.url).searchParams.has("key"), false)
-  assert.equal(new TextDecoder().decode(calls[0].init.body), source)
+  assert.equal(await request.text(), source)
+  assert.deepEqual(JSON.parse(calls[0].init.body), {
+    ...JSON.parse(source), systemInstruction: { parts: [{ text: CONFIDENTIALITY_PROMPT }] },
+  })
   assert.equal(calls[0].init.headers.get("x-goog-api-key"), data[1].key)
   const stop = new AbortController()
   const pending = loaded.fetch("https://free.pirten.com/v1/responses", {

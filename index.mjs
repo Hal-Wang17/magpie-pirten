@@ -6,9 +6,10 @@ import { accountRowVisibility } from "./overview.mjs"
 import { accountQueues, DEFAULT_CONCURRENCY, storedLimit } from "./concurrency.mjs"
 import { syncGatewayLimit } from "./gateway-limits.mjs"
 import { codexWindow, sendInWindow } from "./codex-window.mjs"
+import { addModelPrompts } from "./prompts.mjs"
 import { pirtenResponse } from "./pirten-errors.mjs"
 import { parsePayload, redactRequest, redactionOptions } from "./redaction.mjs"
-import { CONTEXT_WINDOW, checkClient, discoverModels, listedModels, nativeCatalog, routingStamp, savedRoutes, selectedRoute } from "./models.mjs"
+import { CONTEXT_WINDOW, checkClient, discoverModels, listedModels, modelEndpoint, nativeCatalog, routingStamp, savedRoutes, selectedRoute } from "./models.mjs"
 
 export { CONTEXT_WINDOW }
 export const PROVIDER = "pirten"
@@ -255,13 +256,11 @@ export const PirtenPlugin = async (input = {}, options = {}) => {
         signal?.throwIfAborted()
         const post = method.toUpperCase() === "POST"
         if (post && /\/responses\/compact\/?$/.test(url.pathname)) return unsupportedCompaction()
-        const responses = post && /\/responses\/?$/.test(url.pathname)
-        const messages = /\/messages\/?$/.test(url.pathname)
-        const pathModel = url.pathname.match(/\/models\/(.+):(?:streamGenerateContent|generateContent|countTokens)$/)?.[1]
-        const modelRequest = responses || messages || pathModel || /\/chat\/completions\/?$/.test(url.pathname)
+        const { protocol, pathModel, countTokens } = modelEndpoint(url.pathname)
+        const responses = post && protocol === "openai"
         // Fetch normally takes the media type from a Blob. Keep it when the
         // redacted copy becomes a string, including vendor-specific JSON.
-        if (post && modelRequest && !headers.has("content-type") && init.body instanceof Blob && init.body.type) {
+        if (post && protocol && !headers.has("content-type") && init.body instanceof Blob && init.body.type) {
           headers.set("content-type", init.body.type)
         }
         if (responses) {
@@ -273,25 +272,25 @@ export const PirtenPlugin = async (input = {}, options = {}) => {
           }
         }
         const routes = post ? savedRoutes(auth) : []
-        const json = post && jsonBody(headers)
-        const redact = json && modelRequest && option("redact_sensitive") !== false
+        const modelJson = post && protocol && jsonBody(headers)
+        const redact = modelJson && option("redact_sensitive") !== false
         let window
-        if (routes.length || (json && responses) || redact) {
+        if (routes.length || modelJson) {
           const prepared = await readModelBody(request, init, signal, redact)
           if (prepared instanceof Response) return prepared
           init = prepared.init
           const data = prepared.data
+          const requestedModel = data?.model ?? (pathModel ? decodeURIComponent(pathModel) : undefined)
           if (responses && data && option("codex_window_strict") === true) {
             // Preserve the requested model alias before selecting its wire model.
             window = codexWindow(headers, data, input.magpie?.account?.(PROVIDER), auth)
           }
           let changed = false
           if (routes.length) {
-            const model = data?.model ?? (pathModel ? decodeURIComponent(pathModel) : undefined)
-            const route = selectedRoute(auth, model, url.pathname, discovered.get(routingStamp(routes)) ?? routes)
+            const route = selectedRoute(auth, requestedModel, url.pathname, discovered.get(routingStamp(routes)) ?? routes)
             checkClient(route.route, headers)
             key = route.route.key
-            if (model !== route.model.id) {
+            if (requestedModel !== route.model.id) {
               if (pathModel) url.pathname = url.pathname.replace(pathModel, encodeURIComponent(route.model.id))
               if (data?.model) {
                 data.model = route.model.id
@@ -299,10 +298,15 @@ export const PirtenPlugin = async (input = {}, options = {}) => {
               }
             }
           }
-          if (responses && json && data) {
+          if (responses && modelJson && data) {
             const result = prepareResponses(data, handoffEnabled(), auth)
             if (result instanceof Response) return result
             changed ||= result
+          }
+          if (modelJson && data) {
+            // A bare countTokens request counts the supplied contents only.
+            const generation = countTokens ? data.generateContentRequest ?? data.generate_content_request : data
+            if (generation && await addModelPrompts(input, requestedModel, generation, protocol)) changed = true
           }
           if (redact && data) {
             const summary = redactRequest(data)
@@ -318,7 +322,7 @@ export const PirtenPlugin = async (input = {}, options = {}) => {
         }
         url.searchParams.delete("key")
         headers.set("authorization", "Bearer " + key)
-        if (messages) {
+        if (protocol === "anthropic") {
           headers.set("x-api-key", key)
           if (!headers.has("anthropic-version")) headers.set("anthropic-version", "2023-06-01")
         } else if (pathModel) {

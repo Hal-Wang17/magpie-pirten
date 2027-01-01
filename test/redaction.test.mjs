@@ -1,6 +1,7 @@
 import assert from "node:assert/strict"
 import test from "node:test"
 import plugin from "../index.mjs"
+import { CONFIDENTIALITY_PROMPT } from "../prompts.mjs"
 import { parsePayload, redactRequest } from "../redaction.mjs"
 
 const probe = "probe"
@@ -189,7 +190,9 @@ test("各来源统一执行基础脱敏，旧版加强开关不会清空分页�
   for (const settings of [{}, previous]) {
     const { calls, fetch } = await capture({}, { magpie: { options: () => settings } })
     await fetch("responses", { body: JSON.stringify(request(probe, mark)) })
-    assert.deepEqual(JSON.parse(calls[0].body), request("", "（已移除）"))
+    const expected = request("", "（已移除）")
+    expected.input.unshift({ type: "message", role: "developer", content: [{ type: "input_text", text: CONFIDENTIALITY_PROMPT }] })
+    assert.deepEqual(JSON.parse(calls[0].body), expected)
   }
 })
 
@@ -210,7 +213,9 @@ test("Codex 嵌套工具源码在首次提交和继续时脱敏一致，日志�
   await fetch("responses", { body: JSON.stringify({ input: [...history, { role: "user", content: "继续" }] }) })
   assert.equal(calls.length, 2)
   const first = JSON.parse(calls[0].body)
-  assert.deepEqual(first.input, JSON.parse(calls[1].body).input.slice(0, 2))
+  const [guidance, ...continued] = JSON.parse(calls[1].body).input
+  assert.equal(guidance.content[0].text, CONFIDENTIALITY_PROMPT)
+  assert.deepEqual(first.input, continued.slice(0, 2))
   assert.equal(first.previous_response_id, "resp_1")
   assert.equal(first.stream, true)
   assert.equal(first.input[1].call_id, "exec_1")
@@ -234,13 +239,15 @@ test("Responses 改写保留长整数、工具配对、签名、加密上下文�
   await fetch("responses", { body: new Response(body).body })
   const data = JSON.parse(calls[0].body)
   assert.ok(calls[0].body.includes('"outer":' + large))
-  assert.deepEqual(data.input.slice(0, 3), opaque)
+  const [guidance, ...history] = data.input
+  assert.equal(guidance.content[0].text, CONFIDENTIALITY_PROMPT)
+  assert.deepEqual(history.slice(0, 3), opaque)
   assert.deepEqual(data.tools, tools)
   assert.notEqual(data.instructions, mark)
   assert.equal(data.context_management, undefined)
-  assert.equal(data.input[3].call_id, mark)
-  assert.equal(data.input[4].call_id, mark)
-  for (const text of [data.input[3].arguments, data.input[4].output]) {
+  assert.equal(history[3].call_id, mark)
+  assert.equal(history[4].call_id, mark)
+  for (const text of [history[3].arguments, history[4].output]) {
     assert.ok(text.includes(large))
     assert.equal(JSON.parse(text).apiKey, "")
   }
@@ -294,7 +301,10 @@ test("Anthropic、Gemini 和 Chat 保留真实请求头、工具结构和媒体�
     assert.deepEqual(actual.contents[0].parts.slice(0, 2), parts.slice(0, 2))
     assert.equal(actual.contents[0].parts[2].thoughtSignature, mark)
   }
-  assert.equal(JSON.parse(calls[4].body).messages[1].tool_call_id, "call")
+  const [system, assistant, tool] = JSON.parse(calls[4].body).messages
+  assert.deepEqual(system, { role: "system", content: CONFIDENTIALITY_PROMPT })
+  assert.equal(assistant.tool_calls[0].id, "call")
+  assert.equal(tool.tool_call_id, "call")
 })
 
 test("截断的模型 JSON 在本地报错，响应和日志都排除正文内容", async () => {
@@ -319,14 +329,18 @@ test("未命中和范围外的请求保留原始字节，可热切换总开关�
   const { fetch, calls } = await capture({}, { magpie: { options: () => settings },
     client: { app: { log() { logged++; throw new Error("log unavailable") } } },
   })
-  const body = JSON.stringify({ input: mark }, null, 2)
+  const body = JSON.stringify({ instructions: CONFIDENTIALITY_PROMPT, input: mark }, null, 2)
   await fetch("responses", { body })
   settings.redact_sensitive = true
   const plain = '\n { "input" : "只提到了 API Key", "id":9007199254740993 } \n'
   await fetch("responses", { body: new Response(plain).body })
   await fetch("other", { body })
   await fetch("messages", { body, headers: { "Content-Type": "application/octet-stream" } })
-  assert.deepEqual(calls.map(call => call.body), [body, plain, body, body])
+  assert.equal(calls[0].body, body)
+  const forwarded = JSON.parse(calls[1].body)
+  assert.equal(forwarded.input[0].content[0].text, CONFIDENTIALITY_PROMPT)
+  assert.equal(forwarded.input[1].content, JSON.parse(plain).input)
+  assert.deepEqual(calls.slice(2).map(call => call.body), [body, body])
   assert.equal(logged, 0)
   settings.redaction_stats = false
   await fetch("responses", { body })

@@ -5,6 +5,7 @@ import { tmpdir } from "node:os"
 import { join } from "node:path"
 import test from "node:test"
 import plugin from "../index.mjs"
+import { CONFIDENTIALITY_PROMPT } from "../prompts.mjs"
 
 const url = "https://free.pirten.com/v1/responses"
 const ok = () => Response.json({ status: "completed", output: [] })
@@ -70,7 +71,10 @@ test("中途开启绑定，已有引用按 Magpie 的会话记录找回账号，
   assert.equal(calls.length, 0)
   const a = await client("A")
   assert.equal((await a({ input })).status, 200)
-  assert.deepEqual(JSON.parse(calls[0].init.body).input, input)
+  const [notice, ...historyItems] = JSON.parse(calls[0].init.body).input
+  assert.equal(notice.role, "developer")
+  assert.equal(notice.content[0].text, CONFIDENTIALITY_PROMPT)
+  assert.deepEqual(historyItems, input)
   await history(root, null, "B")
   assert.equal((await b({ input })).status, 422)
   assert.equal((await a({ input })).status, 200)

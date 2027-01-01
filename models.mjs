@@ -177,13 +177,21 @@ export function routingStamp(routes) {
   return createHash("sha256").update(JSON.stringify(routes)).digest("hex")
 }
 
+export function modelEndpoint(path) {
+  if (/\/responses\/?$/.test(path)) return { protocol: "openai" }
+  if (/\/messages\/?$/.test(path)) return { protocol: "anthropic" }
+  if (/\/chat\/completions\/?$/.test(path)) return { protocol: "chat" }
+  const gemini = path.match(/\/models\/(.+):(streamGenerateContent|generateContent|countTokens)\/?$/)
+  if (gemini) return { protocol: "gemini", pathModel: gemini[1], countTokens: gemini[2] === "countTokens" }
+  return {}
+}
+
 export function selectedRoute(auth, model, path, listedRoutes = savedRoutes(auth)) {
   const routes = listedRoutes
   if (!routes.length) return
   const selected = modelRoutes(routes).get(model)
   if (!selected) throw new WebError("当前账号未提供此模型的线路，请刷新模型列表或重新登录")
-  const protocol = /\/models\/[^?]+:(?:streamGenerateContent|generateContent|countTokens)$/.test(path)
-    ? "gemini" : /\/messages\/?$/.test(path) ? "anthropic" : /\/chat\/completions\/?$/.test(path) ? "chat" : "openai"
+  const { protocol = "openai" } = modelEndpoint(path)
   if (selected.protocol !== protocol) throw new WebError("此模型需要使用其原生协议，请刷新模型列表并选择对应模型")
   return selected
 }
