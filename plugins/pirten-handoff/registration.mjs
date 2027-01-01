@@ -9,6 +9,8 @@ import { AppServer } from "../../app-server.mjs"
 import { readConfigObject, saveConfig } from "../../config-file.mjs"
 import { WebError } from "../../routes.mjs"
 import { catalogNames, catalogPlan, catalogReport } from "./catalog.mjs"
+import { readLimitCache, rulesDirectory } from "./limits-sync.mjs"
+import { limitsReport } from "./public-limits.mjs"
 
 const run = promisify(execFile)
 const events = {
@@ -277,10 +279,10 @@ export function handoffManager(directory, enabled, {
       const state = await registration()
       const status = await inspectCodex(signal)
       if (id === check.id) {
-        if (!state.complete) {
-          return { message: state.count ? "交接钩子需要修复，请刷新卡片后点「修复 Codex 交接」。" : "尚未安装，请点「安装 Codex 交接」。" }
-        }
-        return { message: report(status, command(), enabled(), await catalogPlan(home)) }
+        const rules = limitsReport(await readLimitCache(rulesDirectory(home)))
+        const missing = state.count ? "交接钩子需要修复，请刷新卡片后点「修复 Codex 交接」。" : "尚未安装，请点「安装 Codex 交接」。"
+        const message = state.complete ? report(status, command(), enabled(), await catalogPlan(home)) : missing
+        return { message: message + "\n" + rules }
       }
 
       const { hooksChanged, catalogChanged } = await change("install", signal)

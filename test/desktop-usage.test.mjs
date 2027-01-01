@@ -51,7 +51,7 @@ test("桌面端优先按响应去重，缺失时按请求去重，支持 JSON �
   Object.freeze(event.token_usage)
   const first = recordDesktopUsage(null, Object.freeze(event))
   assert.deepEqual(first, {
-    sessionId: "s1", count: 1, calls: 1, assistantTurns: 1, pending: [], inputTokens: 10, reached: false,
+    sessionId: "s1", count: 1, calls: 1, assistantTurns: 1, pending: [], inputTokens: 10, inputFamily: "gpt", reached: false,
     recent: [{ responseId: "r1", requestIds: ["q1"] }],
   })
   const state = JSON.parse(JSON.stringify(first))
@@ -273,4 +273,24 @@ test("切换到 GPT 时，缺失用量的事件和工具回调不能误用 Gemin
   assert.equal(next.reached, false)
   assert.equal(claimDesktopHandoff(next, { hook_event_name: "Stop", session_id: "s1", model: "pirten/gpt-test" }).notify, false)
   assert.equal(persist(next, desktopEvent("gpt-2", 200000)).reached, true)
+})
+
+test("动态规则按模型使用各自的 80% 交接点", () => {
+  const limits = {
+    gpt: { calls: 100, assistantTurns: 100, inputTokens: 200_500 },
+    gemini: { calls: 140, assistantTurns: 140, inputTokens: 800_000 },
+  }
+  let gemini
+  for (let i = 1; i <= 111; i++) {
+    gemini = recordDesktopUsage(gemini, desktopEvent("gemini-" + i, 0, { model: "pirten/gemini-test" }), limits)
+  }
+  assert.equal(gemini.reached, false)
+  gemini = recordDesktopUsage(gemini, desktopEvent("gemini-112", 0, { model: "pirten/gemini-test" }), limits)
+  assert.equal(gemini.reached, true)
+
+  let gpt
+  for (let i = 1; i <= 79; i++) gpt = recordDesktopUsage(gpt, desktopEvent("gpt-" + i, 0), limits)
+  assert.equal(gpt.reached, false)
+  gpt = recordDesktopUsage(gpt, desktopEvent("gpt-80", 0), limits)
+  assert.equal(gpt.reached, true)
 })

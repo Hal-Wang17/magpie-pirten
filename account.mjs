@@ -187,7 +187,7 @@ function snapshotCard(card, metadata) {
 export function webAccount({
   fetchImpl = globalThis.fetch, apiOrigin = site, dashboard = readDashboardPage,
   chromeOpen, chromeImport, discover = async routes => routes,
-  accountSlot, onQuality, showAccountRow = () => true,
+  accountSlot, onQuality, onLogin, showAccountRow = () => true,
 } = {}) {
   const readings = new Map()
   const pending = new Map()
@@ -281,6 +281,7 @@ export function webAccount({
   function finish(outcome) {
     const results = savedResults(outcome)
     if (!results.length) return outcome?.type === "failed" ? outcome : { type: "failed", error: "未能读取可用线路，请重新登录" }
+    onLogin?.()
     return results[0]
   }
 

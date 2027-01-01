@@ -1,22 +1,41 @@
 import { contextWindowFor, protocolOf } from "../../models.mjs"
 
+// Only used before the first verified sync. Keep the legacy exports for callers
+// that import the original offline thresholds directly.
 export const SESSION_CALLS = 95
 export const SESSION_ASSISTANT_TURNS = 80
-const threshold = limit => Math.ceil(limit * 80 / 100)
-export const HANDOFF_CALLS = threshold(SESSION_CALLS)
-export const HANDOFF_ASSISTANT_TURNS = threshold(SESSION_ASSISTANT_TURNS)
-// Compatibility for users of the launcher module's original GPT exports.
-export const HANDOFF_RESPONSES = HANDOFF_ASSISTANT_TURNS
-export const HANDOFF_INPUT_TOKENS = threshold(contextWindowFor("openai"))
+function offlineLimits(protocol) {
+  return Object.freeze({
+    calls: SESSION_CALLS, assistantTurns: SESSION_ASSISTANT_TURNS, inputTokens: contextWindowFor(protocol),
+  })
+}
+export const DEFAULT_LIMITS = Object.freeze({ gpt: offlineLimits("openai"), gemini: offlineLimits("gemini") })
 
-export function handoffInputTokens(model) {
+export function familyOf(model) {
   const [id, route] = String(model ?? "").replace(/^pirten\//, "").split("@", 2)
-  return threshold(contextWindowFor(protocolOf(id, { name: route })))
+  return protocolOf(id, { name: route }) === "gemini" ? "gemini" : "gpt"
 }
 
-export function handoffDue(calls, assistantTurns, inputTokens, model) {
-  return calls >= HANDOFF_CALLS || assistantTurns >= HANDOFF_ASSISTANT_TURNS ||
-    inputTokens >= handoffInputTokens(model)
+const threshold = limit => Math.ceil(limit * 80 / 100)
+export function handoffThresholds(model, limits = DEFAULT_LIMITS) {
+  const { calls, assistantTurns, inputTokens } = limits[familyOf(model)]
+  return {
+    calls: threshold(calls), assistantTurns: threshold(assistantTurns), inputTokens: threshold(inputTokens),
+  }
+}
+
+export const HANDOFF_CALLS = threshold(SESSION_CALLS)
+export const HANDOFF_ASSISTANT_TURNS = threshold(SESSION_ASSISTANT_TURNS)
+export const HANDOFF_RESPONSES = HANDOFF_ASSISTANT_TURNS
+export const HANDOFF_INPUT_TOKENS = threshold(DEFAULT_LIMITS.gpt.inputTokens)
+
+export function handoffInputTokens(model, limits) {
+  return handoffThresholds(model, limits).inputTokens
+}
+
+export function handoffDue(calls, assistantTurns, inputTokens, model, limits) {
+  const point = handoffThresholds(model, limits)
+  return calls >= point.calls || assistantTurns >= point.assistantTurns || inputTokens >= point.inputTokens
 }
 
 export const RESUME = "阅读 HANDOFF.md 继续执行"

@@ -1,28 +1,16 @@
 import { createHash, randomUUID } from "node:crypto"
-import { lstat, mkdir, open, readFile, rename, unlink, writeFile } from "node:fs/promises"
+import { lstat, mkdir, open, readFile, unlink, writeFile } from "node:fs/promises"
 import { isAbsolute, join, resolve } from "node:path"
 import { setTimeout as delay } from "node:timers/promises"
 import { completedMarker, handoffMessage, headings, marker, reviewMessage, transferMarker } from "./messages.mjs"
+import { readRegularFile, saveState } from "./state-file.mjs"
+import { readLimitCache } from "./limits-sync.mjs"
 import { transferSession } from "./session.mjs"
 import { claimDesktopHandoff, isPirtenRoot, recordDesktopUsage } from "./usage.mjs"
 
 const hash = value => createHash("sha256").update(value).digest("hex")
 const stop = reason => ({ continue: false, stopReason: reason })
 const context = (hookEventName, additionalContext) => ({ hookSpecificOutput: { hookEventName, additionalContext } })
-
-async function readRegularFile(path, maxBytes) {
-  const info = await lstat(path).catch(() => null)
-  if (!info?.isFile() || info.nlink !== 1 || info.size > maxBytes) return
-  const file = await open(path, "r").catch(() => null)
-  if (!file) return
-  try {
-    const stat = await file.stat()
-    if (stat.dev !== info.dev || stat.ino !== info.ino || stat.size !== info.size) return
-    return await file.readFile("utf8")
-  } finally {
-    await file.close()
-  }
-}
 
 // The desktop hooks run outside Magpie. Read only its saved provider options,
 // including an explicit false even when a project used to opt in locally.
@@ -89,10 +77,10 @@ async function finalReview(state, event, cwd) {
   }
 }
 
-async function advance(state, event, cwd, options) {
+async function advance(state, event, cwd, options, limits) {
   const name = event.hook_event_name
   if (state?.transferred || (state?.failed && name !== "PostModelRequest")) return {}
-  if (name === "PostModelRequest") return { next: recordDesktopUsage(state, event) }
+  if (name === "PostModelRequest") return { next: recordDesktopUsage(state, event, limits) }
   if (!state) return {}
   if (name === "PreToolUse") {
     if (!state.notified) return {}
@@ -125,7 +113,7 @@ async function advance(state, event, cwd, options) {
       }
     }
   }
-  const claim = claimDesktopHandoff(state, event)
+  const claim = claimDesktopHandoff(state, event, limits)
   if (!claim.notify) return name === "Stop" ? finalReview(state, event, cwd) : {}
   const next = {
     ...claim.state, notice: randomUUID().slice(0, 12), notifiedAt: state.count,
@@ -164,16 +152,6 @@ function stateFile(directory, sessionId, cwd) {
   return join(directory, hash(sessionId + "\n" + resolve(cwd)) + ".json")
 }
 
-async function saveState(file, state) {
-  const temp = file + "." + randomUUID() + ".tmp"
-  try {
-    await writeFile(temp, JSON.stringify(state), { flag: "wx", mode: 0o600 })
-    await rename(temp, file)
-  } finally {
-    await unlink(temp).catch(() => {})
-  }
-}
-
 async function handoff(event, state, digest, cwd, directory, settingsPath, launch) {
   const notice = state.notice
   const job = { cwd, model: event.model, sourceId: event.session_id, notice }
@@ -208,7 +186,7 @@ async function handoff(event, state, digest, cwd, directory, settingsPath, launc
   return { decision: "block", reason: "[pirten-handoff 自动指令] 在原聊天只向用户转达以下结果和完整链接，然后结束本轮，勿再执行任务或修改交接文件。\n" + message }
 }
 
-export async function handleHook(event, directory, settingsPath, launch = transferSession) {
+export async function handleHook(event, directory, settingsPath, launch = transferSession, loadRules = readLimitCache) {
   if (!isPirtenRoot(event) || event.tool_target_is_remote) return
   const name = event.hook_event_name
   if (name === "PreToolUse" && event.tool_name !== "new_context") return
@@ -250,7 +228,8 @@ export async function handleHook(event, directory, settingsPath, launch = transf
       turnId: identifier(event.turn_id),
       hasAnswer: Boolean(answer) && !/[?？]$/.test(answer),
     }
-    const { next, output, transfer } = await advance(previous, sanitized, cwd, options)
+    const rules = ["PostModelRequest", "PostToolUse", "Stop"].includes(name) ? await loadRules(directory, name) : undefined
+    const { next, output, transfer } = await advance(previous, sanitized, cwd, options, rules?.limits)
     if (transfer) return await handoff(event, previous, transfer, cwd, directory, settingsPath, launch)
     if (next && next !== previous) await saveState(file, next)
     return output

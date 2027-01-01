@@ -277,10 +277,16 @@ Pirten 建议每段至少有 2 轮真实用户交流和 15 轮助手操作，包
 准备 Node.js 22 或更高版本和可从终端调用的 `codex`。在目标项目的根目录运行下列命令，将引号中的任务替换成自己的编程任务。
 
 ```sh
-npx --yes --package="https://github.com/Hal-Wang17/magpie-pirten/archive/refs/tags/v0.21.0.tar.gz" pirten-codex "修复当前项目中失败的测试，运行测试并汇报结果"
+npx --yes --package="https://github.com/Hal-Wang17/magpie-pirten/archive/refs/tags/v0.22.0.tar.gz" pirten-codex "修复当前项目中失败的测试，运行测试并汇报结果"
 ```
 
 `npx` 从 GitHub 版本标签的源码包 获取指定版本的启动器。升级时请同时更新 Magpie 中的 Pirten 插件和上述命令的版本。启动器管理从这条命令开始的任务。
+
+### 动态会话规则
+
+插件从 Pirten 官网读取公开的单会话硬限制，分别保存 GPT 和 Gemini 的调用次数、助手轮数及最近一次输入上限。每项达到其硬限制的 80% 时交接，非整数结果向上取整。内置离线保守值为 GPT 95 次调用、80 轮和 250,000 输入 tokens，Gemini 95 次调用、80 轮和 1,000,000 输入 tokens。官网成功同步后以同步值为准。
+
+规则在插件启动、登录、会话开始和后台检查时刷新。正常刷新间隔为 15 分钟，失败后一分钟重试，并继续使用最近一次成功值。缓存文件位于 `CODEX_HOME/pirten-handoff/session-limits.json`，只包含规则数值和时间。首次离线运行使用内置值。卡片中的「检查 Codex 交接」会显示规则来源、最后同步时间、两类模型上限及 80% 交接点。启动器的 `--help` 也会显示同一份状态。
 
 ### 何时交接
 
@@ -288,9 +294,9 @@ npx --yes --package="https://github.com/Hal-Wang17/magpie-pirten/archive/refs/ta
 
 | 触发条件 | 计数方式 |
 | --- | --- |
-| 调用 **76 次** | 计算成功响应和当前线程当前轮次中 `willRetry` 为真的重试通知。 |
-| 助手回复 **64 轮** | 按 `rawResponse/completed` 的 `responseId` 去重估算，一次生成可同时调用多个工具。 |
-| GPT 最近一次输入 **200,000 tokens** | 启动器使用 GPT，读取响应的 `usage.inputTokens` 或 `thread/tokenUsage/updated` 的 `tokenUsage.last.inputTokens`。 |
+| 对应模型的调用次数达到 80% | 按官网同步的 GPT 或 Gemini 调用上限计算，向上取整。 |
+| 对应模型的助手回复达到 80% | 按 `rawResponse/completed` 的 `responseId` 去重估算，一次生成可同时调用多个工具。 |
+| 对应模型的最近一次输入达到 80% | 读取响应的 `usage.inputTokens` 或 `thread/tokenUsage/updated` 的 `tokenUsage.last.inputTokens`。 |
 
 1. 启动器指示 Codex 停止新增工作，核对已发出的工具结果并收尾当前改动。调用或助手轮数触发时，最多再用 1 次生成收尾。输入量提前触发时，按剩余调用和轮数预留收尾空间，最多再用 3 次生成。另预留 1 次生成交接报告。
 2. 启动器在只读轮次收集结构化报告，校验必填内容后，在项目根目录创建或原子替换 `HANDOFF.md`，再回读核对。报告保留用户要求、逐项成果和发现、验证依据、下一步 1～3 条指令及关键约束。
@@ -306,15 +312,15 @@ npx --yes --package="https://github.com/Hal-Wang17/magpie-pirten/archive/refs/ta
 
 ## 计数与上下文
 
-单会话上限依据 [Pirten 的交接说明](https://free.pirten.com/isolation)，本插件选择 80% 作为交接点。调用和助手轮数由客户端可见事件估算，输入量采用最近一次有效输入，忽略累计用量。一次实际编程会话中，66 次成功生成对应官网 66 次请求，实际执行了 69 次工具调用，质量判卷记录助手 64 轮。首次生成并行调用 3 个工具，官网请求数增加 1。上游按提交的历史计算助手轮数，未上报的中断、重发和钩子启用前的历史都可能导致本地估计与网关计数不同。
+单会话上限依据 [Pirten 的交接说明](https://free.pirten.com/isolation)，本插件选择 80% 作为交接点。调用和助手轮数由客户端可见事件估算，输入量采用最近一次有效输入，忽略累计用量。动态规则是所有账号共用的公开值，规则同步失败时继续使用最近成功值。上游按提交的历史计算助手轮数，未上报的中断、重发和钩子启用前的历史都可能导致本地估计与网关计数不同。
 
 ### Pirten 的压缩处理
 
-Pirten 曾对压缩请求返回 HTTP 400，提示“本站不支持上下文压缩，请直接新开一个会话继续”。启动器按最近一次输入判断上下文用量，达到 **200,000 输入 tokens** 时开始交接。
+Pirten 曾对压缩请求返回 HTTP 400，提示“本站不支持上下文压缩，请直接新开一个会话继续”。启动器按最近一次输入判断上下文用量，达到当前 GPT 输入上限的 80% 时开始交接。活动线程使用创建时的输入窗口作为上限天花板，规则收紧时会在后续事件中提前交接。
 
-- `pirten-codex` 在专用的 Codex app-server 进程关闭异步压缩，为每个 Pirten 线程关闭轮末压缩，使用 `body_after_prefix` 计数范围并把增长阈值设为 250,000。参数只传给启动器创建的会话，其他供应商继续使用自己的配置。[Codex 配置参考](https://developers.openai.com/codex/config-reference/)
+- `pirten-codex` 在专用的 Codex app-server 进程关闭异步压缩，为每个 Pirten 线程关闭轮末压缩，使用 `body_after_prefix` 计数范围并采用创建线程时的 GPT 窗口。参数只传给启动器创建的会话，其他供应商继续使用自己的配置。[Codex 配置参考](https://developers.openai.com/codex/config-reference/)
 - Magpie 插件只处理发往 Pirten 的请求。普通 Responses 请求中内嵌的 `context_management` 压缩选项会被移除。针对 `/responses/compact`、`compaction_trigger` 或 Codex 元数据明确标注的压缩请求，插件直接返回本地 HTTP 400（`pirten_compaction_unsupported`）。手动压缩也适用。
-- 250,000 是模型上下文窗口。实测 Codex CLI 的有效窗口为 237,500，交接点留出约 37,500 tokens 供收尾和生成报告。用量在生成后才上报，单次大输入或工具结果可能直接越过有效窗口。此时 Codex 仍可能尝试强制压缩，启动器会停止，本轮交接文件可能尚未生成。
+- 离线默认窗口为 GPT 250,000 和 Gemini 1,000,000，官网同步值可能更低。交接点为同步窗口的 80%，为收尾和生成报告保留余量。用量在生成后才上报，单次大输入或工具结果可能直接越过有效窗口。此时 Codex 仍可能尝试强制压缩，启动器会停止，本轮交接文件可能尚未生成。
 
 模型目录中的最大输出 128,000 tokens 参考同型号配置，Pirten 的实际输出上限仍待验证。
 

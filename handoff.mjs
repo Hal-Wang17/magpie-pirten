@@ -2,7 +2,7 @@ import { randomUUID } from "node:crypto"
 import { lstat, open, readFile, rename, unlink } from "node:fs/promises"
 import { join } from "node:path"
 import { deliverResults, recordResults } from "./plugins/pirten-handoff/messages.mjs"
-import { fields, handoffDue } from "./plugins/pirten-handoff/rules.mjs"
+import { fields, handoffDue, handoffThresholds } from "./plugins/pirten-handoff/rules.mjs"
 
 export {
   HANDOFF_ASSISTANT_TURNS, HANDOFF_CALLS, HANDOFF_INPUT_TOKENS, HANDOFF_RESPONSES, RESUME,
@@ -42,8 +42,13 @@ export class SessionUsage {
   reached = false
   retries = 0
 
-  constructor(model) {
+  constructor(model, getLimits = () => undefined) {
     this.model = model
+    this.getLimits = getLimits
+  }
+
+  get thresholds() {
+    return handoffThresholds(this.model, this.getLimits())
   }
 
   get calls() {
@@ -69,7 +74,7 @@ export class SessionUsage {
       this.retries++
     }
     if (Number.isSafeInteger(input) && input >= 0) this.inputTokens = input
-    this.reached ||= handoffDue(this.calls, this.assistantTurns, this.inputTokens, this.model)
+    this.reached ||= handoffDue(this.calls, this.assistantTurns, this.inputTokens, this.model, this.getLimits())
   }
 }
 

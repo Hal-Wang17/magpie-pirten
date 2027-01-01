@@ -5,7 +5,7 @@ import { redactErrorText } from "./redaction.mjs"
 const DAY = 86_400_000
 const BEIJING = 8 * 3_600_000
 const daily = /(?:今日|今天|每日|当日)的?(?:免费)?(?:额度|配额)(?:已经?)?(?:用完|用尽|耗尽)/
-const sessionFull = /(?:当前|本|单)会话\s*(?:累计(?:调用)?)?(?:已达(?:到)?)?\s*(80|95|100)\s*(轮|次)(?:调用)?(?:的)?上限/
+const sessionFull = /(?:当前|本|单)会话\s*(?:累计(?:调用)?)?(?:已达(?:到)?)?\s*([1-9]\d{0,4})\s*(轮|次)(?:调用)?(?:的)?上限/
 const unsafeMessage = /^[ \t]*(?:<|data:|event:)|[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]/im
 const dailyReplies = new WeakSet()
 const boundMessages = new WeakMap()

@@ -3,10 +3,12 @@ import { realpathSync } from "node:fs"
 import { relative } from "node:path"
 import { pathToFileURL } from "node:url"
 import { AppServer, independentThread } from "./app-server.mjs"
-import { CONTEXT_WINDOW } from "./index.mjs"
+import { readLimitCache, watchLimits } from "./plugins/pirten-handoff/limits-sync.mjs"
+import { limitsReport } from "./plugins/pirten-handoff/public-limits.mjs"
+import { DEFAULT_LIMITS } from "./plugins/pirten-handoff/rules.mjs"
 import { deliverResults } from "./plugins/pirten-handoff/messages.mjs"
 import {
-  HANDOFF_ASSISTANT_TURNS, HANDOFF_CALLS, HANDOFF_INPUT_TOKENS, REPORT, RESUME, STEER, SessionUsage,
+  REPORT, RESUME, STEER, SessionUsage,
   parseReport, reportSchema, saveReport, verifyReport, withProjectLock,
 } from "./handoff.mjs"
 
@@ -22,16 +24,16 @@ const projectInstructions = [
   "HANDOFF.md 由启动器写入。只在收到交接指令时收尾，交接前等待已有工具执行完毕。",
 ].join("\n")
 
-async function startThread(server, cwd, previous) {
+async function startThread(server, cwd, previous, contextWindow) {
   const info = await server.request("thread/start", {
     model, modelProvider: provider, allowProviderModelFallback: false,
     // In total mode Codex caps the threshold at 90% of the window. Count growth
     // after the prefix instead, while keeping the usable window as a hard limit.
     config: {
       "features.token_budget": false,
-      model_context_window: CONTEXT_WINDOW,
+      model_context_window: contextWindow,
       model_auto_compact_token_limit_scope: "body_after_prefix",
-      model_auto_compact_token_limit: CONTEXT_WINDOW,
+      model_auto_compact_token_limit: contextWindow,
       model_post_turn_compact_threshold_percent: 0,
     },
     cwd, runtimeWorkspaceRoots: [cwd], experimentalRawEvents: true,
@@ -90,7 +92,8 @@ async function runTurn(server, session, text, options = {}) {
     if (!usage.reached) return
     if (cleanupLimit === undefined) {
       // Allow one cleanup response after the count trigger, then a separate report.
-      const remaining = Math.min(HANDOFF_ASSISTANT_TURNS - usage.assistantTurns, HANDOFF_CALLS - usage.calls)
+      const point = usage.thresholds
+      const remaining = Math.min(point.assistantTurns - usage.assistantTurns, point.calls - usage.calls)
       cleanupLimit = count + Math.min(3, 1 + Math.max(0, remaining))
       log("达到交接点，已观测 " + usage.calls + " 次调用，估计 " + usage.assistantTurns + " 轮助手回复，最近输入 " + usage.inputTokens + " tokens。")
       // Replay the entire turn/start backlog before deciding whether the turn is still active.
@@ -176,14 +179,23 @@ async function runTurn(server, session, text, options = {}) {
   }
 }
 
-export async function runTask(server, cwd, task, log = console.log) {
+export async function runTask(server, cwd, task, log = console.log, ruleSync) {
   const threads = new Set()
   const reports = new Set()
   let handoff
   while (true) {
     if (handoff) await verifyReport(cwd, handoff)
-    const threadId = await startThread(server, cwd, threads)
-    const session = { threadId, cwd, usage: new SessionUsage(model), log }
+    await ruleSync?.refresh()
+    server.signal.throwIfAborted()
+    const initial = ruleSync?.limits ?? DEFAULT_LIMITS
+    const threadId = await startThread(server, cwd, threads, initial.gpt.inputTokens)
+    const usage = new SessionUsage(model, () => {
+      const current = ruleSync?.limits ?? initial
+      // The active Codex thread keeps the context window it started with.
+      if (current.gpt.inputTokens <= initial.gpt.inputTokens) return current
+      return { ...current, gpt: { ...current.gpt, inputTokens: initial.gpt.inputTokens } }
+    })
+    const session = { threadId, cwd, usage, log }
     const additionalContext = { project: { kind: "application", value: projectInstructions } }
     if (handoff) {
       await verifyReport(cwd, handoff)
@@ -227,7 +239,8 @@ async function main(args) {
   const task = args.join(" ").trim()
   if (!task || task === "--help" || task === "-h") {
     console.log(`用法   pirten-codex "编程任务"
-在当前项目启动 Codex。达到 ${HANDOFF_CALLS} 次调用、${HANDOFF_ASSISTANT_TURNS} 轮助手回复或 GPT 最近输入 ${HANDOFF_INPUT_TOKENS} tokens 时自动写入 HANDOFF.md 并交接未完成的任务。`)
+在当前项目启动 Codex。达到 GPT 任一上限的 80% 时自动写入 HANDOFF.md 并交接未完成的任务。
+${limitsReport(await readLimitCache())}`)
     if (!task) process.exitCode = 1
     return
   }
@@ -236,14 +249,16 @@ async function main(args) {
     // The launcher collects a structured report and starts a separate thread.
     process.env.PIRTEN_CODEX_LAUNCHER = "1"
     const server = new AppServer(cwd)
+    const ruleSync = watchLimits(() => true)
     const interrupt = () => server.stop(new Error("已取消自动执行。"))
     process.on("SIGINT", interrupt)
     process.on("SIGTERM", interrupt)
     try {
       await server.initialize()
-      const status = await runTask(server, cwd, task)
+      const status = await runTask(server, cwd, task, console.log, ruleSync)
       if (status === "needs_input") process.exitCode = 2
     } finally {
+      ruleSync.close()
       await server.close()
       process.off("SIGINT", interrupt)
       process.off("SIGTERM", interrupt)

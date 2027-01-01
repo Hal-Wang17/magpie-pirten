@@ -1,4 +1,5 @@
 import { isDesktopMessage } from "./plugins/pirten-handoff/messages.mjs"
+import { readLimitCache, watchLimits } from "./plugins/pirten-handoff/limits-sync.mjs"
 import { handoffManager } from "./plugins/pirten-handoff/registration.mjs"
 import { isPirtenModel } from "./plugins/pirten-handoff/usage.mjs"
 import { webAccount } from "./account.mjs"
@@ -117,6 +118,7 @@ export const PirtenPlugin = async (input = {}, options = {}) => {
   const fetchImpl = options.fetch ?? input.fetch ?? globalThis.fetch
   const baseUrl = new URL(options.baseUrl ?? API).href.replace(/\/+$/, "")
   const origin = new URL(baseUrl).origin
+  const official = origin === new URL(WEBSITE).origin
   const directories = new Map()
   const discovered = new Map()
   const queues = accountQueues()
@@ -188,12 +190,13 @@ export const PirtenPlugin = async (input = {}, options = {}) => {
     }
     const stamp = routingStamp(routes)
     const cached = directories.get(stamp)
-    if (local) return nativeCatalog(discovered.get(stamp) ?? routes, baseUrl)
-    if (!refresh && cached && Date.now() - cached.at < 300_000) return cached.models
-    if (!refresh && routes.every(route => listedModels(route).length)) return nativeCatalog(routes, baseUrl)
+    const limits = official ? (await readLimitCache()).limits : undefined
+    if (local) return nativeCatalog(discovered.get(stamp) ?? routes, baseUrl, limits)
+    if (!refresh && cached && Date.now() - cached.at < 300_000) return nativeCatalog(cached.listed, baseUrl, limits)
+    if (!refresh && routes.every(route => listedModels(route).length)) return nativeCatalog(routes, baseUrl, limits)
     const listed = await discoverModels(routes, baseUrl, fetchImpl, signal)
     signal?.throwIfAborted()
-    const catalog = nativeCatalog(listed, baseUrl)
+    const catalog = nativeCatalog(listed, baseUrl, limits)
     const nextStamp = routingStamp(listed)
     if (nextStamp !== stamp) {
       const fields = single ? { models: listed[0].models, modelSource: listed[0].modelSource } : { routes: listed }
@@ -203,11 +206,12 @@ export const PirtenPlugin = async (input = {}, options = {}) => {
       directories.delete(nextStamp)
     }
     discovered.set(stamp, listed)
-    directories.set(stamp, { models: catalog, at: Date.now() })
+    directories.set(stamp, { listed, at: Date.now() })
     return catalog
   }
   const web = webAccount({
     fetchImpl, apiOrigin: origin, dashboard: options.dashboard, onQuality,
+    onLogin: () => ruleSync?.refresh(),
     showAccountRow: await accountRowVisibility(input),
     accountSlot: () => input.magpie?.account?.(PROVIDER),
     discover: (routes, signal) => discoverModels(routes, baseUrl, fetchImpl, signal),
@@ -222,6 +226,8 @@ export const PirtenPlugin = async (input = {}, options = {}) => {
     ? handoffManager(input.directory, handoffEnabled)
     : undefined
   handoff?.watchCatalogs()
+  const ruleSync = handoff && official ? watchLimits(handoffEnabled) : undefined
+  ruleSync?.refresh()
 
   async function usage(getAuth, provider, context) {
     const card = await web.usage(getAuth, provider, context)
@@ -374,7 +380,7 @@ export const PirtenPlugin = async (input = {}, options = {}) => {
         },
         {
           key: "auto_handoff", label: "Codex 自动交接", default: true, placement: "top",
-          description: "在「用量 → 概览」安装交接，在 /hooks 信任后重启 Codex。主线程达到任一上限的 80%（76 次调用、64 轮助手回复、GPT 输入 200K 或 Gemini 输入 800K tokens）时，保存 HANDOFF.md 并为未完成的任务创建独立新聊天。",
+          description: "在「用量 → 概览」安装交接，在 /hooks 信任后重启 Codex。按官网同步 GPT 和 Gemini 各自的调用、助手轮数与输入上限。主线程达到任一上限的 80% 时，保存 HANDOFF.md 并为未完成的任务创建独立新聊天。",
         },
         {
           key: "auto_continue", label: "新聊天自动继续", default: false, placement: "top",
@@ -399,6 +405,7 @@ export const PirtenPlugin = async (input = {}, options = {}) => {
           if (signal?.aborted) return { type: "failed", error: "已取消登录" }
           const key = keyOf({ key: values.apiKey })
           if (!/^[!-~]+$/.test(key)) return { type: "failed", error: "请填写有效的 Pirten API Key" }
+          ruleSync?.refresh()
           return { type: "success", key, access: key }
         },
       }, web.chromeMethod],

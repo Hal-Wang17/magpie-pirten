@@ -4,8 +4,9 @@ import { WebError } from "./routes.mjs"
 export const CONTEXT_WINDOW = 250_000
 export const GEMINI_CONTEXT_WINDOW = 1_000_000
 
-export function contextWindowFor(protocol) {
-  return protocol === "gemini" ? GEMINI_CONTEXT_WINDOW : CONTEXT_WINDOW
+export function contextWindowFor(protocol, limits) {
+  if (protocol === "gemini") return limits?.gemini.inputTokens ?? GEMINI_CONTEXT_WINDOW
+  return limits?.gpt.inputTokens ?? CONTEXT_WINDOW
 }
 
 
@@ -157,7 +158,7 @@ export function modelRoutes(routes) {
   return entries
 }
 
-export function nativeCatalog(routes, baseUrl) {
+export function nativeCatalog(routes, baseUrl, limits) {
   const result = {}
   for (const [id, entry] of modelRoutes(routes)) {
     const { model, route, protocol } = entry
@@ -168,7 +169,7 @@ export function nativeCatalog(routes, baseUrl) {
     result[id] = {
       id, name: model.id + " · " + route.name + rate,
       api: { id, url, npm }, provider: { api: url, npm },
-      limit: { context: contextWindowFor(protocol), output }, reasoning: true, tool_call: true,
+      limit: { context: contextWindowFor(protocol, limits), output }, reasoning: true, tool_call: true,
       // Codex V1 sends subagent tasks as text across Pirten routes.
       multiAgentVersion: "v1",
       modalities: { input: ["text"], output: ["text"] },

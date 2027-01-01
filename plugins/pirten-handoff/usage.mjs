@@ -1,7 +1,6 @@
-import { SESSION_CALLS, handoffDue } from "./rules.mjs"
+import { DEFAULT_LIMITS, familyOf, handoffDue } from "./rules.mjs"
 
 const validId = value => typeof value === "string" && value.trim() !== ""
-const remember = (items, item) => [...items, item].slice(-SESSION_CALLS)
 
 // Hook events and Magpie's Codex catalogs both carry the provider-qualified slug.
 export function isPirtenModel(slug) {
@@ -20,7 +19,10 @@ function matchResponse(recent, responseId, requestId) {
     recent.find(entry => (!responseId || !entry.responseId) && entry.requestIds.includes(requestId))
 }
 
-function recordAttempt(previous, event, requestId, responseId) {
+function recordAttempt(previous, event, requestId, responseId, limits) {
+  // A single session can switch models. Keep enough history for either family.
+  const history = Math.max(limits.gpt.calls, limits.gemini.calls)
+  const remember = (items, item) => [...items, item].slice(-history)
   const recent = previous?.recent ?? []
   const pending = previous?.pending ?? []
   const match = matchResponse(recent, responseId, requestId)
@@ -57,7 +59,7 @@ function recordAttempt(previous, event, requestId, responseId) {
     requestIds.add(entry.requestId)
     return false
   })
-  const response = { responseId: resolvedId, requestIds: [...requestIds].slice(-SESSION_CALLS) }
+  const response = { responseId: resolvedId, requestIds: [...requestIds].slice(-history) }
   if (match) {
     if (resolvedId === match.responseId && requestIds.size === match.requestIds.length &&
         unresolved.length === pending.length) return previous
@@ -86,7 +88,7 @@ function recordAttempt(previous, event, requestId, responseId) {
   return next
 }
 
-export function recordDesktopUsage(previous, event) {
+export function recordDesktopUsage(previous, event, limits = DEFAULT_LIMITS) {
   if (!isPirtenRoot(event) || event.hook_event_name !== "PostModelRequest" ||
       event.thread_id !== event.session_id || event.kind !== "sampling" ||
       !["completed", "failed", "cancelled", "interrupted"].includes(event.status)) return previous
@@ -96,7 +98,7 @@ export function recordDesktopUsage(previous, event) {
   const requestId = validId(event.request_id) ? event.request_id : null
   if (!responseId && !requestId) return previous
 
-  const next = recordAttempt(previous, event, requestId, responseId)
+  const next = recordAttempt(previous, event, requestId, responseId, limits)
   if (next === previous) return previous
   const interrupted = new Set(next.pending.filter(entry => entry.partial)
     .map(entry => entry.responseId ?? entry.requestId))
@@ -105,21 +107,23 @@ export function recordDesktopUsage(previous, event) {
   // a different model's input limit to the previous sample.
   const input = event.token_usage?.input_tokens
   const freshInput = next.count > (previous?.count ?? 0) && Number.isSafeInteger(input) && input >= 0
-  next.reached ||= handoffDue(next.calls, next.assistantTurns, freshInput ? input : 0, event.model)
+  if (freshInput) next.inputFamily = familyOf(event.model)
+  next.reached ||= handoffDue(next.calls, next.assistantTurns, freshInput ? input : 0, event.model, limits)
   return next
 }
 
-export function claimDesktopHandoff(state, event) {
+export function claimDesktopHandoff(state, event, limits) {
   if (!state || state.notified || !isPirtenRoot(event) || state.sessionId !== event.session_id ||
       (state.workTurn && event.turnId && state.workTurn !== event.turnId) ||
       !["PostToolUse", "Stop"].includes(event.hook_event_name)) {
     return { state, notify: false }
   }
-  // Upgrades can resume just before a tool or Stop callback, without a new
-  // sample. Re-evaluate old counters with the new thresholds before claiming.
+  // A rules refresh can lower a threshold during a tool call. Old snapshots
+  // lack the input family, so only their call and turn counts are portable.
   const calls = state.calls ?? state.count
   const assistantTurns = state.assistantTurns ?? state.count
-  if (!state.reached && !handoffDue(calls, assistantTurns, 0, event.model)) {
+  const input = state.inputFamily === familyOf(event.model) ? state.inputTokens : 0
+  if (!state.reached && !handoffDue(calls, assistantTurns, input, event.model, limits)) {
     return { state, notify: false }
   }
   return { state: { ...state, calls, assistantTurns, reached: true, notified: true }, notify: true }
