@@ -80,11 +80,11 @@ export function modelRows(routes, metrics = [], tier) {
     if (hourly) {
       const degraded = hourly.samples === 0 ? "暂无样本" : hourRate(hourly.degraded_1h, hourly.samples)
       details.push(
-        tierLabels[tier] + " 近 1 小时响应质量下降率 " + degraded,
+        "近 1h 降智率 " + degraded,
         "正常率 " + hourRate(hourly.normal_1h, hourly.samples), "样本 " + count(hourly.samples),
       )
     } else {
-      details.push("近 1 小时响应质量下降率 —（" + (tier ? "暂无分档数据" : "档位未知") + "）")
+      details.push("近 1h 降智率 —（" + (tier ? "暂无分档数据" : "档位未知") + "）")
     }
     rows.push(row(MODEL_ROW, details.join(" · ")))
   }

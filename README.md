@@ -153,9 +153,9 @@ magpie provider refresh pirten
 
 **进行中会话** 只在供应商页显示，取自 Pirten 会话质量统计的 `summary.in_progress`，随账号统计一起刷新。官网返回 0 时显示 `0`，缺少有效计数或只显示登录快照时省略这一项。
 
-**可用模型** 只在供应商页列在所属账号的统计下方，每个模型一行，相同模型 ID 合并为一条。每行显示模型状态、首字延迟、输出速度和当前档位近 1 小时的响应质量下降率、正常率及样本量。[Pirten 模型状态](https://free.pirten.com/model-status)
+**可用模型** 只在供应商页列在所属账号的统计下方，每个模型一行，相同模型 ID 合并为一条。每行显示模型状态、首字延迟、输出速度、近 1h 降智率、正常率和样本量。[Pirten 模型状态](https://free.pirten.com/model-status)
 
-插件按模型 ID 和账号档位，从 `/contribute/model-status` 的 `tiers` 中选取同一档的三项统计。样本量为零时显示“暂无样本”，有样本且下降率为零时显示 `0.0%`。模型缺少对应档位数据时显示“暂无分档数据”。密钥用量或网页统计未提供账号档位时显示“档位未知”。
+“近 1h 降智率”表示当前账号所属档位近 1 小时的响应质量下降率。插件按模型 ID 和账号档位，从 `/contribute/model-status` 的 `tiers` 中选取同一档的三项统计。样本量为零时显示“暂无样本”，有样本且降智率为零时显示 `0.0%`。模型缺少对应档位数据时显示“暂无分档数据”。密钥用量或网页统计未提供账号档位时显示“档位未知”。
 
 **用量 → 概览** 的账号卡片从 v0.17.2 起只保留 Codex 交接按钮。网页账号的完整用量卡片分为五行双列，前两行是通过率与合格 / 已判会话、并发上限与平均响应，后三行并排显示今日和累计的请求、消费、Token 数。[Pirten 使用记录](https://free.pirten.com/usage)
 
@@ -305,7 +305,7 @@ Pirten 建议每段至少有 2 轮真实用户交流和 15 轮助手操作，包
 准备 Node.js 22 或更高版本和可从终端调用的 `codex`。在目标项目的根目录运行下列命令，将引号中的任务替换成自己的编程任务。
 
 ```sh
-npx --yes --package="https://github.com/Hal-Wang17/magpie-pirten/archive/refs/tags/v0.29.0.tar.gz" pirten-codex "修复当前项目中失败的测试，运行测试并汇报结果"
+npx --yes --package="https://github.com/Hal-Wang17/magpie-pirten/archive/refs/tags/v0.29.1.tar.gz" pirten-codex "修复当前项目中失败的测试，运行测试并汇报结果"
 ```
 
 `npx` 从 GitHub 版本标签的源码包 获取指定版本的启动器。升级时请同时更新 Magpie 中的 Pirten 插件和上述命令的版本。启动器管理从这条命令开始的任务。

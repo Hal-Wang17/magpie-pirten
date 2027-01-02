@@ -304,7 +304,7 @@ test("独立密钥刷新目录后，模型仅显示在供应商账号中，首�
   assert.match(card.plan, /^Pirten · 密钥 [a-f0-9]{6}$/)
   assert.deepEqual(card.windows.filter(item => item.name === "可用模型"), [{
     name: "可用模型", aside: true,
-    display: "gpt-6.2-sol · 正常 · 首字 — · 速度 — · 近 1 小时响应质量下降率 —（档位未知）",
+    display: "gpt-6.2-sol · 正常 · 首字 — · 速度 — · 近 1h 降智率 —（档位未知）",
   }])
   assert.equal(card.windows.find(item => item.name === "今日请求").display, "0")
   assert.doesNotMatch(JSON.stringify(card), /gemini|pirten#single/)
@@ -334,7 +334,7 @@ test("升级时只补一次隐藏项，供应商显示账号档位与进行中�
     const overview = card.windows.filter(w => !usageWindowsHidden.includes("pirten|" + w.name))
     assert.equal(overview.length, 9)
     assert.ok(overview.some(w => w.name === "今日请求" && w.display === "2"))
-    assert.doesNotMatch(JSON.stringify(overview), /账号档位|进行中会话|可用模型|gpt-|gemini-|claude-|下降率/)
+    assert.doesNotMatch(JSON.stringify(overview), /账号档位|进行中会话|可用模型|gpt-|gemini-|claude-|降智率/)
   }
   await plugin(host)
   assert.equal(await readFile(file, "utf8"), settings)

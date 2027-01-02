@@ -117,9 +117,9 @@ test("账号与各模型使用同一档位，正常率和样本量来自该档�
   assert.deepEqual(overview, usageCard(data).windows)
   assert.equal(fields(card).平均响应, "11.79 s")
   assert.deepEqual(modelLines(card), [
-    "gpt-6.3-astra · 波动 · 首字 6.24 s · 速度 56.1 t/s · A 档 近 1 小时响应质量下降率 10.0% · 正常率 90.0% · 样本 419,984",
-    "gpt-6.2-sol · 波动 · 首字 — · 速度 — · A 档 近 1 小时响应质量下降率 暂无样本 · 正常率 — · 样本 0",
-    "gemini-4-neon-high · 正常 · 首字 6.49 s · 速度 81.6 t/s · 近 1 小时响应质量下降率 —（暂无分档数据）",
+    "gpt-6.3-astra · 波动 · 首字 6.24 s · 速度 56.1 t/s · 近 1h 降智率 10.0% · 正常率 90.0% · 样本 419,984",
+    "gpt-6.2-sol · 波动 · 首字 — · 速度 — · 近 1h 降智率 暂无样本 · 正常率 — · 样本 0",
+    "gemini-4-neon-high · 正常 · 首字 6.49 s · 速度 81.6 t/s · 近 1h 降智率 —（暂无分档数据）",
   ])
   assert.equal(card.windows.length, 14)
   assert.deepEqual(await web.usage(() => saved), card)
@@ -155,14 +155,14 @@ test("两个账号并行刷新时按各自档位取数，手动刷新切档不�
   assert.equal(modelLines(one).length, 2)
   assert.equal(fields(one).账号档位, "S 档")
   assert.equal(fields(two).账号档位, "B 档")
-  assert.match(modelLines(one)[1], /S 档 .*下降率 0.0% · 正常率 100.0% · 样本 23$/)
+  assert.match(modelLines(one)[1], / · 近 1h 降智率 0\.0% · 正常率 100\.0% · 样本 23$/)
   assert.equal(modelLines(two).length, 1)
-  assert.match(modelLines(two)[0], /B 档 .*下降率 12.5% · 正常率 87.5% · 样本 8$/)
+  assert.match(modelLines(two)[0], / · 近 1h 降智率 12\.5% · 正常率 87\.5% · 样本 8$/)
   assert.doesNotMatch(modelLines(two)[0], /官网分组匹配/)
   firstTier = "new"
   const refreshed = await web.usage(() => first, null, { asked: true })
   assert.equal(fields(refreshed).账号档位, "待定档")
-  assert.match(modelLines(refreshed)[1], /待定档 .*下降率 50.0% .*样本 2$/)
+  assert.equal(modelLines(refreshed)[1], "gpt-6.2-sol · 波动 · 首字 — · 速度 — · 近 1h 降智率 50.0% · 正常率 50.0% · 样本 2")
   firstTier = undefined
   const missing = await web.usage(() => first, null, { asked: true })
   assert.equal(fields(missing).账号档位, undefined)
@@ -222,11 +222,11 @@ test("独立密钥共享公开模型缓存，按各自用量返回的档位展�
   const read = () => web.usage(() => ({ key: randomUUID(), pirten: { models: [{ id }] } }))
   const one = await read()
   assert.equal(fields(one).账号档位, "A 档")
-  assert.match(modelLines(one)[0], /A 档 .*下降率 5.0% .*样本 20$/)
+  assert.match(modelLines(one)[0], / · 近 1h 降智率 5\.0% .*样本 20$/)
   current = "B"
   const two = await read()
   assert.equal(fields(two).账号档位, "B 档")
-  assert.match(modelLines(two)[0], /B 档 .*下降率 20.0% .*样本 5$/)
+  assert.match(modelLines(two)[0], / · 近 1h 降智率 20\.0% .*样本 5$/)
   assert.equal(reads, 1)
 })
 
@@ -240,10 +240,10 @@ test("公开统计缺少一个模型时后续模型仍对齐，极小非零比�
   } }])
   const rows = modelRows(data.routes, data.modelMetrics, "C")
   assert.equal(rows.length, 2)
-  assert.match(rows[0].display, /gpt-6.3-astra · Responses .*下降率 —（暂无分档数据）$/)
-  assert.match(rows[1].display, /gpt-6.2-sol · 正常 .*下降率 0.020% .*样本 5,000$/)
-  assert.match(modelRows(data.routes, data.modelMetrics, "B")[1].display, /下降率 <0.001%/)
-  assert.match(modelRows(data.routes, data.modelMetrics, "S")[1].display, /下降率 — · 正常率 — · 样本 —$/)
+  assert.match(rows[0].display, /gpt-6.3-astra · Responses .* · 近 1h 降智率 —（暂无分档数据）$/)
+  assert.match(rows[1].display, /gpt-6.2-sol · 正常 .* · 近 1h 降智率 0\.020% .*样本 5,000$/)
+  assert.match(modelRows(data.routes, data.modelMetrics, "B")[1].display, / · 近 1h 降智率 <0\.001%/)
+  assert.match(modelRows(data.routes, data.modelMetrics, "S")[1].display, / · 近 1h 降智率 — · 正常率 — · 样本 —$/)
   assert.doesNotMatch(modelRows(data.routes, data.modelMetrics, "A")[1].display, /%|5,000/)
 })
 
