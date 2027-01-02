@@ -15,8 +15,10 @@ export function rulesDirectory(home = process.env.CODEX_HOME || join(homedir(), 
   return join(home, "pirten-handoff")
 }
 
-export function needsRefresh({ updatedAt, attemptedAt }, now = Date.now()) {
-  const delay = attemptedAt > updatedAt ? minute : 15 * minute
+export function needsRefresh({ limits, updatedAt, attemptedAt, percentPending }, now = Date.now()) {
+  // Upgrade a fresh pre-percentage cache once, then respect the retry delay.
+  if (updatedAt && updatedAt === attemptedAt && limits?.handoffPercent === undefined && !percentPending) return true
+  const delay = attemptedAt > updatedAt || percentPending ? minute : 15 * minute
   return !attemptedAt || attemptedAt > now || now - attemptedAt >= delay
 }
 
@@ -25,11 +27,15 @@ export async function readLimitCache(directory = rulesDirectory()) {
   try {
     const raw = await readRegularFile(join(directory, cacheName), 2048)
     if (!raw) return fallback
-    const { limits, updatedAt, attemptedAt } = JSON.parse(raw)
+    const { limits, updatedAt, attemptedAt, percentPending } = JSON.parse(raw)
     if (!Number.isSafeInteger(updatedAt) || !Number.isSafeInteger(attemptedAt) ||
         updatedAt < 0 || attemptedAt < updatedAt) return fallback
     if (updatedAt === 0) return { ...fallback, attemptedAt }
-    if (validLimits(limits)) return { limits, updatedAt, attemptedAt }
+    if (validLimits(limits)) {
+      const snapshot = { limits, updatedAt, attemptedAt }
+      if (percentPending === true) snapshot.percentPending = true
+      return snapshot
+    }
   } catch { /* An incomplete cache must not interrupt a handoff. */ }
   return fallback
 }
@@ -54,6 +60,11 @@ export async function refreshLimits(directory = rulesDirectory(), request = requ
       const next = limits
         ? { limits, updatedAt: attemptedAt, attemptedAt }
         : { ...previous, attemptedAt }
+      // New caps still apply if Pirten changes the wording of its recommendation.
+      if (limits && limits.handoffPercent === undefined) {
+        next.percentPending = true
+        if (previous.limits.handoffPercent !== undefined) limits.handoffPercent = previous.limits.handoffPercent
+      }
       await saveState(file, next)
       return next
     })

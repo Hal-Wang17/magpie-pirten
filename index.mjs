@@ -391,7 +391,7 @@ export const PirtenPlugin = async (input = {}, options = {}) => {
         },
         {
           key: "auto_handoff", label: "Codex 自动交接", default: true, placement: "top",
-          description: "在「用量 → 概览」安装交接，在 /hooks 信任后重启 Codex。按官网同步 GPT 和 Gemini 各自的调用、助手轮数与输入上限。主线程达到任一上限的 80% 时，保存 HANDOFF.md，按所选方式交接未完成的任务。",
+          description: "在「用量 → 概览」安装交接，在 /hooks 信任后重启 Codex。同步 Pirten 官网推荐的交接比例和 GPT、Gemini 各自的上限。主线程的调用次数、助手轮数或最近输入达到对应交接点时，保存 HANDOFF.md，按所选方式交接未完成的任务。",
         },
         {
           key: "auto_continue", label: "交接后自动继续", default: false, placement: "top",

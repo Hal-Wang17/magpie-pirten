@@ -239,7 +239,7 @@ async function main(args) {
   const task = args.join(" ").trim()
   if (!task || task === "--help" || task === "-h") {
     console.log(`用法   pirten-codex "编程任务"
-在当前项目启动 Codex。达到 GPT 任一上限的 80% 时自动写入 HANDOFF.md 并交接未完成的任务。
+在当前项目启动 Codex。按 Pirten 推荐比例计算 GPT 交接点，任一指标达到交接点时自动写入 HANDOFF.md 并交接未完成的任务。
 ${limitsReport(await readLimitCache())}`)
     if (!task) process.exitCode = 1
     return

@@ -168,6 +168,26 @@ test("63 次响应且最近输入 199999 时正常结束，即使累计输入很
   assert.deepEqual(await readdir(cwd), [])
 })
 
+test("启动器在活动线程中使用最新推荐比例，输入上限放宽时仍以线程窗口为准", async t => {
+  const rules = {
+    limits: { gpt: { calls: 140, assistantTurns: 130, inputTokens: 400_000 }, handoffPercent: 85 },
+    async refresh() {},
+  }
+  const { server, cwd, logs } = await fixture(t, ({ response, finish }) => {
+    setImmediate(() => {
+      response(328_000)
+      rules.limits = { gpt: { ...rules.limits.gpt, inputTokens: 500_000 }, handoffPercent: 82 }
+      response(328_000, "2")
+      finish("完成当前检查")
+    })
+  }, answer({ ...report, status: "completed" }))
+  assert.equal(await runTask(server, cwd, "原始任务", line => logs.push(line), rules), "completed")
+  assert.deepEqual(logs.filter(line => line.includes("达到交接点")), [
+    "达到交接点，已观测 2 次调用，估计 2 轮助手回复，最近输入 328000 tokens。",
+  ])
+  assert.equal(server.turns.length, 2)
+})
+
 test("完成通知先于第 64 次响应或最后输入用量，仍然交接且跳过已结束轮次的收尾指令", async t => {
   const completed = answer({ ...report, status: "completed" })
   for (const step of [

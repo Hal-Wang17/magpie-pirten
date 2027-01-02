@@ -16,11 +16,21 @@ export function familyOf(model) {
   return protocolOf(id, { name: route }) === "gemini" ? "gemini" : "gpt"
 }
 
-const threshold = limit => Math.ceil(limit * 80 / 100)
+export const OFFLINE_HANDOFF_PERCENT = 80
+
+function threshold(limit, percent = OFFLINE_HANDOFF_PERCENT) {
+  // Compute with integer hundredths of a percent so exact boundaries stay exact.
+  const basisPoints = Math.round(percent * 100)
+  return Math.ceil(limit * basisPoints / 10_000)
+}
+
 export function handoffThresholds(model, limits = DEFAULT_LIMITS) {
   const { calls, assistantTurns, inputTokens } = limits[familyOf(model)]
+  const { handoffPercent } = limits
   return {
-    calls: threshold(calls), assistantTurns: threshold(assistantTurns), inputTokens: threshold(inputTokens),
+    calls: threshold(calls, handoffPercent),
+    assistantTurns: threshold(assistantTurns, handoffPercent),
+    inputTokens: threshold(inputTokens, handoffPercent),
   }
 }
 

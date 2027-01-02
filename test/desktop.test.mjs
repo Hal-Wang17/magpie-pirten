@@ -67,6 +67,30 @@ test("并发生成去重，200K 触发后工具与结束回调竞争，只有一
   assert.equal(await hook("PostToolUse"), undefined)
 })
 
+test("原聊天在工具执行期间同步新比例，下一次回调按已有用量交接", async t => {
+  const { generate, hook, state, store, saveOptions } = await fixture(t)
+  await saveOptions({ single_chat: true, auto_continue: true })
+  await mkdir(store, { recursive: true })
+  const sync = async handoffPercent => {
+    const now = Date.now()
+    const limits = {
+      handoffPercent,
+      gpt: { calls: 140, assistantTurns: 130, inputTokens: 400_000 },
+      gemini: { calls: 140, assistantTurns: 140, inputTokens: 1_000_000 },
+    }
+    await writeFile(join(store, "session-limits.json"), JSON.stringify({ limits, updatedAt: now, attemptedAt: now }))
+  }
+  await sync(85)
+  await generate("first", 328_000)
+  assert.equal(await hook("PostToolUse"), undefined)
+  await sync(82)
+  const notice = await hook("Stop")
+  assert.equal(notice.decision, "block")
+  assert.match(notice.reason, /HANDOFF.md/)
+  assert.equal((await state()).singleChat, true)
+  assert.equal(await hook("PostToolUse"), undefined)
+})
+
 test("第 64 次生成后默认在独立会话等待，旧会话结束回调和迟到响应不能重复交接", async t => {
   const { generate, report, hook, state, launches } = await fixture(t)
   for (let n = 1; n <= 63; n++) await generate(String(n), 8500)
