@@ -15,9 +15,10 @@ const events = new Set([
   "item/reasoning/summaryTextDelta", "item/reasoning/summaryPartAdded", "item/reasoning/textDelta",
 ])
 
-export function independentThread(info, cwd, model, provider, previous) {
+export function independentThread(info, cwd, model, provider, previous, { ephemeral = false } = {}) {
   const { thread, runtimeWorkspaceRoots } = info
-  if (!thread?.id || thread.id !== thread.sessionId || previous.has(thread.id) || thread.ephemeral ||
+  if (!thread?.id || thread.id !== thread.sessionId || previous.has(thread.id) ||
+      (ephemeral ? thread.ephemeral !== true || thread.path != null : thread.ephemeral) ||
       thread.forkedFromId || thread.parentThreadId || thread.attachedToThreadId || thread.turns?.length) {
     throw new Error("Codex 未创建独立的新会话，已停止。")
   }
@@ -32,11 +33,11 @@ export function independentThread(info, cwd, model, provider, previous) {
   return thread.id
 }
 
-function spawnServer(cwd, inspect = false) {
+function spawnServer(cwd, inspect = false, worker = false) {
   // The hook inspector needs the local Codex profile and executable search
   // paths, without inheriting gateway or provider credentials from Magpie.
-  const env = inspect ? {} : { ...process.env }
-  if (inspect) {
+  const env = inspect || worker ? {} : { ...process.env }
+  if (inspect || worker) {
     for (const name of ["PATH", "HOME", "USERPROFILE", "CODEX_HOME", "XDG_CONFIG_HOME", "XDG_CACHE_HOME",
       "SystemRoot", "ComSpec", "PATHEXT", "ProgramFiles", "ProgramData", "APPDATA", "LOCALAPPDATA",
       "TMP", "TEMP", "TMPDIR", "WINDIR", "SystemDrive"]) {
@@ -46,6 +47,9 @@ function spawnServer(cwd, inspect = false) {
   for (const name of ["CODEX_THREAD_ID", "CODEX_SESSION_ID", "CODEX_TURN_ID"]) delete env[name]
   const args = ["app-server", "--stdio"]
   if (!inspect) args.push("--disable", "async_compaction")
+  if (worker) {
+    args.push("-c", "model_providers.magpie.request_max_retries=0", "-c", "model_providers.magpie.stream_max_retries=0")
+  }
   const options = { cwd, env, windowsHide: true, stdio: ["pipe", "pipe", "ignore"] }
   if (process.platform !== "win32") return spawn("codex", args, options)
 
@@ -122,6 +126,13 @@ export class AppServer extends EventEmitter {
 
   #receive({ id, method, params, result, error }) {
     if (method && id != null) {
+      if (method === "item/tool/call" && this.dynamicTool &&
+          params.threadId === this.#active?.threadId && params.turnId === this.#active?.turnId) {
+        Promise.resolve().then(() => this.dynamicTool(params)).then(result => {
+          if (!this.signal.aborted) this.#send({ id, result })
+        }).catch(() => this.stop(new Error("原聊天工具调用已停止。")))
+        return
+      }
       // Never approve an interactive server request on the user's behalf.
       this.#send({ id, error: { code: -32601, message: "Interactive request unavailable" } })
       this.stop(new Error("Codex 请求用户授权或输入，自动执行已停止。"))
@@ -161,6 +172,10 @@ export class AppServer extends EventEmitter {
     })
     this.#send({ method: "initialized", params: {} })
     return info
+  }
+
+  static forHandoff(directory) {
+    return new AppServer(directory, spawnServer(directory, false, true))
   }
 
   static async inspectHooks(cwd, signal) {

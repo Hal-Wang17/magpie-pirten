@@ -77,6 +77,7 @@ function recordAttempt(previous, event, requestId, responseId, limits) {
   const newTurn = priorTurn && validId(event.turnId) && event.turnId !== priorTurn
   const next = {
     ...(newTurn ? undefined : previous),
+    ...(previous?.worker && { worker: true }),
     sessionId: event.session_id,
     recent: remember(recent, response),
     pending: unresolved,

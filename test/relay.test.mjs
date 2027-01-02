@@ -1,0 +1,180 @@
+import test from "node:test"
+import assert from "node:assert/strict"
+import { EventEmitter } from "node:events"
+import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises"
+import { tmpdir } from "node:os"
+import { join } from "node:path"
+import { handleHook } from "../plugins/pirten-handoff/desktop.mjs"
+import { desktopCall, desktopResult } from "../plugins/pirten-handoff/desktop-tools.mjs"
+import { hash, relayFile, stateFile } from "../plugins/pirten-handoff/handoff-state.mjs"
+import { headings, marker, transferMarker } from "../plugins/pirten-handoff/messages.mjs"
+import { desktopRelay } from "../plugins/pirten-handoff/relay.mjs"
+import { rulesDirectory } from "../plugins/pirten-handoff/limits-sync.mjs"
+
+const sourceId = "original-thread"
+const model = "pirten/gpt-6.3-astra"
+const turnId = "initial-turn"
+const meta = { thread_id: sourceId, session_id: sourceId, turn_id: turnId, model, request_kind: "turn" }
+const request = { stream: true, model, input: [] }
+const user = text => ({ type: "userMessage", content: [{ type: "text", text, text_elements: [] }] })
+const read = async file => JSON.parse(await readFile(file, "utf8"))
+const final = async response => {
+  const lines = (await response.text()).split("\n")
+  const events = lines.filter(line => line.startsWith("data: ")).map(line => JSON.parse(line.slice(6)))
+  const last = events.at(-1)
+  assert.equal(last.type, "response.completed")
+  assert.equal(last.response.usage, undefined)
+  return last.response.output.at(-1).content[0].text
+}
+
+async function handoff(t, autoContinue = true) {
+  const cwd = await mkdtemp(join(tmpdir(), "pirten-relay-"))
+  t.after(() => rm(cwd, { recursive: true, force: true }))
+  const directory = rulesDirectory(cwd)
+  const settings = join(cwd, "settings.json")
+  const report = join(cwd, "HANDOFF.md")
+  const state = stateFile(directory, hash(sourceId), cwd)
+  const receipt = relayFile(directory, hash(sourceId))
+  const pirten = { single_chat: true, auto_handoff: true, auto_continue: autoContinue }
+  await writeFile(settings, JSON.stringify({ pluginOptions: { pirten } }))
+  const event = { cwd, model, thread_id: sourceId, session_id: sourceId, turn_id: turnId }
+  const hook = (name, options = {}) => handleHook({ ...event, hook_event_name: name, ...options }, directory, settings,
+    () => assert.fail("must not start a persistent destination"))
+  const sample = { kind: "sampling", status: "completed", response_id: "response-1", token_usage: { input_tokens: 212000 } }
+  await hook("PostModelRequest", sample)
+  const stop = { last_assistant_message: "still working" }
+  const prepare = await hook("Stop", stop)
+  if (!autoContinue) return prepare
+  const { notice } = await read(state)
+  assert.match(prepare.reason, /独立临时任务/)
+  const content = [marker(notice), ...headings.map(h => h + "\nwork in progress"), transferMarker].join("\n")
+  await writeFile(report, content)
+  const routing = await hook("Stop", stop)
+  assert.equal(routing.decision, "block")
+  const turn = { id: turnId, items: [user("original user message"), { type: "hookPrompt", fragments: [{ text: routing.reason }] }] }
+  return { cwd, directory, hook, sample, state, receipt, report, turn }
+}
+
+function host(context) {
+  const { cwd, directory, hook } = context
+  const projectId = "one-project"
+  const source = { id: sourceId, sessionId: sourceId, cwd, projectId, model, modelProvider: "magpie" }
+  const server = new EventEmitter()
+  const stop = new AbortController()
+  server.signal = stop.signal
+  server.stop = server.close = () => stop.abort()
+  server.initialize = async () => ({ codexHome: cwd })
+  const starts = [], turns = []
+  server.request = async (method, params) => {
+    switch (method) {
+      case "thread/read": return { thread: source }
+      case "thread/turns/list": return { data: [context.turn] }
+      case "thread/start": {
+        starts.push(params)
+        const id = "worker-" + starts.length
+        const thread = { ...source, id, sessionId: id, ephemeral: true, path: null, turns: [] }
+        return { ...params, thread, sandbox: { type: "readOnly", networkAccess: false } }
+      }
+      case "turn/start": {
+        turns.push(params)
+        const threadId = params.threadId
+        const id = "turn-" + turns.length
+        await hook("PostModelRequest", { ...context.sample, session_id: threadId, thread_id: threadId,
+          turn_id: id, response_id: "response-" + id, token_usage: { input_tokens: 500 } })
+        const item = { type: "agentMessage", phase: "final_answer", text: "answer-" + id }
+        server.emit("notice", "item/completed", { threadId, item })
+        server.emit("notice", "turn/completed", { threadId, turn: { id, status: "completed" } })
+        return { turn: { id, status: "inProgress" } }
+      }
+      default: throw new Error("Unexpected method " + method)
+    }
+  }
+  const respond = desktopRelay(() => true, { directory, create: () => server })
+  return { respond, starts, turns, source }
+}
+
+test("disabling automatic continuation never opens a second chat in single-chat mode", async t => {
+  const result = await handoff(t, false)
+  assert.equal(result.continue, false)
+  assert.match(result.stopReason, /已暂停/)
+})
+
+test("only the original Stop hook arms the receipt and keeps the real usage intact", async t => {
+  const { hook, state, receipt, sample, cwd } = await handoff(t)
+  const armed = await read(state)
+  assert.equal(armed.transferred, true)
+  assert.equal(armed.calls, 1)
+  assert.equal(await hook("Stop", { last_assistant_message: "more" }), undefined)
+  await hook("PostModelRequest", { ...sample, response_id: "local" })
+  assert.deepEqual(await read(state), armed)
+  const item = await read(receipt)
+  assert.equal(item.sessionId, hash(sourceId))
+  assert.equal(item.project, hash(cwd))
+  assert.equal(item.digest, armed.digest)
+  assert.doesNotMatch(JSON.stringify(item), /original-thread|original user message|work in progress/)
+  assert.equal((await hook("PreToolUse", { tool_name: "new_context" })).hookSpecificOutput.permissionDecision, "deny")
+  assert.equal((await hook("SessionStart", { source: "compact" })).continue, false)
+})
+
+test("handoff starts a read-only ephemeral task, keeps parent attribution and handles new input only once", async t => {
+  const context = await handoff(t)
+  const { respond, starts, turns } = host(context)
+  assert.equal(await final(await respond(request, meta)), "answer-turn-1")
+  assert.equal(starts.length, 1)
+  assert.equal(starts[0].ephemeral, true)
+  assert.equal(starts[0].sandbox, "read-only")
+  assert.equal(starts[0].approvalPolicy, "on-request")
+  assert.equal(starts[0].allowProviderModelFallback, false)
+  assert.equal(turns[0].rootTurnId, turnId)
+  assert.equal(turns[0].parentTurnId, turnId)
+  assert.match(turns[0].input[0].text, /阅读 HANDOFF.md/)
+  assert.doesNotMatch(turns[0].input[0].text, /original user message/)
+  assert.match(await final(await respond(request, meta)), /重复执行/)
+  assert.equal(turns.length, 1)
+  context.turn.items.push(user("first update"), user("second update"))
+  assert.equal(await final(await respond(request, meta)), "answer-turn-2")
+  assert.deepEqual(turns[1].input.map(part => part.text), ["first update", "second update"])
+  context.turn = { id: "next", items: [user("follow up")] }
+  assert.equal(await final(await respond(request, { ...meta, turn_id: "next" })), "answer-turn-3")
+  assert.equal(starts.length, 1)
+  assert.equal(turns[2].threadId, turns[0].threadId)
+})
+
+test("a different project, a stale receipt or an unconfirmed hook cannot launch a task", async t => {
+  for (const scenario of ["project", "file", "hook"]) {
+    const context = await handoff(t)
+    const { respond, source, starts } = host(context)
+    if (scenario === "project") source.cwd = tmpdir()
+    if (scenario === "file") await writeFile(context.report, "newer work")
+    if (scenario === "hook") context.turn.items.pop()
+    assert.match(await final(await respond(request, meta)), /不匹配|不一致/)
+    assert.equal(starts.length, 0)
+  }
+})
+
+test("other threads pass through and a disabled relay keeps its control message local", async t => {
+  const context = await handoff(t)
+  const inactive = desktopRelay(() => false, { directory: context.directory, create: () => assert.fail() })
+  assert.equal(await inactive(request, { ...meta, thread_id: "unrelated" }), undefined)
+  assert.match(await final(await inactive(request, meta)), /已暂停/)
+  const text = "<hook_prompt source='stop'>" + context.turn.items.at(-1).fragments[0].text + "</hook_prompt>"
+  const local = { ...request, input: [{ role: "user", content: [{ text }] }] }
+  assert.match(await final(await inactive(local)), /不匹配/)
+  assert.equal(await inactive({ ...request, input: [{ role: "user", content: [{ text: "quote " + text }] }] }), undefined)
+})
+
+test("desktop actions require a known tool, valid arguments and the exact result, with no approval fallback", () => {
+  const patch = '*** Begin Patch\n*** Add File: test.txt\n+"quoted"\n*** End Patch'
+  const call = desktopCall({ tool: "desktop_apply_patch", arguments: { patch } })
+  assert.equal(call.name, "exec")
+  assert.equal(call.input, "text(await tools.apply_patch(" + JSON.stringify(patch) + "))")
+  assert.throws(() => desktopCall({ tool: "other", arguments: {} }))
+  assert.throws(() => desktopCall({ tool: "desktop_exec_command", arguments: { cmd: "pwd", extra: true } }))
+  assert.throws(() => desktopCall({ tool: "desktop_exec_command", arguments: { cmd: "pwd", sandbox_permissions: "always" } }))
+  const result = { type: "custom_tool_call_output", call_id: call.call_id, output: "ok" }
+  assert.throws(() => desktopResult(call, [call, { ...result, call_id: "old" }]))
+  assert.throws(() => desktopResult(call, [{ ...call, input: "other" }, result]))
+  assert.throws(() => desktopResult(call, [call, { ...result, output: "Script failed: rejected by user" }]), /未获批准/)
+  assert.equal(desktopResult(call, [call, { ...result, output: "Script failed: syntax" }]).success, false)
+  assert.deepEqual(desktopResult(call, [call, result]), { success: true, contentItems: [{ type: "inputText", text: "ok" }] })
+})

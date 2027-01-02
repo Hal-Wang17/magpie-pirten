@@ -5,8 +5,12 @@ import { tmpdir } from "node:os"
 import { join } from "node:path"
 import test from "node:test"
 import plugin from "../index.mjs"
+import { readLimitCache } from "../plugins/pirten-handoff/limits-sync.mjs"
 import { CONFIDENTIALITY_PROMPT } from "../prompts.mjs"
 import { checkClient, discoverModels, modelRoutes, nativeCatalog, protocolOf } from "../models.mjs"
+
+// Keep offline window assertions independent of the local Pirten rules cache.
+const offlineApi = "https://example.org/v1"
 
 function routes() {
   return [
@@ -41,7 +45,7 @@ test("旧账号缓存中的同名模型按各自线路选择上下文，保留 C
   for (const route of data) {
     route.models = [{ id: "future-model", context_window: 922_000, max_output_tokens: 32_000 }]
   }
-  const hooks = await plugin({}, { fetch: () => assert.fail("本地目录不联网") })
+  const hooks = await plugin({}, { baseUrl: offlineApi, fetch: () => assert.fail("本地目录不联网") })
   const auth = { access: data[0].key, pirten: { routes: data } }
   const catalog = await hooks.provider.models({}, { auth, local: true })
   assert.deepEqual(Object.keys(catalog), ["future-model", "future-model@gemini-002"])
@@ -285,7 +289,9 @@ test("独立密钥刷新目录后，模型仅显示在供应商账号中，首�
   })
   const catalog = await hooks.provider.models({}, { auth, refresh: true })
   assert.deepEqual(Object.keys(catalog), ["gpt-6.2-sol"])
-  assert.equal(catalog["gpt-6.2-sol"].limit.context, 250_000)
+  // The public status card requires the official origin, which uses synced limits.
+  const { limits } = await readLimitCache()
+  assert.equal(catalog["gpt-6.2-sol"].limit.context, limits.gpt.inputTokens)
   assert.deepEqual(saved.pirten.models, [{ id: "gpt-6.2-sol" }])
   const card = await hooks.auth.usage(() => saved)
   const { usageWindowsHidden } = JSON.parse(await readFile(join(host.directory, "settings.json"), "utf8"))
@@ -390,6 +396,7 @@ test("本地目录不联网，手动刷新保存新模型并供当前进程立�
   let count = 0, stored
   const auth = { type: "oauth", access: data[0].key, refresh: "", metadata: { pirtenOwner: "test-owner" }, pirten: { routes: data } }
   const hooks = await plugin({ client: { auth: { set: async options => { stored = options.body } } } }, {
+    baseUrl: offlineApi,
     fetch: async (target, init) => {
       count++
       if (String(target).endsWith("/models")) return Response.json({ data: [{ id: "gpt-6.3-astra" }, { id: "gpt-next" }] })
@@ -406,9 +413,9 @@ test("本地目录不联网，手动刷新保存新模型并供当前进程立�
   assert.equal(stored.pirten.routes[0].models.length, 2)
   assert.equal(stored.metadata.pirtenOwner, "test-owner")
   const loaded = await hooks.auth.loader(() => auth)
-  await loaded.fetch("https://free.pirten.com/v1/responses", { method: "POST", body: JSON.stringify({ model: "gpt-next" }) })
+  await loaded.fetch(offlineApi + "/responses", { method: "POST", body: JSON.stringify({ model: "gpt-next" }) })
   assert.equal(count, 2)
-  const compact = await loaded.fetch("https://free.pirten.com/v1/responses/compact", { method: "POST", body: "{}" })
+  const compact = await loaded.fetch(offlineApi + "/responses/compact", { method: "POST", body: "{}" })
   assert.equal(compact.status, 400)
   assert.equal(count, 2)
 })

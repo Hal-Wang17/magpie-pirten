@@ -1,0 +1,236 @@
+import { isAbsolute, join, relative, resolve } from "node:path"
+import { withAccountLock } from "../../account-lock.mjs"
+import { AppServer } from "../../app-server.mjs"
+import { desktopCall, desktopResult, supportsDesktopTools } from "./desktop-tools.mjs"
+import { hash, readReport, relayFile, relayNotice, stateFile } from "./handoff-state.mjs"
+import { rulesDirectory } from "./limits-sync.mjs"
+import { HandoffError, relayResponse } from "./relay-stream.mjs"
+import { readRegularFile, saveState } from "./state-file.mjs"
+import { continuedInput, startWorker, workerTurn } from "./worker.mjs"
+
+const pending = "原聊天当前已有任务在执行，请等待本轮完成。"
+const invalid = "原聊天与本次交接记录不匹配，已停止自动续接。"
+const disabled = "Pirten 原聊天续接已暂停，请检查插件的自动交接和自动继续开关。"
+
+// A foreground stream occupies a Magpie request slot while the temporary
+// thread makes its own request. Fail visibly instead of queuing behind itself.
+async function checkCapacity(configRoot) {
+  if (!configRoot || !isAbsolute(configRoot)) return
+  const raw = await readRegularFile(join(configRoot, "providers.json"), 4 * 1024 * 1024)
+  if (!raw) return
+  const provider = JSON.parse(raw.replace(/^\uFEFF/, "")).providers?.find(item => item.id === "pirten")
+  if (provider?.maxConcurrency === 1 && !Object.values(provider.accountConcurrency ?? {}).some(n => n !== 1)) {
+    throw new HandoffError("Magpie 的 Pirten 并发只有 1，原聊天和临时任务需要同时占用两个本地请求名额。已暂停续接。")
+  }
+}
+
+// Use the gateway request to identify a turn, never as the source of a
+// working directory or a user prompt. Desktop remains the sole source writer.
+async function sourceInput(server, directory, receipt, meta) {
+  const threadId = meta.thread_id
+  const { thread } = await server.request("thread/read", { threadId, includeTurns: false })
+  if (thread.id !== threadId || threadId !== thread.sessionId || thread.ephemeral || thread.parentThreadId ||
+      thread.modelProvider !== "magpie" || hash(resolve(thread.cwd)) !== receipt.project) {
+    throw new HandoffError(invalid)
+  }
+  const { data: [turn, previous] } = await server.request("thread/turns/list", {
+    threadId, itemsView: "full", limit: 2, sortDirection: "desc",
+  })
+  if (turn?.id !== meta.turn_id) throw new HandoffError(invalid)
+  const prompts = turn.items.filter(item => item.type === "userMessage")
+  const turnHash = hash(turn.id)
+  const handled = { turn: turnHash, messages: prompts.length }
+  const seen = receipt.handled?.turn === turnHash ? receipt.handled.messages : 0
+  if (receipt.handled?.turn === turnHash && seen >= prompts.length) return { duplicate: true }
+  const first = !receipt.handled && receipt.workTurn === turnHash
+  if (first) {
+    const raw = await readRegularFile(stateFile(directory, receipt.sessionId, thread.cwd), 1024 * 1024)
+    const state = raw && JSON.parse(raw)
+    const hook = turn.items.findLastIndex(item => item.type === "hookPrompt" &&
+      item.fragments.some(part => part.text.includes(relayNotice(receipt.notice))))
+    if (!state?.transferred || !state.singleChat || state.sessionId !== receipt.sessionId ||
+        state.digest !== receipt.digest || state.workTurn !== receipt.workTurn || hook < 0) throw new HandoffError(invalid)
+    const updates = turn.items.slice(hook + 1).filter(item => item.type === "userMessage")
+    return { thread, turn, handled, input: updates.flatMap(item => item.content) }
+  }
+  const last = prompts.at(-1)
+  if (!last?.content?.length || turn.items.at(-1) !== last) throw new HandoffError(invalid)
+  const lastAnswer = previous?.items.findLast(item => item.type === "agentMessage")?.text
+  // A steer may deliver several additional user messages in one sample.
+  return { thread, turn, handled, input: prompts.slice(seen).flatMap(item => item.content), lastAnswer }
+}
+
+async function runChain(owner, receipt, file, meta, enabled, signal, progress) {
+  const { server, directory } = owner
+  if (!owner.initialized) {
+    const { codexHome } = await server.initialize()
+    if (!codexHome || relative(directory, rulesDirectory(codexHome))) throw new HandoffError(invalid)
+    owner.initialized = true
+  }
+  const current = await sourceInput(server, directory, receipt, meta)
+  if (current.duplicate) return "该轮已交由 Pirten 处理，已停止重复执行。"
+  const { thread, turn, handled, input, lastAnswer } = current
+  receipt.handled = handled
+  await saveState(file, receipt)
+  let prompt = input
+  let parent = turn
+  for (;;) {
+    signal.throwIfAborted()
+    if (!enabled()) throw new HandoffError(disabled)
+    if (!owner.id || !prompt.length) {
+      if (owner.id) await server.request("thread/unsubscribe", { threadId: owner.id })
+      await startWorker(owner, thread, receipt, signal)
+      progress("已核对 HANDOFF.md，正在接续任务。")
+      prompt = continuedInput(receipt, prompt, lastAnswer, owner.tools)
+    }
+    const { answer, state, turnId } = await workerTurn(owner, thread, parent, prompt, progress, signal)
+    if (!state.notice) return answer
+    const report = await readReport(thread.cwd, state.notice)
+    if (!state.transferred) {
+      // Keep the most recent verified report for a restart after final review.
+      if (report && !report.transfer) {
+        await saveState(file, { ...receipt, notice: state.notice, digest: report.digest, progress: report.progress })
+      }
+      return answer
+    }
+    if (!report?.transfer || report.digest !== state.digest || receipt.notice === state.notice) throw new HandoffError(invalid)
+    if (report.progress === receipt.progress) throw new HandoffError("两次交接记录的正文完全相同，已暂停自动续接。")
+    progress(answer)
+    Object.assign(receipt, { notice: state.notice, digest: report.digest, progress: report.progress })
+    await saveState(file, receipt)
+    parent = { id: turnId, rootTurnId: turn.rootTurnId ?? turn.id }
+    prompt = []
+  }
+}
+
+// One worker turn can span several native Desktop tool calls. Resolve only
+// the current HTTP response on each call. The worker waits for the matching
+// result and cannot continue if the user cancels in the original client.
+function beginStep(owner, receipt, file, meta, enabled, data, progress) {
+  owner.step = Promise.withResolvers()
+  owner.progress = progress
+  if (owner.waiting) {
+    const { call, answer } = owner.waiting
+    const result = desktopResult(call, data.input)
+    owner.waiting = undefined
+    answer.resolve(result)
+  } else {
+    owner.turn = meta.turn_id
+    owner.server.dynamicTool = params => {
+      if (!owner.tools || params.threadId !== owner.id || owner.waiting || !enabled()) throw new HandoffError(invalid)
+      const call = desktopCall(params)
+      const answer = Promise.withResolvers()
+      owner.waiting = { call, answer }
+      owner.step.resolve(call)
+      return answer.promise
+    }
+    runChain(owner, receipt, file, meta, enabled, owner.server.signal, text => owner.progress?.(text))
+      .then(text => owner.step.resolve(text), error => owner.step.reject(error))
+  }
+  return owner.step.promise
+}
+
+// A live temporary thread retains its history across follow-up turns. The
+// receipt and the visible source chat survive a plugin host restart.
+export function desktopRelay(enabled, { directory = rulesDirectory(), configRoot, create = AppServer.forHandoff } = {}) {
+  const owners = new Map()
+  async function release(key, owner) {
+    if (owners.get(key) !== owner) return
+    owners.delete(key)
+    clearTimeout(owner.timer)
+    clearTimeout(owner.check)
+    owner.waiting?.answer.reject(new Error("已停止原聊天工具请求。"))
+    await owner.server.close()
+  }
+  function keep(key, owner) {
+    owner.timer = setTimeout(() => release(key, owner).catch(() => {}), 30 * 60_000).unref()
+  }
+  // The foreground stream has ended while Desktop is running a tool. A stop
+  // during an approval prompt has no HTTP abort signal to forward to Codex.
+  function watchTool(key, owner, threadId, waiting) {
+    owner.check = setTimeout(async () => {
+      const result = await owner.server.request("thread/turns/list", {
+        threadId, limit: 1, itemsView: "notLoaded", sortDirection: "desc",
+      }).catch(() => undefined)
+      if (owners.get(key) !== owner || owner.waiting !== waiting) return
+      const turn = result?.data?.[0]
+      if (owner.server.signal.aborted || (turn && (turn.id !== owner.turn || ["interrupted", "failed"].includes(turn.status)))) {
+        await release(key, owner).catch(() => {})
+      } else {
+        watchTool(key, owner, threadId, waiting)
+      }
+    }, 5000).unref()
+  }
+  async function execute(file, meta, data, signal, progress) {
+    const raw = await readRegularFile(file, 4096)
+    const receipt = raw && JSON.parse(raw)
+    if (!receipt || receipt.sessionId !== hash(meta.thread_id) || receipt.model !== meta.model ||
+        meta.session_id !== meta.thread_id || !meta.turn_id || meta.request_kind !== "turn") {
+      throw new HandoffError(invalid)
+    }
+    if (!enabled()) throw new HandoffError(disabled)
+    await checkCapacity(configRoot)
+    signal.throwIfAborted()
+    const key = receipt.sessionId
+    let owner = owners.get(key)
+    if (owner?.server.signal.aborted || (owner?.waiting && owner.turn !== meta.turn_id)) {
+      await release(key, owner)
+      owner = undefined
+    }
+    if (!owner) {
+      owner = { directory, server: create(directory), tools: supportsDesktopTools(data) }
+      owners.set(key, owner)
+    }
+    clearTimeout(owner.timer)
+    clearTimeout(owner.check)
+    const abort = () => {
+      // Desktop can cancel a stream to steer a running turn. Retain a worker
+      // only after Codex confirms interruption, so the new input sees its work.
+      if (!owner.active) return owner.server.stop(signal.reason)
+      owner.server.request("turn/interrupt", owner.active).catch(() => owner.server.stop(signal.reason))
+    }
+    signal.addEventListener("abort", abort, { once: true })
+    try {
+      const reply = await beginStep(owner, receipt, file, meta, enabled, data, progress)
+      signal.throwIfAborted()
+      keep(key, owner)
+      if (owner.waiting) watchTool(key, owner, meta.thread_id, owner.waiting)
+      return reply
+    } catch (error) {
+      if (signal.aborted && owner.interrupted && !owner.waiting && !owner.server.signal.aborted) keep(key, owner)
+      else await release(key, owner)
+      throw error
+    } finally {
+      owner.progress = undefined
+      signal.removeEventListener("abort", abort)
+    }
+  }
+  return async function respond(data, metadata, signal) {
+    if (!Array.isArray(data.input)) return
+    const local = data.input.some(item => item?.role === "user" && Array.isArray(item.content) &&
+      item.content.some(part => typeof part?.text === "string" &&
+        /^<hook_prompt\b[^>]*>\s*\[pirten-handoff 原聊天续接 [0-9a-f-]+\]/.test(part.text)))
+    if (data.stream !== true && !local) return
+    if (typeof metadata?.thread_id !== "string" || typeof metadata.turn_id !== "string") {
+      if (local) return relayResponse(data.model, signal, async () => invalid)
+      return
+    }
+    const file = relayFile(directory, hash(metadata.thread_id))
+    if (!(await readRegularFile(file, 4096))) {
+      if (local) return relayResponse(data.model, signal, async () => invalid)
+      return
+    }
+    if (data.stream !== true) return relayResponse(data.model, signal, async () => invalid)
+    return relayResponse(data.model, signal, async (active, progress) => {
+      const claim = AbortSignal.any([active, AbortSignal.timeout(2500)])
+      try {
+        return await withAccountLock(file + ".lock", claim, () => execute(file, metadata, data, active, progress))
+      } catch (error) {
+        if (claim.aborted && !active.aborted && ["AbortError", "TimeoutError"].includes(error?.name)) {
+          throw new HandoffError(pending)
+        }
+        throw error
+      }
+    })
+  }
+}

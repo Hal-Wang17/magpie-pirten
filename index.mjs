@@ -1,5 +1,6 @@
 import { isDesktopMessage } from "./plugins/pirten-handoff/messages.mjs"
 import { readLimitCache, watchLimits } from "./plugins/pirten-handoff/limits-sync.mjs"
+import { desktopRelay } from "./plugins/pirten-handoff/relay.mjs"
 import { handoffManager } from "./plugins/pirten-handoff/registration.mjs"
 import { isPirtenModel } from "./plugins/pirten-handoff/usage.mjs"
 import { webAccount } from "./account.mjs"
@@ -92,11 +93,6 @@ async function readModelBody(request, init, signal, redact) {
 }
 
 function prepareResponses(data, handoffEnabled, auth) {
-  // Normal messages and tool results can themselves quote compaction requests.
-  if (isCompaction(data?.client_metadata?.["x-codex-turn-metadata"]) ||
-      (Array.isArray(data?.input) && data.input.some(item => item?.type === "compaction_trigger"))) {
-    return unsupportedCompaction()
-  }
   // Codex supplies SessionStart and PostToolUse context as developer messages.
   // Stop feedback already has the user role and carries a native hook envelope.
   // Magpie strips the provider prefix on the wire. A multi-route request
@@ -221,6 +217,11 @@ export const PirtenPlugin = async (input = {}, options = {}) => {
     return option("auto_handoff") !== false
   }
 
+  const relay = input.project?.id === "magpie" && input.directory
+    ? desktopRelay(() => handoffEnabled() && option("single_chat") === true && option("auto_continue") !== false,
+      { configRoot: input.directory })
+    : undefined
+
   // Magpie routes all account cards to the same user-level Codex hooks.
   const handoff = input.project?.id === "magpie" && input.magpie?.cardActions && input.directory
     ? handoffManager(input.directory, handoffEnabled)
@@ -286,6 +287,16 @@ export const PirtenPlugin = async (input = {}, options = {}) => {
           if (prepared instanceof Response) return prepared
           init = prepared.init
           const data = prepared.data
+          // Check the body before dispatching either a local or a remote request.
+          if (responses && data && (isCompaction(data.client_metadata?.["x-codex-turn-metadata"]) ||
+              (Array.isArray(data.input) && data.input.some(item => item?.type === "compaction_trigger")))) {
+            return unsupportedCompaction()
+          }
+          if (responses && data && relay && !headers.has("x-openai-subagent")) {
+            const raw = headers.get("x-codex-turn-metadata") ?? data.client_metadata?.["x-codex-turn-metadata"]
+            const response = await relay(data, typeof raw === "string" ? parseJson(raw) : raw, signal)
+            if (response) return response
+          }
           const requestedModel = data?.model ?? (pathModel ? decodeURIComponent(pathModel) : undefined)
           if (responses && data && option("codex_window_strict") === true) {
             // Preserve the requested model alias before selecting its wire model.
@@ -380,11 +391,15 @@ export const PirtenPlugin = async (input = {}, options = {}) => {
         },
         {
           key: "auto_handoff", label: "Codex 自动交接", default: true, placement: "top",
-          description: "在「用量 → 概览」安装交接，在 /hooks 信任后重启 Codex。按官网同步 GPT 和 Gemini 各自的调用、助手轮数与输入上限。主线程达到任一上限的 80% 时，保存 HANDOFF.md 并为未完成的任务创建独立新聊天。",
+          description: "在「用量 → 概览」安装交接，在 /hooks 信任后重启 Codex。按官网同步 GPT 和 Gemini 各自的调用、助手轮数与输入上限。主线程达到任一上限的 80% 时，保存 HANDOFF.md，按所选方式交接未完成的任务。",
         },
         {
-          key: "auto_continue", label: "新聊天自动继续", default: false, placement: "top",
-          description: "自动交接开启时生效。开启后在独立新聊天中执行下一步，关闭后等你打开新聊天并输入消息。自动继续可能产生单独判卷的短会话。",
+          key: "auto_continue", label: "交接后自动继续", default: false, placement: "top",
+          description: "自动交接开启时生效。关闭后，原聊天模式暂停，独立聊天模式等待下一条消息。自动继续可能产生单独判卷的短会话。",
+        },
+        {
+          key: "single_chat", label: "在原聊天继续", default: false, placement: "top",
+          description: "需同时开启自动交接与自动继续。Codex 以临时独立任务接手，原聊天显示进度、答复并接收追问。项目操作沿用原聊天审批。请求失败或拒绝操作时暂停。",
         },
         {
           key: "codex_window_strict", label: "Codex 窗内严格绑定", default: false, placement: "top",

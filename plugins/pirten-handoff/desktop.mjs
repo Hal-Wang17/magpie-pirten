@@ -1,14 +1,14 @@
-import { createHash, randomUUID } from "node:crypto"
-import { lstat, mkdir, open, readFile, unlink, writeFile } from "node:fs/promises"
-import { isAbsolute, join, resolve } from "node:path"
+import { randomUUID } from "node:crypto"
+import { lstat, mkdir, open, readFile, unlink } from "node:fs/promises"
+import { isAbsolute, join } from "node:path"
 import { setTimeout as delay } from "node:timers/promises"
-import { completedMarker, handoffMessage, headings, marker, reviewMessage, transferMarker } from "./messages.mjs"
+import { handoffMessage, reviewMessage } from "./messages.mjs"
+import { armRelay, hash, prepareSession, readReport, relayNotice, stateFile } from "./handoff-state.mjs"
 import { readRegularFile, saveState } from "./state-file.mjs"
 import { readLimitCache } from "./limits-sync.mjs"
 import { transferSession } from "./session.mjs"
 import { claimDesktopHandoff, isPirtenRoot, recordDesktopUsage } from "./usage.mjs"
 
-const hash = value => createHash("sha256").update(value).digest("hex")
 const stop = reason => ({ continue: false, stopReason: reason })
 const context = (hookEventName, additionalContext) => ({ hookSpecificOutput: { hookEventName, additionalContext } })
 
@@ -37,33 +37,6 @@ async function autoContinueEnabled(cwd, options) {
   }
 }
 
-async function readReport(cwd, id) {
-  if (!id) return
-  const raw = await readRegularFile(join(cwd, "HANDOFF.md"), 65536)
-  if (!raw || raw.includes("\0")) return
-  const lines = raw.replace(/^\uFEFF/, "").split(/\r?\n/)
-  if (lines.shift() !== marker(id)) return
-  while (lines.length && !lines.at(-1).trim()) lines.pop()
-  const completed = lines.at(-1)?.trim() === completedMarker
-  const transfer = lines.at(-1)?.trim() === transferMarker
-  if (completed || transfer) lines.pop()
-  if (lines.some(line => [completedMarker, transferMarker].includes(line.trim()))) return
-  let section = 0
-  let hasBody = false
-  for (const line of lines) {
-    if (/^#{1,2}(?:\s|$)/.test(line)) {
-      if ((section && !hasBody) || line !== headings[section]) return
-      section++
-      hasBody = false
-    } else if (line.trim()) {
-      hasBody = true
-    }
-  }
-  if (section === headings.length && hasBody) {
-    return { digest: hash(raw), completed, transfer }
-  }
-}
-
 async function finalReview(state, event, cwd) {
   // Stop can fire repeatedly within a single Codex turn, even across windows.
   if (state.reviewTurn || !state.count || !event.hasAnswer || !event.turnId) return {}
@@ -79,6 +52,16 @@ async function finalReview(state, event, cwd) {
 
 async function advance(state, event, cwd, options, limits) {
   const name = event.hook_event_name
+  const singleChat = state?.worker || state?.singleChat || options.single_chat === true
+  if (singleChat && name === "PreToolUse") {
+    return { output: { hookSpecificOutput: {
+      hookEventName: name, permissionDecision: "deny",
+      permissionDecisionReason: "原聊天续接请使用 HANDOFF.md 完成交接。",
+    } } }
+  }
+  if (singleChat && name === "SessionStart" && state) {
+    return { output: stop("检测到压缩操作，已暂停原聊天续接。请核对 HANDOFF.md 和任务进度。") }
+  }
   if (state?.transferred || (state?.failed && name !== "PostModelRequest")) return {}
   if (name === "PostModelRequest") return { next: recordDesktopUsage(state, event, limits) }
   if (!state) return {}
@@ -120,6 +103,12 @@ async function advance(state, event, cwd, options, limits) {
     autoContinue: await autoContinueEnabled(cwd, options),
     workTurn: event.turnId ?? state.workTurn,
   }
+  if (state.worker || options.single_chat === true) {
+    next.singleChat = true
+    if (!next.autoContinue || options.single_chat !== true) {
+      return { next: { ...next, failed: true }, output: stop("原聊天自动续接已暂停，请核对 Pirten 的交接后自动继续和在原聊天继续开关。") }
+    }
+  }
   const reason = handoffMessage(next)
   const output = name === "Stop" ? { decision: "block", reason } : context(name, reason)
   return { next, output }
@@ -148,25 +137,33 @@ function identifier(value) {
   return typeof value === "string" && value.trim() ? hash(value) : undefined
 }
 
-function stateFile(directory, sessionId, cwd) {
-  return join(directory, hash(sessionId + "\n" + resolve(cwd)) + ".json")
-}
-
-async function handoff(event, state, digest, cwd, directory, settingsPath, launch) {
+async function handoff(event, state, digest, cwd, directory, settingsPath, launch, options) {
   const notice = state.notice
   const job = { cwd, model: event.model, sourceId: event.session_id, notice }
   const file = stateFile(directory, state.sessionId, cwd)
+  if (state.worker || state.singleChat || options.single_chat === true) {
+    const report = await readReport(cwd, notice)
+    const enabled = state.autoContinue && options.single_chat === true && await autoContinueEnabled(cwd, options)
+    if (!enabled || !state.workTurn || event.hook_event_name !== "Stop" || !report?.transfer || report.digest !== digest) {
+      await saveState(file, { ...state, failed: true })
+      return stop("原聊天续接已暂停，请检查交接开关和 HANDOFF.md。")
+    }
+    // A temporary worker returns to its owner. Only the visible source requests
+    // another local response. Neither branch creates a second desktop chat.
+    if (state.worker) {
+      await saveState(file, { ...state, transferred: true, digest })
+      return
+    }
+    await armRelay(directory, state, report, cwd, event.model)
+    return { decision: "block", reason: relayNotice(notice) }
+  }
   let preparedId
   const prepare = async id => {
     const options = await providerOptions(settingsPath)
     if (options.auto_handoff === false || (await readReport(cwd, notice))?.digest !== digest) {
       throw new Error("交接已关闭或交接文件已变化。")
     }
-    const sessionId = hash(id)
-    const target = stateFile(directory, sessionId, cwd)
-    const initial = { sessionId, count: 0, calls: 0, assistantTurns: 0, inputTokens: 0, reached: false, recent: [], resume: { id: notice, digest } }
-    // A replay or a nonempty destination must never launch a second turn.
-    await writeFile(target, JSON.stringify(initial), { flag: "wx", mode: 0o600 })
+    await prepareSession(directory, id, cwd, notice, digest)
     await saveState(file, { ...state, transferred: true })
     preparedId = id
     return state.autoContinue && await autoContinueEnabled(cwd, options)
@@ -230,7 +227,7 @@ export async function handleHook(event, directory, settingsPath, launch = transf
     }
     const rules = ["PostModelRequest", "PostToolUse", "Stop"].includes(name) ? await loadRules(directory, name) : undefined
     const { next, output, transfer } = await advance(previous, sanitized, cwd, options, rules?.limits)
-    if (transfer) return await handoff(event, previous, transfer, cwd, directory, settingsPath, launch)
+    if (transfer) return await handoff(event, previous, transfer, cwd, directory, settingsPath, launch, options)
     if (next && next !== previous) await saveState(file, next)
     return output
   } finally {
