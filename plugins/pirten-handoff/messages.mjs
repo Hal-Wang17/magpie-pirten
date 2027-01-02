@@ -49,10 +49,7 @@ export function resumeMessage(id, wording = current) {
   ].join("\n")
 }
 
-export function handoffMessage({ count, calls, assistantTurns, inputTokens, notice, autoContinue, singleChat }, wording = current) {
-  const destination = autoContinue
-    ? "交接钩子将在本轮结束时创建独立新聊天，自动读取交接记录继续。"
-    : "交接钩子将在本轮结束时创建独立新聊天，在新聊天等候下一条反馈。"
+function handoffBody({ count, calls, assistantTurns, inputTokens, notice }, wording) {
   return [
     label + " 请写入 HANDOFF.md，准备交接。",
     calls == null
@@ -63,9 +60,14 @@ export function handoffMessage({ count, calls, assistantTurns, inputTokens, noti
     marker(notice), ...headings,
     ...wording.handoff,
     "仅在任务仍需继续且无需用户决定时，在文件末尾单独写入 " + transferMarker + "，回读后用简短进度回复结束本轮。",
-    singleChat ? "交接后由独立临时任务接手，进度与答复会显示在当前聊天。" : destination,
-    singleChat ? "请勿调用 new_context 或请求上游压缩。无法写文件时，说明进度和原因并暂停。"
-      : "请勿调用 new_context 或请求上游压缩。无法写文件时请说明进度，提示用户新建聊天后发送「" + RESUME + "」。",
+  ].join("\n")
+}
+
+export function handoffMessage(state) {
+  return [
+    handoffBody(state, current),
+    "交接后由独立临时任务接手，进度与答复会显示在当前聊天。",
+    "请勿调用 new_context 或请求上游压缩。无法写文件时，说明进度和原因并暂停。",
   ].join("\n")
 }
 
@@ -92,6 +94,16 @@ const v0203 = {
 }
 const supportedWording = [current, v0203]
 
+// Match historical desktop messages only. New instructions always use the relay.
+function isLegacyHandoff(text, data, wording) {
+  const body = handoffBody(data, wording)
+  const last = "请勿调用 new_context 或请求上游压缩。无法写文件时请说明进度，提示用户新建聊天后发送「" + RESUME + "」。"
+  return [
+    "交接钩子将在本轮结束时创建独立新聊天，自动读取交接记录继续。",
+    "交接钩子将在本轮结束时创建独立新聊天，在新聊天等候下一条反馈。",
+  ].some(line => text === [body, line, last].join("\n"))
+}
+
 // Only recognize complete messages produced by these hooks. Other developer
 // instructions can quote an example or contain the same file name.
 export function isDesktopMessage(text) {
@@ -101,14 +113,12 @@ export function isDesktopMessage(text) {
   const usage = text.match(/^本窗口已观测 (\d+) 次调用，估计 (\d+) 轮助手回复，最近输入 (\d+) tokens。$/m)
   if (usage) {
     const data = { notice: id, calls: Number(usage[1]), assistantTurns: Number(usage[2]), inputTokens: Number(usage[3]) }
-    return text === handoffMessage({ ...data, autoContinue: true, singleChat: true }) ||
-      [true, false].some(autoContinue => text === handoffMessage({ ...data, autoContinue }))
+    return text === handoffMessage(data) || isLegacyHandoff(text, data, current)
   }
   const stats = text.match(/^本窗口已成功生成 (\d+) 次，最近输入 (\d+) tokens。$/m)
   if (!stats) {
     return supportedWording.some(wording => text === resumeMessage(id, wording) || text === reviewMessage(id, wording))
   }
   const data = { notice: id, count: Number(stats[1]), inputTokens: Number(stats[2]) }
-  return supportedWording.some(wording =>
-    [true, false].some(autoContinue => text === handoffMessage({ ...data, autoContinue }, wording)))
+  return text === handoffMessage(data) || supportedWording.some(wording => isLegacyHandoff(text, data, wording))
 }

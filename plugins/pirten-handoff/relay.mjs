@@ -48,7 +48,7 @@ async function sourceInput(server, directory, receipt, meta) {
     const state = raw && JSON.parse(raw)
     const hook = turn.items.findLastIndex(item => item.type === "hookPrompt" &&
       item.fragments.some(part => part.text.includes(relayNotice(receipt.notice))))
-    if (!state?.transferred || !state.singleChat || state.sessionId !== receipt.sessionId ||
+    if (!state?.transferred || state.worker || state.notice !== receipt.notice || state.sessionId !== receipt.sessionId ||
         state.digest !== receipt.digest || state.workTurn !== receipt.workTurn || hook < 0) throw new HandoffError(invalid)
     const updates = turn.items.slice(hook + 1).filter(item => item.type === "userMessage")
     return { thread, turn, handled, input: updates.flatMap(item => item.content) }

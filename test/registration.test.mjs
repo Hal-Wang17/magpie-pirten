@@ -62,7 +62,7 @@ test("检查只读，刷新卡片自动补齐两个目录的 Pirten 条目，移
   const source = JSON.stringify(original, null, 2) + "\n"
   await writeFile(main, source)
   await writeFile(desktop, JSON.stringify(other))
-  assert.match((await action("handoff-install")).message, /已更新 Pirten 换窗.*5\/6/)
+  assert.match((await action("handoff-install")).message, /已更新 Pirten 原聊天交接提示.*5\/6/)
   const installed = await read(main)
   const desk = await read(desktop)
   assert.deepEqual(installed.models.slice(2), original.models.slice(2))
@@ -221,7 +221,7 @@ test("升级既有钩子时保留其他设置，移除时保留安装后用户�
   assert.deepEqual(models[1].model_messages, { tools: { note: "keep" } })
 })
 
-test("只替换插件原样管理的旧换窗提示，升级前后移除均可还原", async t => {
+test("只替换插件原样管理的旧换窗与新聊天提示，升级前后移除均可还原", async t => {
   const manager = await fixture(t)
   const file = join(manager.home, "magpie-models.json")
   const original = { slug: "pirten/a", model_messages: null }
@@ -230,17 +230,22 @@ test("只替换插件原样管理的旧换窗提示，升级前后移除均可�
   const read = async () => JSON.parse(await readFile(file, "utf8")).models
   const [legacy] = await read()
   legacy.model_messages.token_budget.guidance_message = "收到 Pirten 交接指令时，请按该指令保存进度并换窗。"
-  const edited = structuredClone(legacy)
+  const previous = structuredClone(legacy)
+  previous.slug = "pirten/previous"
+  previous.model_messages.token_budget.guidance_message = "收到 Pirten 交接指令时，请按指令保存进度并结束本轮，由钩子创建独立新聊天。"
+  const edited = structuredClone(previous)
   edited.slug = "pirten/edited"
   edited.model_messages.token_budget.reminder_threshold_tokens = 3200
-  await writeFile(file, JSON.stringify({ models: [legacy, edited] }))
+  await writeFile(file, JSON.stringify({ models: [legacy, previous, edited] }))
   await manager.actions()
-  const [upgraded, preserved] = await read()
-  assert.match(upgraded.model_messages.token_budget.guidance_message, /独立新聊天/)
+  const [upgraded, migrated, preserved] = await read()
+  const guidance = upgraded.model_messages.token_budget.guidance_message
+  assert.match(guidance, /临时任务在原聊天接续/)
+  assert.equal(migrated.model_messages.token_budget.guidance_message, guidance)
   assert.deepEqual(preserved, edited)
-  await writeFile(file, JSON.stringify({ models: [upgraded, { ...legacy, slug: "pirten/b" }, edited] }))
+  await writeFile(file, JSON.stringify({ models: [upgraded, { ...legacy, slug: "pirten/b" }, previous, edited] }))
   await manager.action("handoff-remove")
-  assert.deepEqual(await read(), [original, { ...original, slug: "pirten/b" }, edited])
+  assert.deepEqual(await read(), [original, { ...original, slug: "pirten/b" }, { ...original, slug: previous.slug }, edited])
 })
 
 test("目录损坏或多重链接时中止安装，保留其他目录和钩子", async t => {

@@ -10,12 +10,15 @@ export const catalogNames = ["magpie-models.json", "magpie-desktop-models.json"]
 
 // ModelTokenBudgetConfig requires the reminder and fallback fields as well as
 // enabled. Codex reads these defaults at session startup. The hooks own timing.
-const legacyGuidance = "收到 Pirten 交接指令时，请按该指令保存进度并换窗。"
+const legacyGuidance = new Set([
+  "收到 Pirten 交接指令时，请按该指令保存进度并换窗。",
+  "收到 Pirten 交接指令时，请按指令保存进度并结束本轮，由钩子创建独立新聊天。",
+])
 const defaults = {
   enabled: true,
   reminder_threshold_tokens: 8192,
   reminder_message_template: "当前上下文还剩 {n_remaining} tokens，请留出保存进度所需的空间。",
-  guidance_message: "收到 Pirten 交接指令时，请按指令保存进度并结束本轮，由钩子创建独立新聊天。",
+  guidance_message: "收到 Pirten 交接指令时，请按指令保存进度并结束本轮，由临时任务在原聊天接续。请勿调用 new_context。",
   auto_compact_fallback_prompt: "上下文即将用尽，请保存当前进度并按已有交接指令继续。",
   auto_compact_fallback_buffer_tokens: 4096,
 }
@@ -30,7 +33,8 @@ function originalShape(model) {
 
 function owned(budget) {
   const shape = budget?.magpie_pirten_handoff
-  const guidance = budget?.guidance_message === legacyGuidance ? legacyGuidance : defaults.guidance_message
+  const guidance = budget?.guidance_message
+  if (guidance !== defaults.guidance_message && !legacyGuidance.has(guidance)) return false
   return ["absent", "null", "null-budget", "present"].includes(shape) &&
     isDeepStrictEqual(budget, { ...defaults, guidance_message: guidance, magpie_pirten_handoff: shape })
 }
@@ -62,7 +66,7 @@ function planModel(model, operation, plan) {
   if (budget.enabled === true) plan.enabled++
   if (!owned(budget)) return false
   plan.owned++
-  if (budget.guidance_message === legacyGuidance) {
+  if (legacyGuidance.has(budget.guidance_message)) {
     plan.legacy = true
     if (operation === "install") {
       budget.guidance_message = defaults.guidance_message
@@ -103,8 +107,8 @@ export async function catalogPlan(home, operation = "check") {
 
 export function catalogReport(plan, tokenBudget, enabled) {
   if (!plan.total) return "未找到 Pirten 模型条目，请在 Magpie 接入 Codex、刷新 Pirten 模型目录后再检查 token_budget。"
-  let text = "Pirten 模型目录换窗已开启 " + plan.enabled + "/" + plan.total + " 项。"
-  if (plan.missing && enabled) text += "缺失的换窗设置会自动补齐。刷新用量后若仍有「修复 Codex 交接」，请点击修复。"
+  let text = "Pirten 模型目录交接提示已开启 " + plan.enabled + "/" + plan.total + " 项。"
+  if (plan.missing && enabled) text += "缺失的交接提示会自动补齐。刷新用量后若仍有「修复 Codex 交接」，请点击修复。"
   if (plan.enabled + plan.missing < plan.total) text += "部分条目保留了已有的停用或自定义设置。"
   if (tokenBudget === true) text += "Codex 默认配置已开启 token_budget，其他供应商也可能启用换窗。"
   return text

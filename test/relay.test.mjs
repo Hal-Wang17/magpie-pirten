@@ -1,9 +1,12 @@
 import test from "node:test"
 import assert from "node:assert/strict"
+import { randomUUID } from "node:crypto"
 import { EventEmitter } from "node:events"
 import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
+import { AppServer } from "../app-server.mjs"
+import { PirtenPlugin } from "../index.mjs"
 import { handleHook } from "../plugins/pirten-handoff/desktop.mjs"
 import { desktopCall, desktopResult } from "../plugins/pirten-handoff/desktop-tools.mjs"
 import { hash, relayFile, stateFile } from "../plugins/pirten-handoff/handoff-state.mjs"
@@ -35,11 +38,10 @@ async function handoff(t, autoContinue = true) {
   const report = join(cwd, "HANDOFF.md")
   const state = stateFile(directory, hash(sourceId), cwd)
   const receipt = relayFile(directory, hash(sourceId))
-  const pirten = { single_chat: true, auto_handoff: true, auto_continue: autoContinue }
+  const pirten = { auto_handoff: true, auto_continue: autoContinue }
   await writeFile(settings, JSON.stringify({ pluginOptions: { pirten } }))
   const event = { cwd, model, thread_id: sourceId, session_id: sourceId, turn_id: turnId }
-  const hook = (name, options = {}) => handleHook({ ...event, hook_event_name: name, ...options }, directory, settings,
-    () => assert.fail("must not start a persistent destination"))
+  const hook = (name, options = {}) => handleHook({ ...event, hook_event_name: name, ...options }, directory, settings)
   const sample = { kind: "sampling", status: "completed", response_id: "response-1", token_usage: { input_tokens: 212000 } }
   await hook("PostModelRequest", sample)
   const stop = { last_assistant_message: "still working" }
@@ -55,7 +57,7 @@ async function handoff(t, autoContinue = true) {
   return { cwd, directory, hook, sample, state, receipt, report, turn }
 }
 
-function host(context) {
+function host(context, threadOverrides = {}) {
   const { cwd, directory, hook } = context
   const projectId = "one-project"
   const source = { id: sourceId, sessionId: sourceId, cwd, projectId, model, modelProvider: "magpie" }
@@ -72,7 +74,7 @@ function host(context) {
       case "thread/start": {
         starts.push(params)
         const id = "worker-" + starts.length
-        const thread = { ...source, id, sessionId: id, ephemeral: true, path: null, turns: [] }
+        const thread = { ...source, id, sessionId: id, ephemeral: true, path: null, turns: [], ...threadOverrides }
         return { ...params, thread, sandbox: { type: "readOnly", networkAccess: false } }
       }
       case "turn/start": {
@@ -90,13 +92,44 @@ function host(context) {
     }
   }
   const respond = desktopRelay(() => true, { directory, create: () => server })
-  return { respond, starts, turns, source }
+  return { respond, starts, turns, source, server }
 }
 
-test("disabling automatic continuation never opens a second chat in single-chat mode", async t => {
+test("disabling automatic continuation pauses in the original chat", async t => {
   const result = await handoff(t, false)
   assert.equal(result.continue, false)
   assert.match(result.stopReason, /已暂停/)
+})
+
+test("the Magpie gateway uses only the two current switches, even with a saved opt-out from the old mode", async t => {
+  const context = await handoff(t)
+  const previous = process.env.CODEX_HOME
+  process.env.CODEX_HOME = context.cwd
+  t.after(() => {
+    if (previous === undefined) delete process.env.CODEX_HOME
+    else process.env.CODEX_HOME = previous
+  })
+  const { server, starts } = host(context)
+  t.mock.method(AppServer, "forHandoff", () => server)
+  const options = { single_chat: false, auto_handoff: true, auto_continue: false }
+  const plugin = await PirtenPlugin({
+    project: { id: "magpie" }, directory: context.cwd, magpie: { options: () => options },
+    fetch: () => assert.fail("relay requests must stay local"),
+  })
+  const auth = { key: randomUUID() }
+  const client = await plugin.auth.loader(() => auth)
+  const send = async () => final(await client.fetch("https://free.pirten.com/v1/responses", {
+    method: "POST", body: JSON.stringify(request), headers: { "x-codex-turn-metadata": JSON.stringify(meta) },
+  }))
+  assert.match(await send(), /已暂停/)
+  options.auto_continue = true
+  options.auto_handoff = false
+  assert.match(await send(), /已暂停/)
+  assert.equal(starts.length, 0)
+  options.auto_handoff = true
+  assert.equal(await send(), "answer-turn-1")
+  assert.equal(starts.length, 1)
+  assert.equal(starts[0].ephemeral, true)
 })
 
 test("only the original Stop hook arms the receipt and keeps the real usage intact", async t => {
@@ -140,13 +173,35 @@ test("handoff starts a read-only ephemeral task, keeps parent attribution and ha
   assert.equal(turns[2].threadId, turns[0].threadId)
 })
 
+test("the relay rejects persistent, reused, derived and mismatched destinations", async t => {
+  for (const overrides of [
+    { id: sourceId, sessionId: sourceId }, { sessionId: sourceId }, { parentThreadId: sourceId },
+    { forkedFromId: sourceId }, { attachedToThreadId: sourceId }, { projectId: "other" },
+    { model: "other" }, { ephemeral: false }, { path: "persistent" }, { turns: [{}] }, { cwd: tmpdir() },
+  ]) {
+    const context = await handoff(t)
+    const { respond, starts, turns } = host(context, overrides)
+    const result = await final(await respond(request, meta))
+    assert.match(result, /停止/)
+    assert.equal(starts.length, 1)
+    assert.equal(starts[0].ephemeral, true)
+    assert.equal(turns.length, 0)
+  }
+})
+
 test("a different project, a stale receipt or an unconfirmed hook cannot launch a task", async t => {
-  for (const scenario of ["project", "file", "hook"]) {
+  for (const scenario of ["project", "file", "hook", "notice", "worker"]) {
     const context = await handoff(t)
     const { respond, source, starts } = host(context)
     if (scenario === "project") source.cwd = tmpdir()
     if (scenario === "file") await writeFile(context.report, "newer work")
     if (scenario === "hook") context.turn.items.pop()
+    if (scenario === "notice" || scenario === "worker") {
+      const state = await read(context.state)
+      if (scenario === "notice") state.notice = "different"
+      else state.worker = true
+      await writeFile(context.state, JSON.stringify(state))
+    }
     assert.match(await final(await respond(request, meta)), /不匹配|不一致/)
     assert.equal(starts.length, 0)
   }

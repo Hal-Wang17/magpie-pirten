@@ -3,10 +3,9 @@ import { lstat, mkdir, open, readFile, unlink } from "node:fs/promises"
 import { isAbsolute, join } from "node:path"
 import { setTimeout as delay } from "node:timers/promises"
 import { handoffMessage, reviewMessage } from "./messages.mjs"
-import { armRelay, hash, prepareSession, readReport, relayNotice, stateFile } from "./handoff-state.mjs"
+import { armRelay, hash, readReport, relayNotice, stateFile } from "./handoff-state.mjs"
 import { readRegularFile, saveState } from "./state-file.mjs"
 import { readLimitCache } from "./limits-sync.mjs"
-import { transferSession } from "./session.mjs"
 import { claimDesktopHandoff, isPirtenRoot, recordDesktopUsage } from "./usage.mjs"
 
 const stop = reason => ({ continue: false, stopReason: reason })
@@ -52,38 +51,18 @@ async function finalReview(state, event, cwd) {
 
 async function advance(state, event, cwd, options, limits) {
   const name = event.hook_event_name
-  const singleChat = state?.worker || state?.singleChat || options.single_chat === true
-  if (singleChat && name === "PreToolUse") {
+  if (name === "PreToolUse") {
     return { output: { hookSpecificOutput: {
       hookEventName: name, permissionDecision: "deny",
       permissionDecisionReason: "原聊天续接请使用 HANDOFF.md 完成交接。",
     } } }
   }
-  if (singleChat && name === "SessionStart" && state) {
+  if (name === "SessionStart" && state) {
     return { output: stop("检测到压缩操作，已暂停原聊天续接。请核对 HANDOFF.md 和任务进度。") }
   }
   if (state?.transferred || (state?.failed && name !== "PostModelRequest")) return {}
   if (name === "PostModelRequest") return { next: recordDesktopUsage(state, event, limits) }
   if (!state) return {}
-  if (name === "PreToolUse") {
-    if (!state.notified) return {}
-    const report = await readReport(cwd, state.notice)
-    if (!report || report.completed) {
-      return { output: { hookSpecificOutput: {
-        hookEventName: name, permissionDecision: "deny",
-        permissionDecisionReason: "当前交接文件缺失、无效或已准备验收。停止换窗并说明进度。",
-      } } }
-    }
-    return { next: { ...state, digest: report.digest } }
-  }
-  if (name === "SessionStart") {
-    if (!state.notified && !state.count) return {}
-    if (!state.digest || state.digest !== (await readReport(cwd, state.notice))?.digest) {
-      return { output: stop("当前窗口缺少已核对的 Pirten 交接记录，请检查 HANDOFF.md 后再继续。") }
-    }
-    // An in-flight pre-upgrade handoff may still have called new_context.
-    return { transfer: state.digest }
-  }
   if (name === "Stop" && state.notified && event.hasAnswer && state.workTurn === event.turnId) {
     const report = await readReport(cwd, state.notice)
     if (report?.transfer) return { transfer: report.digest }
@@ -103,10 +82,10 @@ async function advance(state, event, cwd, options, limits) {
     autoContinue: await autoContinueEnabled(cwd, options),
     workTurn: event.turnId ?? state.workTurn,
   }
-  if (state.worker || options.single_chat === true) {
-    next.singleChat = true
-    if (!next.autoContinue || options.single_chat !== true) {
-      return { next: { ...next, failed: true }, output: stop("原聊天自动续接已暂停，请核对 Pirten 的交接后自动继续和在原聊天继续开关。") }
+  if (!next.autoContinue) {
+    return {
+      next: { ...next, failed: true },
+      output: stop("已到交接点，原聊天续接已暂停。请开启「交接后自动继续」后在当前聊天发送消息。"),
     }
   }
   const reason = handoffMessage(next)
@@ -137,53 +116,24 @@ function identifier(value) {
   return typeof value === "string" && value.trim() ? hash(value) : undefined
 }
 
-async function handoff(event, state, digest, cwd, directory, settingsPath, launch, options) {
-  const notice = state.notice
-  const job = { cwd, model: event.model, sourceId: event.session_id, notice }
+async function handoff(state, digest, cwd, directory, model, options) {
   const file = stateFile(directory, state.sessionId, cwd)
-  if (state.worker || state.singleChat || options.single_chat === true) {
-    const report = await readReport(cwd, notice)
-    const enabled = state.autoContinue && options.single_chat === true && await autoContinueEnabled(cwd, options)
-    if (!enabled || !state.workTurn || event.hook_event_name !== "Stop" || !report?.transfer || report.digest !== digest) {
-      await saveState(file, { ...state, failed: true })
-      return stop("原聊天续接已暂停，请检查交接开关和 HANDOFF.md。")
-    }
-    // A temporary worker returns to its owner. Only the visible source requests
-    // another local response. Neither branch creates a second desktop chat.
-    if (state.worker) {
-      await saveState(file, { ...state, transferred: true, digest })
-      return
-    }
-    await armRelay(directory, state, report, cwd, event.model)
-    return { decision: "block", reason: relayNotice(notice) }
-  }
-  let preparedId
-  const prepare = async id => {
-    const options = await providerOptions(settingsPath)
-    if (options.auto_handoff === false || (await readReport(cwd, notice))?.digest !== digest) {
-      throw new Error("交接已关闭或交接文件已变化。")
-    }
-    await prepareSession(directory, id, cwd, notice, digest)
-    await saveState(file, { ...state, transferred: true })
-    preparedId = id
-    return state.autoContinue && await autoContinueEnabled(cwd, options)
-  }
-  let message
-  try {
-    const { id, started } = await launch(job, prepare)
-    const link = "[打开新聊天](codex://threads/" + id + ")"
-    message = started ? "已在独立新聊天中启动续接。" + link : "已创建独立新聊天，请打开后输入下一条消息。" + link
-  } catch {
+  const enabled = state.autoContinue && await autoContinueEnabled(cwd, options)
+  const report = await readReport(cwd, state.notice)
+  if (!enabled || !state.workTurn || !report?.transfer || report.digest !== digest) {
     await saveState(file, { ...state, failed: true })
-    message = preparedId
-      ? "自动交接未完成。请先[打开新聊天](codex://threads/" + preparedId + ")查看进度。如需继续，发送「阅读 HANDOFF.md 继续执行」。"
-      : "自动交接未完成，请检查 Codex CLI 和交接文件。在同一项目新建聊天，发送「阅读 HANDOFF.md 继续执行」。"
+    return stop("原聊天续接已暂停，请检查交接开关和 HANDOFF.md。")
   }
-  if (event.hook_event_name === "SessionStart") return { ...stop(message), systemMessage: message }
-  return { decision: "block", reason: "[pirten-handoff 自动指令] 在原聊天只向用户转达以下结果和完整链接，然后结束本轮，勿再执行任务或修改交接文件。\n" + message }
+  // Workers return to the existing relay. Only the original chat can arm it.
+  if (state.worker) {
+    await saveState(file, { ...state, transferred: true, digest })
+    return
+  }
+  await armRelay(directory, state, report, cwd, model)
+  return { decision: "block", reason: relayNotice(state.notice) }
 }
 
-export async function handleHook(event, directory, settingsPath, launch = transferSession, loadRules = readLimitCache) {
+export async function handleHook(event, directory, settingsPath, loadRules = readLimitCache) {
   if (!isPirtenRoot(event) || event.tool_target_is_remote) return
   const name = event.hook_event_name
   if (name === "PreToolUse" && event.tool_name !== "new_context") return
@@ -227,7 +177,7 @@ export async function handleHook(event, directory, settingsPath, launch = transf
     }
     const rules = ["PostModelRequest", "PostToolUse", "Stop"].includes(name) ? await loadRules(directory, name) : undefined
     const { next, output, transfer } = await advance(previous, sanitized, cwd, options, rules?.limits)
-    if (transfer) return await handoff(event, previous, transfer, cwd, directory, settingsPath, launch, options)
+    if (transfer) return await handoff(previous, transfer, cwd, directory, event.model, options)
     if (next && next !== previous) await saveState(file, next)
     return output
   } finally {

@@ -10,11 +10,11 @@ export function stateFile(directory, sessionId, cwd) {
   return join(directory, hash(sessionId + "\n" + resolve(cwd)) + ".json")
 }
 
-export async function prepareSession(directory, id, cwd, notice, digest, worker = false) {
+export async function prepareWorker(directory, id, cwd, notice, digest) {
   const sessionId = hash(id)
   const initial = {
     sessionId, count: 0, calls: 0, assistantTurns: 0, inputTokens: 0, reached: false, recent: [],
-    resume: { id: notice, digest }, ...(worker && { worker: true }),
+    resume: { id: notice, digest }, worker: true,
   }
   // An existing destination cannot be claimed a second time.
   await writeFile(stateFile(directory, sessionId, cwd), JSON.stringify(initial), { flag: "wx", mode: 0o600 })
@@ -35,7 +35,7 @@ export async function armRelay(directory, state, report, cwd, model) {
   const path = relayFile(directory, sessionId)
   await writeFile(path, JSON.stringify(receipt), { flag: "wx", mode: 0o600 })
   try {
-    await saveState(stateFile(directory, sessionId, cwd), { ...state, transferred: true, singleChat: true, digest })
+    await saveState(stateFile(directory, sessionId, cwd), { ...state, transferred: true, digest })
   } catch (error) {
     await unlink(path).catch(() => {})
     throw error

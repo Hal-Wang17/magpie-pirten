@@ -1,6 +1,6 @@
 import { desktopTools, toolGuide } from "./desktop-tools.mjs"
 import { independentThread } from "../../app-server.mjs"
-import { hash, prepareSession, readReport, stateFile } from "./handoff-state.mjs"
+import { hash, prepareWorker, readReport, stateFile } from "./handoff-state.mjs"
 import { marker, resumeMessage } from "./messages.mjs"
 import { HandoffError } from "./relay-stream.mjs"
 import { readRegularFile } from "./state-file.mjs"
@@ -31,7 +31,7 @@ export async function startWorker(owner, source, receipt, signal) {
       info.approvalsReviewer !== "user" || info.sandbox?.type !== policy.type || info.sandbox.networkAccess === true) {
     throw new HandoffError("临时任务的项目或权限与交接要求不符，已停止。")
   }
-  await prepareSession(directory, id, cwd, notice, digest, true)
+  await prepareWorker(directory, id, cwd, notice, digest)
   await verifyReport(cwd, receipt)
   owner.id = id
   owner.file = stateFile(directory, hash(id), cwd)

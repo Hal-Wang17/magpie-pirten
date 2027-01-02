@@ -32,7 +32,7 @@ async function main() {
     ? process.argv[3]
     : join(process.env.XDG_CONFIG_HOME || join(homedir(), ".config"), "magpie")
   if (!isAbsolute(config)) throw new Error()
-  const result = await handleHook(event, rulesDirectory(), join(config, "settings.json"), undefined, loadRules)
+  const result = await handleHook(event, rulesDirectory(), join(config, "settings.json"), loadRules)
   if (result) console.log(JSON.stringify(result))
 }
 

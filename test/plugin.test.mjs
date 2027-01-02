@@ -62,11 +62,12 @@ test("Magpie 注册登录选项，未读取账号目录前没有默认模型", a
   assert.deepEqual(hooks.auth.options.map(o => [o.key, o.default, o.placement]), [
     ["follow_upstream_concurrency", false, "top"],
     ["auto_handoff", true, "top"], ["auto_continue", false, "top"],
-    ["single_chat", false, "top"], ["codex_window_strict", false, "top"],
+    ["codex_window_strict", false, "top"],
     ["redact_sensitive", true, "top"], ["redaction_stats", true, "top"],
   ])
   assert.deepEqual(hooks.auth.options.slice(-2).map(o => o.label), ["请求正文脱敏", "记录脱敏统计"])
   assert.equal(hooks.auth.options[0].label, "跟随上游并发")
+  assert.ok(hooks.auth.options.every(option => option.label !== "在原聊天继续"))
   assert.deepEqual(await hooks.auth.loader(async () => undefined), {})
   const [method] = hooks.auth.methods
   assert.equal(method.type, "api")
@@ -211,12 +212,12 @@ test("交接指令按 user 角色直达 Responses，保留 Codex 钩子来源、
   const verify = reviewMessage(notice)
   const asDeveloper = text => ({ type: "message", role: "developer", content: [{ type: "input_text", text }] })
   for (const counters of [
-    { count: 80, autoContinue: true },
-    { count: 80, autoContinue: false },
-    { calls: 76, assistantTurns: 63, autoContinue: true },
-    { calls: 65, assistantTurns: 64, autoContinue: false },
+    { count: 80 },
+    { calls: 76, assistantTurns: 63 },
   ]) {
     const save = handoffMessage({ notice, inputTokens: 1200, ...counters })
+    assert.match(save, /独立临时任务/)
+    assert.doesNotMatch(save, /新聊天/)
     const history = [
       asDeveloper(resume),
       { type: "function_call", name: "read_file", arguments: "{}", call_id: "one" },

@@ -218,7 +218,7 @@ export const PirtenPlugin = async (input = {}, options = {}) => {
   }
 
   const relay = input.project?.id === "magpie" && input.directory
-    ? desktopRelay(() => handoffEnabled() && option("single_chat") === true && option("auto_continue") !== false,
+    ? desktopRelay(() => handoffEnabled() && option("auto_continue") !== false,
       { configRoot: input.directory })
     : undefined
 
@@ -391,15 +391,11 @@ export const PirtenPlugin = async (input = {}, options = {}) => {
         },
         {
           key: "auto_handoff", label: "Codex 自动交接", default: true, placement: "top",
-          description: "在「用量 → 概览」安装交接，在 /hooks 信任后重启 Codex。同步 Pirten 官网推荐的交接比例和 GPT、Gemini 各自的上限。主线程的调用次数、助手轮数或最近输入达到对应交接点时，保存 HANDOFF.md，按所选方式交接未完成的任务。",
+          description: "在「用量 → 概览」安装交接，在 /hooks 信任后重启 Codex。按 Pirten 官网推荐比例和各模型的上限计算交接点。主线程的调用次数、助手轮数或最近输入达到交接点时，在原聊天处理交接。",
         },
         {
           key: "auto_continue", label: "交接后自动继续", default: false, placement: "top",
-          description: "自动交接开启时生效。关闭后，原聊天模式暂停，独立聊天模式等待下一条消息。自动继续可能产生单独判卷的短会话。",
-        },
-        {
-          key: "single_chat", label: "在原聊天继续", default: false, placement: "top",
-          description: "需同时开启自动交接与自动继续。Codex 以临时独立任务接手，原聊天显示进度、答复并接收追问。项目操作沿用原聊天审批。请求失败或拒绝操作时暂停。",
+          description: "配合「Codex 自动交接」使用。开启后，临时任务读取 HANDOFF.md 接手，进度、答复和追问留在原聊天。关闭时到达交接点即暂停。自动继续可能产生单独判卷的短会话。",
         },
         {
           key: "codex_window_strict", label: "Codex 窗内严格绑定", default: false, placement: "top",
