@@ -62,6 +62,7 @@ test("Magpie 注册登录选项，未读取账号目录前没有默认模型", a
   assert.deepEqual(hooks.auth.options.map(o => [o.key, o.default, o.placement]), [
     ["follow_upstream_concurrency", false, "top"],
     ["auto_handoff", true, "top"], ["auto_continue", false, "top"],
+    ["block_codex_compaction", true, "top"],
     ["codex_window_strict", false, "top"],
     ["redact_sensitive", true, "top"], ["redaction_stats", true, "top"],
   ])
@@ -354,6 +355,19 @@ test("检查请求流时允许取消，正常请求流逐字节转发", { timeou
   assert.equal(calls.length, 0)
   await fetch(api, { method: "POST", body: new Response(body).body })
   assert.equal(calls[0].raw, body)
+})
+
+test("关闭 Codex 客户端压缩拦截后仍保护 Pirten 上游", async () => {
+  const { fetch, calls } = await fixture(ok, { block_codex_compaction: false })
+  const manual = JSON.stringify({ compaction: { trigger: "manual" } })
+  const result = await fetch(api, { method: "POST", body, headers: { "x-codex-turn-metadata": manual } })
+  assert.equal(result.status, 400)
+  assert.equal((await result.json()).error.code, "pirten_compaction_unsupported")
+  assert.equal(calls.length, 0)
+  const automatic = { ...JSON.parse(body), context_management: [{ type: "compaction" }] }
+  await fetch(api, { method: "POST", body: JSON.stringify(automatic) })
+  assert.equal(calls.length, 1)
+  assert.equal(calls[0].data.context_management, undefined)
 })
 
 test("仅移除内嵌的自动压缩选项，保留其他上下文设置和工具历史", async () => {

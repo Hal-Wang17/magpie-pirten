@@ -66,8 +66,9 @@ export function desktopCall(params) {
 
 export function desktopResult(call, items) {
   const request = items.find(item => item.type === call.type && item.call_id === call.call_id)
-  const result = items.find(item => item.type === "custom_tool_call_output" && item.call_id === call.call_id)
-  if (!result || request?.name !== call.name || request.input !== call.input) {
+  const result = items.find(item => item.type === call.type + "_output" && item.call_id === call.call_id)
+  const field = call.type === "function_call" ? "arguments" : "input"
+  if (!result || request?.name !== call.name || request[field] !== call[field]) {
     throw new HandoffError("原聊天工具结果缺失或与本次请求不匹配，已停止。")
   }
   const parts = Array.isArray(result.output) ? result.output : [{ type: "input_text", text: result.output }]
@@ -76,7 +77,19 @@ export function desktopResult(call, items) {
     if (part.type === "input_image" && typeof part.image_url === "string") return { type: "inputImage", imageUrl: part.image_url }
     throw new HandoffError("原聊天工具结果格式不受支持，已停止。")
   })
-  const failed = contentItems[0]?.text?.startsWith("Script failed")
+  // A steer can make Code Mode yield while the original approval is open.
+  // Only the native wait result can confirm completion or a user rejection.
+  const header = contentItems[0]?.text
+  const running = /^Script running with cell ID ([\w:.-]{1,128})\r?\nWall time /.exec(header)
+  if (running) {
+    const args = JSON.stringify({ cell_id: running[1] })
+    if (call.name === "wait" && args !== call.arguments) throw new HandoffError("原聊天等待的工具标识已变化，已停止。")
+    return {
+      type: "function_call", id: "fc_" + randomUUID(), call_id: "call_" + randomUUID(),
+      name: "wait", arguments: args, status: "completed",
+    }
+  }
+  const failed = header?.startsWith("Script failed")
   const denied = /approval request failed|rejected by user|user rejected|aborted by user|approval review rejected|用户拒绝|用户已取消/i
   if (failed && contentItems.some(item => denied.test(item.text))) {
     throw new HandoffError("原聊天中的操作未获批准或已取消，自动续接已停止。")

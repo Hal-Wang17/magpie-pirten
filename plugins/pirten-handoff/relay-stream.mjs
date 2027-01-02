@@ -54,9 +54,10 @@ export function relayResponse(model, signal, run) {
         return "Pirten 原聊天续接已停止。请检查 Codex 版本、插件交接开关和 HANDOFF.md。"
       }).then(result => {
         if (active.aborted) return
-        if (result?.type === "custom_tool_call") {
+        if (result?.type === "custom_tool_call" || result?.type === "function_call") {
           const output_index = response.output.length
-          send("response.output_item.added", { output_index, item: { ...result, input: "", status: "in_progress" } })
+          const field = result.type === "function_call" ? "arguments" : "input"
+          send("response.output_item.added", { output_index, item: { ...result, [field]: "", status: "in_progress" } })
           send("response.output_item.done", { output_index, item: result })
           response.output.push(result)
         } else {

@@ -1,5 +1,5 @@
 import { createHash } from "node:crypto"
-import { unlink, writeFile } from "node:fs/promises"
+import { readdir, unlink, writeFile } from "node:fs/promises"
 import { join, resolve } from "node:path"
 import { completedMarker, headings, marker, transferMarker } from "./messages.mjs"
 import { fields } from "./rules.mjs"
@@ -40,6 +40,31 @@ export async function armRelay(directory, state, report, cwd, model) {
   } catch (error) {
     await unlink(path).catch(() => {})
     throw error
+  }
+}
+
+// Older relays stopped on repeated progress before saving the new marker.
+// Only recover a verified successor from this project on a new user turn.
+// Matching text or a changed file on its own is never sufficient.
+export async function repeatedSuccessor(directory, cwd, receipt) {
+  const raw = await readRegularFile(join(cwd, "HANDOFF.md"), 65536)
+  const notice = raw?.match(/^\uFEFF?# HANDOFF · Pirten ([0-9a-f]{8}-[0-9a-f]{3})\r?\n/)?.[1]
+  if (!notice || notice === receipt.notice) return
+  const report = await readReport(cwd, notice)
+  if (!report?.transfer || report.progress !== receipt.progress) return
+  for (const name of await readdir(directory)) {
+    if (!/^[a-f0-9]{64}\.json$/.test(name)) continue
+    const file = join(directory, name)
+    const state = await readRegularFile(file, 1024 * 1024).catch(() => undefined)
+    if (!state?.includes(notice)) continue
+    let worker
+    try { worker = JSON.parse(state) } catch { continue }
+    if (worker?.worker !== true || worker.transferred !== true || worker.failed || !worker.resume) continue
+    if (worker.notice === notice && worker.digest === report.digest &&
+        worker.resume.id === receipt.notice && worker.resume.digest === receipt.digest &&
+        stateFile(directory, worker.sessionId, cwd) === file) {
+      return { notice, digest: report.digest }
+    }
   }
 }
 

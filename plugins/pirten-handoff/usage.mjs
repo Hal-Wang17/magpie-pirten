@@ -113,7 +113,7 @@ export function recordDesktopUsage(previous, event, limits = DEFAULT_LIMITS) {
   return next
 }
 
-export function claimDesktopHandoff(state, event, limits) {
+export function claimDesktopHandoff(state, event, limits, inputCeiling = Infinity) {
   if (!state || state.notified || !isPirtenRoot(event) || state.sessionId !== event.session_id ||
       (state.workTurn && event.turnId && state.workTurn !== event.turnId) ||
       !["PostToolUse", "Stop"].includes(event.hook_event_name)) {
@@ -123,8 +123,8 @@ export function claimDesktopHandoff(state, event, limits) {
   // lack the input family, so only their call and turn counts are portable.
   const calls = state.calls ?? state.count
   const assistantTurns = state.assistantTurns ?? state.count
-  const input = state.inputFamily === familyOf(event.model) ? state.inputTokens : 0
-  if (!state.reached && !handoffDue(calls, assistantTurns, input, event.model, limits)) {
+  const input = state.inputFamily === familyOf(event.model) ? state.inputTokens ?? 0 : 0
+  if (!state.reached && input < inputCeiling && !handoffDue(calls, assistantTurns, input, event.model, limits)) {
     return { state, notify: false }
   }
   return { state: { ...state, calls, assistantTurns, reached: true, notified: true }, notify: true }

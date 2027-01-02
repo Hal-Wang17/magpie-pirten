@@ -40,6 +40,24 @@ function document(prompt) {
   return [title, ...Object.values(fields).map(name => "## " + name + "\n\n已核对 " + name)].join("\n\n")
 }
 
+test("PreCompact 默认仅拦截 Pirten 自动及手动压缩，独立于自动交接开关和计数状态", async t => {
+  const { hook, saveOptions, generate, state } = await fixture(t, null)
+  for (const trigger of ["auto", "manual"]) {
+    const blocked = await hook("PreCompact", { trigger })
+    assert.equal(blocked.continue, false)
+    assert.match(blocked.stopReason, trigger === "manual" ? /手动压缩/ : /自动压缩/)
+    assert.equal(await hook("PreCompact", { trigger, model: "other/gpt-6.3-astra" }), undefined)
+  }
+  assert.equal(await hook("PreCompact", { trigger: "other" }), undefined)
+  await generate("original", 300)
+  const before = await state()
+  await saveOptions({ auto_handoff: false })
+  assert.equal((await hook("PreCompact", { trigger: "manual" })).continue, false)
+  await saveOptions({ block_codex_compaction: false })
+  for (const trigger of ["auto", "manual"]) assert.equal(await hook("PreCompact", { trigger }), undefined)
+  assert.deepEqual(await state(), before)
+})
+
 test("桌面钩子忽略其他模型、子线程和无关事件，不持久化工具内容或原始标识符", async t => {
   const { cwd, generate, hook, state } = await fixture(t, null)
   await generate("first", 200000, { model: "other/gpt-6.3-astra" })
@@ -64,6 +82,26 @@ test("并发生成去重，200K 触发后工具与结束回调竞争，只有一
   assert.match(prompt, /HANDOFF.md/)
   await generate("c", 100)
   assert.equal(await hook("PostToolUse"), undefined)
+})
+
+test("官网窗口大于目录中的可用窗口时，提前留出交接空间，保持官网计数", async t => {
+  const { cwd, generate, store, hook, state } = await fixture(t)
+  const path = join(cwd, "magpie-models.json")
+  const model = { slug: "pirten/gpt-6.3-astra", context_window: 250000, auto_compact_token_limit: 250000 }
+  await writeFile(path, JSON.stringify({ models: [{ ...model, slug: "other/gpt", context_window: 10000 }, model] }))
+  await mkdir(store)
+  const limits = {
+    handoffPercent: 85, gpt: { calls: 140, assistantTurns: 130, inputTokens: 400000 },
+    gemini: { calls: 140, assistantTurns: 140, inputTokens: 1000000 },
+  }
+  const now = Date.now()
+  await writeFile(join(store, "session-limits.json"), JSON.stringify({ limits, updatedAt: now, attemptedAt: now }))
+  await generate("early", 216807)
+  assert.equal(await hook("PostToolUse"), undefined)
+  await generate("due", 216808)
+  const prompt = await hook("PostToolUse")
+  assert.match(prompt.hookSpecificOutput.additionalContext, /准备交接/)
+  assert.equal((await state()).calls, 2)
 })
 
 test("原聊天在工具执行期间同步新比例，下一次回调按已有用量交接", async t => {

@@ -1,6 +1,6 @@
 import { desktopTools, toolGuide } from "./desktop-tools.mjs"
 import { independentThread } from "../../app-server.mjs"
-import { hash, prepareWorker, readReport, stateFile } from "./handoff-state.mjs"
+import { hash, prepareWorker, readReport, repeatedSuccessor, stateFile } from "./handoff-state.mjs"
 import { workspaceEvidence } from "./evidence.mjs"
 import { marker, recheck, resumeMessage } from "./messages.mjs"
 import { requirementIds } from "./report-quality.mjs"
@@ -20,11 +20,15 @@ const policy = { type: "readOnly", networkAccess: false }
 export async function startWorker(owner, source, receipt, signal, turns) {
   const { server, directory } = owner
   const { cwd, projectId } = source
-  const { model, notice, digest } = receipt
-  const report = await verifyReport(cwd, receipt)
   // A new follow-up after a restart can be a different task. Only enforce
   // numbered carry-over within the same active transfer chain.
   const continuing = !receipt.handled || receipt.handled.turn === hash(turns[0].id)
+  if (!continuing) {
+    const successor = await repeatedSuccessor(directory, cwd, receipt)
+    if (successor) Object.assign(receipt, successor)
+  }
+  const { model, notice, digest } = receipt
+  const report = await verifyReport(cwd, receipt)
   const requirements = continuing && report.transfer ? requirementIds(report.sections.goal) : []
   const workspace = await workspaceEvidence(cwd, report.sections.changes, turns)
   signal.throwIfAborted()

@@ -199,24 +199,24 @@ magpie provider refresh pirten
 | GPT 最近一次输入 | 250,000 tokens | **200,000 tokens** |
 | Gemini 最近一次输入 | 1,000,000 tokens | **800,000 tokens** |
 
-桌面钩子按 `pirten/` 前缀识别 Pirten 主线程，包括同名线路别名，跳过子代理和其他供应商。输入阈值随模型选择。钩子识别 Gemini 模型名和可识别的线路别名，无法辨别时按 GPT 的上限计算。表中阈值适用于能向插件提供交接事件的客户端。
+桌面交接计数按 `pirten/` 前缀识别 Pirten 主线程，包括同名线路别名，跳过子代理和其他供应商。输入阈值随模型选择。钩子识别 Gemini 模型名和可识别的线路别名，无法辨别时按 GPT 的上限计算。表中阈值适用于能向插件提供交接事件的客户端。
 
 从 v0.25.0 起，Codex 桌面端统一在原聊天接续。开启 **Codex 自动交接** 和 **交接后自动继续** 后，插件通过 Codex app-server 创建独立临时任务。进度、最终答复和追问都留在原聊天，侧边栏只显示原聊天。每次交接使用 Codex 生成的独立根会话 ID，Pirten 按实际请求计量。
 
-升级时保留上述两个开关的设置。旧版的「在原聊天继续」选项已移除，保存过的 `single_chat` 值会被忽略。已安装钩子的用户刷新一次用量卡片并重启 Codex，即可加载更新后的交接提示。
+升级时保留上述两个开关的设置。旧版的「在原聊天继续」选项已移除，保存过的 `single_chat` 值会被忽略。已安装五项钩子的用户升级到 v0.27.0 后，请按下方步骤修复交接并信任新增的压缩钩子。
 
 ### 在 Magpie 安装和检查
 
-请使用支持账号卡片操作的 Magpie、Node.js 22 或更高版本，以及支持 `PostModelRequest`、`/hooks` 和 app-server 的 Codex CLI。原聊天续接依赖 `thread/read`、`thread/turns/list`、`thread/start`、`turn/start`、`turn/interrupt` 和 `thread/unsubscribe`。确保 Magpie 和 Codex 桌面端都能在 PATH 中找到 `node` 和 `codex`。使用自定义 `CODEX_HOME` 时，三个应用应指向同一目录。
+请使用支持账号卡片操作的 Magpie、Node.js 22 或更高版本，以及支持 `PostModelRequest`、`PreCompact`、`/hooks` 和 app-server 的 Codex CLI。原聊天续接依赖 `thread/read`、`thread/turns/list`、`thread/start`、`turn/start`、`turn/steer`、`turn/interrupt` 和 `thread/unsubscribe`。确保 Magpie 和 Codex 桌面端都能在 PATH 中找到 `node` 和 `codex`。使用自定义 `CODEX_HOME` 时，三个应用应指向同一目录。
 
 1. 在 Magpie 更新 **Pirten开发者计划**，登录并刷新模型目录，确认 Codex 已接入 Magpie。已使用旧版独立 Codex 交接插件的用户，请先按下方说明迁移。
-2. 打开 **用量 → 概览**，展开任一 Pirten 账号卡片，点击 **安装 Codex 交接** 并确认。已安装过钩子的用户可直接检查交接状态。所有本机 Pirten 账号共用 `$CODEX_HOME/hooks.json` 中的五项钩子和按模型配置的交接提示。
-3. 在终端启动 `codex`，输入 `/hooks`，审核并信任指向 `plugins/pirten-handoff/hook.mjs` 的五项命令。重启 Codex 桌面端。
-4. 点击 **检查 Codex 交接**，确认五项均已信任。如需自动接续，开启下方两个开关，再用 Pirten 模型开始聊天。
+2. 打开 **用量 → 概览**，展开任一 Pirten 账号卡片，点击 **安装 Codex 交接** 并确认。由 v0.26.0 或更早版本升级时，点击 **修复 Codex 交接**，补上第六项钩子 `PreCompact`。所有本机 Pirten 账号共用这组钩子。
+3. 在终端启动 `codex`，输入 `/hooks`，审核并信任指向 `plugins/pirten-handoff/hook.mjs` 的命令。原五项仍受信任时，只需补充信任 `PreCompact`。重启 Codex 桌面端。
+4. 点击 **检查 Codex 交接**，确认六项均已信任。如需自动接续，开启 **Codex 自动交接** 和 **交接后自动继续**，再用 Pirten 模型开始聊天。
 
-**已信任 0/5** 表示 Codex 已识别注册，仍需在 `/hooks` 中完成审核。钩子缺失、重复、路径变更或交接提示自动补齐失败时，卡片会提供 **修复 Codex 交接**。修复后再检查一次信任状态。卡片仍显示旧按钮时，刷新用量即可。[Codex 钩子与信任说明](https://developers.openai.com/codex/hooks/)
+**已信任 0/6** 表示 Codex 已识别注册，仍需在 `/hooks` 中完成审核。钩子缺失、重复、路径变更或交接提示自动补齐失败时，卡片会提供 **修复 Codex 交接**。修复后再检查一次信任状态。卡片仍显示旧按钮时，刷新用量即可。[Codex 钩子与信任说明](https://developers.openai.com/codex/hooks/)
 
-卸载供应商插件前，在任一 Pirten 账号卡片上点击 **移除 Codex 交接**，再重启 Codex。移除操作清理插件注册的钩子和仍为插件原值的交接提示配置，保留其他钩子、用户修改过的预算、项目的 `HANDOFF.md` 和历史计数。
+卸载供应商插件前，在任一 Pirten 账号卡片上点击 **移除 Codex 交接**，再重启 Codex。移除操作清理插件注册的钩子和仍为插件原值的交接提示配置，恢复由插件调整的压缩阈值，保留其他钩子、用户修改过的预算、项目的 `HANDOFF.md` 和历史计数。
 
 ### 从旧版 Codex 插件迁移
 
@@ -233,7 +233,7 @@ codex plugin marketplace remove pirten-tools
 
 安装和修复会检查 Codex 用户目录下已有的 `magpie-models.json` 和 `magpie-desktop-models.json`，只给缺少 `model_messages.token_budget` 的 Pirten 模型补充默认值。插件保留其他模型及已有的自定义或停用设置。
 
-五项钩子完整且 **Codex 自动交接** 开启时，运行中的 Magpie 插件会在模型目录重建或新增模型后自动补齐，刷新账号卡片也会立即检查。旧版插件写入且内容仍为原值的换窗或新聊天指令会更新为原聊天接续提示。关闭自动交接或移除钩子后停止补齐。
+六项钩子完整且 **Codex 自动交接** 开启时，运行中的 Magpie 插件会在模型目录重建或新增模型后自动补齐，刷新账号卡片也会立即检查。旧版插件写入且内容仍为原值的换窗或新聊天指令会更新为原聊天接续提示。关闭自动交接或移除钩子后停止补齐交接提示。
 
 `Stop` 钩子在校验交接文件后启动原聊天续接。启用自动交接时，`PreToolUse` 拦截 Pirten 主线程的 `new_context` 操作，`SessionStart` 检测到压缩且已有交接状态时会暂停并提示核对进度。
 
@@ -247,6 +247,7 @@ Codex 用户或项目配置中的显式 `features.token_budget` 优先于模型�
 | --- | --- | --- |
 | Codex 自动交接 | 开 | 自动补齐 Pirten 模型缺失的交接提示，按官网推荐比例计算各模型的交接点。关闭后停止补齐和自动交接，重新开启后从新收到的事件计数 |
 | 交接后自动继续 | 关 | 开启时，临时任务在交接文件通过校验后接手。关闭时，到达交接点即暂停，开启后在原聊天发送消息即可继续 |
+| 禁止 Codex 压缩 | 开 | 对 Pirten 模型阻止自动压缩和手动 `/compact`。独立于自动交接开关。切换后刷新用量并重启 Codex，使模型目录设置生效 |
 
 交接开始和接手时都需要开启自动继续。全自动续接可能产生单独判卷的短会话。首次配置直接使用 Magpie 开关即可。旧项目仍可沿用 `.codex/pirten-handoff.json` 的 `auto_continue`，Magpie 已保存的同名开关优先，包括手动关闭。
 
@@ -256,9 +257,9 @@ Magpie 注册时将自身配置目录传给交接脚本。钩子从该目录的 
 
 原聊天续接适用于通过 Magpie 使用 Pirten Responses 的 Codex 桌面主聊天。前台和临时任务同时占用两个本地请求名额，只有一个名额时会暂停。临时任务以只读权限启动。原聊天支持 Code Mode 时，文件编辑、命令执行和进程输入可交回原聊天，沿用其沙箱和审批设置。
 
-在原聊天追加要求即可调整任务，点击停止可中断执行。拒绝审批、请求失败、交接文件校验失败或相邻两份交接正文完全相同时，自动续接会停止。遇到 429 时，请等额度或频率限制恢复后再继续。
+在原聊天追加要求即可调整任务，点击停止可中断执行。等待工具审批时追加的消息会在确认工具结果后、临时任务下一次请求前按顺序送达。拒绝审批、请求失败、交接文件校验失败或相邻两份交接正文完全相同时，自动续接会停止。相邻交接正文相同时，插件保留最新校验记录，在原聊天补充下一步即可继续。旧版因重复正文暂停的任务，升级后首次追问时会核对原项目、前后两份文件摘要和临时任务的交接状态，核对通过即可恢复。遇到 429 时，请等额度或频率限制恢复后再继续。
 
-临时任务空闲 30 分钟后释放。释放或重启后，直接在原聊天追问即可恢复任务。原聊天可回看完整记录。请保留项目中的交接文件，避免同一目录下其他任务覆盖它。已交接的原聊天需要保持上述两项开启。
+临时任务空闲 30 分钟后释放。释放或重启后，直接在原聊天追问即可恢复任务。原聊天可回看完整记录。请保留项目中的交接文件，避免同一目录下其他任务覆盖它。已交接的原聊天需要保持自动交接和自动继续开启。
 
 ### 接手任务时保留的上下文
 
@@ -300,7 +301,7 @@ Pirten 建议每段至少有 2 轮真实用户交流和 15 轮助手操作，包
 准备 Node.js 22 或更高版本和可从终端调用的 `codex`。在目标项目的根目录运行下列命令，将引号中的任务替换成自己的编程任务。
 
 ```sh
-npx --yes --package="https://github.com/Hal-Wang17/magpie-pirten/archive/refs/tags/v0.26.0.tar.gz" pirten-codex "修复当前项目中失败的测试，运行测试并汇报结果"
+npx --yes --package="https://github.com/Hal-Wang17/magpie-pirten/archive/refs/tags/v0.27.0.tar.gz" pirten-codex "修复当前项目中失败的测试，运行测试并汇报结果"
 ```
 
 `npx` 从 GitHub 版本标签的源码包 获取指定版本的启动器。升级时请同时更新 Magpie 中的 Pirten 插件和上述命令的版本。启动器管理从这条命令开始的任务。
@@ -343,8 +344,11 @@ npx --yes --package="https://github.com/Hal-Wang17/magpie-pirten/archive/refs/ta
 
 Pirten 曾对压缩请求返回 HTTP 400，提示“本站不支持上下文压缩，请直接新开一个会话继续”。启动器按最近一次输入判断上下文用量，达到按当前推荐比例计算的 GPT 输入交接点时开始交接。活动线程使用创建时的输入窗口作为上限天花板，规则收紧时会在后续事件中提前交接。
 
+- **禁止 Codex 压缩** 默认开启。插件为 Magpie 模型目录中缺少自动压缩阈值或阈值低于窗口的 Pirten 模型设置窗口上限，关闭或移除时还原原值和字段结构。`PreCompact` 在 Codex 真正压缩前拦截 `auto` 和 `manual`，也覆盖客户端本地压缩。手动压缩被中断后仍可在原聊天追问。[Codex 钩子说明](https://developers.openai.com/codex/hooks/#precompact)
+- 桌面端以官网交接点和客户端可用空间中更早的时机交接。按窗口的 90%、有效窗口比例和本地压缩阈值取小值，再保留 5%（最多 8,192 tokens）用于收尾。用户显式覆盖的配置或单次大输入仍可能提前触发 `PreCompact`，此时当前轮会中断。插件只修改 Pirten 的模型条目，`config.toml` 由用户管理。
+
 - `pirten-codex` 在专用的 Codex app-server 进程关闭异步压缩，为每个 Pirten 线程关闭轮末压缩，使用 `body_after_prefix` 计数范围并采用创建线程时的 GPT 窗口。参数只传给启动器创建的会话，其他供应商继续使用自己的配置。[Codex 配置参考](https://developers.openai.com/codex/config-reference/)
-- Magpie 插件只处理发往 Pirten 的请求。普通 Responses 请求中内嵌的 `context_management` 压缩选项会被移除。针对 `/responses/compact`、`compaction_trigger` 或 Codex 元数据明确标注的压缩请求，插件直接返回本地 HTTP 400（`pirten_compaction_unsupported`）。手动压缩也适用。
+- Magpie 插件只处理发往 Pirten 的请求。普通 Responses 请求中内嵌的 `context_management` 压缩选项会被移除。针对 `/responses/compact`、`compaction_trigger` 或 Codex 元数据明确标注的压缩请求，插件直接返回本地 HTTP 400（`pirten_compaction_unsupported`）。这层网关保护始终生效，包括关闭客户端压缩拦截时。
 - 离线默认窗口为 GPT 250,000 和 Gemini 1,000,000，实际窗口随官网上限调整。插件按推荐比例计算交接点，为收尾和生成报告保留余量。用量在生成后才上报，单次大输入或工具结果可能直接越过有效窗口。此时 Codex 仍可能尝试强制压缩，启动器会停止，本轮交接文件可能尚未生成。
 
 模型目录中的最大输出 128,000 tokens 参考同型号配置，Pirten 的实际输出上限仍待验证。

@@ -96,14 +96,13 @@ async function runChain(owner, receipt, file, meta, enabled, signal, progress) {
       // the source again before handing the work to another temporary thread.
       if (parent !== turn) {
         const latest = await sourceInput(server, directory, receipt, meta, true)
-        // Completed file edits and tests can change even without a new prompt.
         page = latest.page
-        if (!latest.duplicate) {
-          updates = latest.updates
-          handled = latest.handled
-          prompt = updates.flatMap(item => item.content)
-          history = undefined
-        }
+        // A tool result may already have delivered a steer to the previous
+        // worker. Include it as history, never as another live instruction.
+        if (handled !== receipt.handled || !latest.duplicate) history = undefined
+        updates = latest.updates ?? []
+        handled = latest.handled ?? receipt.handled
+        prompt = updates.flatMap(item => item.content)
       }
       history ??= await readHistory(server, thread.id, page, updates.length, receipt.anchors)
       const workspace = await startWorker(owner, thread, receipt, signal, page.data)
@@ -132,14 +131,46 @@ async function runChain(owner, receipt, file, meta, enabled, signal, progress) {
       return answer
     }
     if (!report?.transfer || report.digest !== state.digest || receipt.notice === state.notice) throw new HandoffError(invalid)
-    if (report.progress === receipt.progress) throw new HandoffError("两次交接记录的正文完全相同，已暂停自动续接。")
-    progress(answer)
-    lastProgress = answer
+    const repeated = report.progress === receipt.progress
+    // The verified file has already replaced its predecessor, even if only
+    // the marker changed. A manual follow-up must be able to reopen it.
     Object.assign(receipt, { notice: state.notice, digest: report.digest, progress: report.progress })
     await saveState(file, receipt)
+    if (repeated) throw new HandoffError("两次交接记录的正文完全相同，已暂停自动续接。请在原聊天说明下一步。")
+    progress(answer)
+    lastProgress = answer
     parent = { id: turnId, rootTurnId: turn.rootTurnId ?? turn.id }
     prompt = []
   }
+}
+
+// Desktop can send a steer together with an approved tool result. Queue it
+// on the active worker before releasing the tool, before its next sample.
+async function resumeTool(owner, file, meta, data) {
+  const { call, answer, receipt, turnId } = owner.waiting
+  const result = desktopResult(call, data.input)
+  if (result.type === "function_call") {
+    if (!data.tools?.some(tool => tool.type === "function" && tool.name === "wait")) {
+      throw new HandoffError("原聊天工具仍在执行，无法确认结果，已暂停续接。")
+    }
+    owner.waiting.call = result
+    owner.step.resolve(result)
+    return
+  }
+  const current = await sourceInput(owner.server, owner.directory, receipt, meta, true)
+  if (!current.duplicate) {
+    const input = current.updates.flatMap(item => item.content)
+    try {
+      await owner.server.request("turn/steer", { threadId: owner.id, expectedTurnId: turnId, input })
+    } catch {
+      throw new HandoffError("未能确认临时任务已收到追加要求，已暂停。请在原聊天重新发送最新要求。")
+    }
+    receipt.handled = current.handled
+    receipt.anchors = rememberUpdates(receipt.anchors, current.handled, current.updates)
+    await saveState(file, receipt)
+  }
+  owner.waiting = undefined
+  answer.resolve(result)
 }
 
 // One worker turn can span several native Desktop tool calls. Resolve only
@@ -149,17 +180,14 @@ function beginStep(owner, receipt, file, meta, enabled, data, progress) {
   owner.step = Promise.withResolvers()
   owner.progress = progress
   if (owner.waiting) {
-    const { call, answer } = owner.waiting
-    const result = desktopResult(call, data.input)
-    owner.waiting = undefined
-    answer.resolve(result)
+    resumeTool(owner, file, meta, data).catch(owner.step.reject)
   } else {
     owner.turn = meta.turn_id
     owner.server.dynamicTool = params => {
       if (!owner.tools || params.threadId !== owner.id || owner.waiting || !enabled()) throw new HandoffError(invalid)
       const call = desktopCall(params)
       const answer = Promise.withResolvers()
-      owner.waiting = { call, answer }
+      owner.waiting = { call, answer, receipt, turnId: params.turnId }
       owner.step.resolve(call)
       return answer.promise
     }

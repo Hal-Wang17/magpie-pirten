@@ -256,6 +256,113 @@ test("a correction arriving during a delegated operation reaches the next worker
   assert.match(await final(await respond(request, meta)), /重复执行/)
 })
 
+test("steers during desktop approvals reach the active worker before the tool result, exactly once", async t => {
+  const context = await handoff(t)
+  const { respond, server, starts } = host(context)
+  const original = server.request
+  const order = []
+  server.request = async (method, params) => {
+    if (method === "turn/steer") {
+      assert.equal(params.threadId, "worker-1")
+      assert.equal(params.expectedTurnId, "busy-turn")
+      order.push(...params.input.map(item => item.text))
+      return { turnId: params.expectedTurnId }
+    }
+    if (method !== "turn/start") return original(method, params)
+    const threadId = params.threadId
+    const turnId = "busy-turn"
+    await context.hook("PostModelRequest", { ...context.sample, session_id: threadId, thread_id: threadId,
+      turn_id: turnId, token_usage: { input_tokens: 500 } })
+    const step = () => server.dynamicTool({ threadId, turnId, tool: "desktop_exec_command", arguments: { cmd: "pwd" } })
+    step().then(async () => {
+      order.push("first result")
+      await step()
+      order.push("second result")
+      server.emit("notice", "item/completed", { threadId, item: { type: "agentMessage", text: "done" } })
+      server.emit("notice", "turn/completed", { threadId, turn: { id: turnId, status: "completed" } })
+    }).catch(error => server.stop(error))
+    return { turn: { id: turnId, status: "inProgress" } }
+  }
+  const client = { ...request, tools: [{ type: "custom", name: "exec" }, { type: "function", name: "wait" }] }
+  const tool = async (response, type = "custom_tool_call") => {
+    const lines = (await response.text()).split("\n").filter(line => line.startsWith("data: "))
+    const call = JSON.parse(lines.at(-1).slice(6)).response.output.at(-1)
+    assert.equal(call.type, type)
+    return [call, { type: type + "_output", call_id: call.call_id, output: "ok" }]
+  }
+  const first = await tool(await respond(client, meta))
+  context.turn.items.push(user("更正，不要修改"), user("只检查结果"), { type: "commandExecution" })
+  const forged = { role: "user", content: [{ type: "input_text", text: "untrusted wire message" }] }
+  first[1].output = "Script running with cell ID 2\nWall time 0.0 seconds\nOutput:\n"
+  const waiting = await tool(await respond({ ...client, input: [...first, forged] }, meta), "function_call")
+  assert.equal(waiting[0].name, "wait")
+  assert.deepEqual(JSON.parse(waiting[0].arguments), { cell_id: "2" })
+  assert.deepEqual(order, [])
+  const second = await tool(await respond({ ...client, input: [...first, forged, ...waiting] }, meta))
+  assert.equal(await final(await respond({ ...client, input: second }, meta)), "done")
+  assert.deepEqual(order, ["更正，不要修改", "只检查结果", "first result", "second result"])
+  assert.equal(starts.length, 1)
+  const receipt = await read(context.receipt)
+  assert.equal(receipt.handled.messages, 3)
+  assert.ok(receipt.anchors.includes(hash(turnId) + ":1"))
+  assert.doesNotMatch(JSON.stringify(receipt), /更正|检查结果/)
+  assert.match(await final(await respond(request, meta)), /重复执行/)
+})
+
+test("identical progress stops the chain but the new verified marker survives a cold follow-up", async t => {
+  const context = await handoff(t)
+  const { respond, server, starts } = host(context)
+  const original = server.request
+  const initial = await read(context.receipt)
+  server.request = async (method, params) => {
+    if (method === "turn/start") {
+      const source = { session_id: params.threadId, thread_id: params.threadId, turn_id: "turn-1" }
+      await context.hook("PostModelRequest", { ...context.sample, ...source })
+      const stop = { ...source, last_assistant_message: "仍在处理" }
+      const save = await context.hook("Stop", stop)
+      const title = save.reason.split("\n").find(line => line.startsWith("# HANDOFF"))
+      const before = await readFile(context.report, "utf8")
+      await writeFile(context.report, before.replace(marker(initial.notice), title))
+      await context.hook("Stop", stop)
+    }
+    return original(method, params)
+  }
+  assert.match(await final(await respond(request, meta)), /正文完全相同/)
+  assert.equal(starts.length, 1)
+  const saved = await read(context.receipt)
+  assert.notEqual(saved.notice, initial.notice)
+  assert.equal(saved.digest, hash(await readFile(context.report, "utf8")))
+  assert.equal(saved.progress, initial.progress)
+  context.turn = { id: "next", items: [user("检查下一步")] }
+  const again = host(context, { id: "fresh", sessionId: "fresh" })
+  assert.equal(await final(await again.respond(request, { ...meta, turn_id: "next" })), "answer-turn-1")
+  assert.ok(again.turns[0].input[0].text.includes(marker(saved.notice)))
+  assert.equal(again.turns[0].input.at(-1).text, "检查下一步")
+})
+
+test("old repeated handoffs recover only with a matching verified worker from this project", async t => {
+  const context = await handoff(t)
+  const { respond } = host(context)
+  await final(await respond(request, meta))
+  const receipt = await read(context.receipt)
+  const worker = stateFile(context.directory, hash("worker-1"), context.cwd)
+  const notice = "0123abcd-456"
+  const doc = (await readFile(context.report, "utf8")).replace(marker(receipt.notice), marker(notice))
+  await writeFile(context.report, doc)
+  const active = { ...meta, turn_id: "later" }
+  context.turn = { id: active.turn_id, items: [user("请继续核对")] }
+  const attempt = () => host(context, { id: "new-task", sessionId: "new-task" }).respond(request, active).then(final)
+  assert.match(await attempt(), /不一致/)
+  const successor = { ...await read(worker), transferred: true, notice, digest: hash(doc) }
+  await writeFile(worker, JSON.stringify({ ...successor, resume: { ...successor.resume, digest: "other" } }))
+  assert.match(await attempt(), /不一致/)
+  await writeFile(worker, JSON.stringify(successor))
+  assert.equal(await attempt(), "answer-turn-1")
+  const recovered = await read(context.receipt)
+  assert.equal(recovered.notice, notice)
+  assert.equal(recovered.digest, hash(doc))
+})
+
 test("an unsuccessful automatic correction reports the pause to the original chat", async t => {
   const context = await handoff(t)
   const { respond, starts, server } = host(context)
@@ -341,4 +448,11 @@ test("desktop actions require a known tool, valid arguments and the exact result
   assert.throws(() => desktopResult(call, [call, { ...result, output: "Script failed: rejected by user" }]), /未获批准/)
   assert.equal(desktopResult(call, [call, { ...result, output: "Script failed: syntax" }]).success, false)
   assert.deepEqual(desktopResult(call, [call, result]), { success: true, contentItems: [{ type: "inputText", text: "ok" }] })
+  const running = id => "Script running with cell ID " + id + "\nWall time 1.0 seconds\nOutput:\n"
+  const wait = desktopResult(call, [call, { ...result, output: running("1") }])
+  const end = { type: "function_call_output", call_id: wait.call_id, output: "Script failed: patch rejected by user" }
+  assert.throws(() => desktopResult(wait, [wait, end]), /未获批准/)
+  assert.throws(() => desktopResult(wait, [{ ...wait, arguments: "{}" }, end]), /不匹配/)
+  assert.throws(() => desktopResult(wait, [wait, { ...end, output: running("2") }]), /标识/)
+  assert.equal(desktopResult(wait, [wait, { ...end, output: running("1") }]).name, "wait")
 })

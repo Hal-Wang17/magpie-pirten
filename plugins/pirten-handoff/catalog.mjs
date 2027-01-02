@@ -3,6 +3,7 @@ import { isDeepStrictEqual } from "node:util"
 import { readConfigObject } from "../../config-file.mjs"
 import { WebError } from "../../routes.mjs"
 import { isPirtenModel } from "./usage.mjs"
+import { readRegularFile } from "./state-file.mjs"
 
 // Both files belong to Magpie. Never create a missing catalog or follow a path
 // supplied by a project, and never set a feature flag in a shared config.toml.
@@ -78,8 +79,68 @@ function planModel(model, operation, plan) {
   return true
 }
 
-export async function catalogPlan(home, operation = "check") {
-  const plan = { total: 0, enabled: 0, owned: 0, missing: 0, changes: [] }
+// Codex still caps total-mode compaction at 90% of the real model window.
+// A rules refresh can increase the upstream window before Magpie regenerates
+// the catalog. Keep room for the handoff in the smaller client window.
+export async function desktopInputCeiling(home, slug) {
+  let ceiling = Infinity
+  for (const name of catalogNames) {
+    try {
+      const raw = await readRegularFile(join(home, name), 16 * 1024 * 1024)
+      if (!raw) continue
+      const catalog = JSON.parse(raw.replace(/^\uFEFF/, ""))
+      const model = catalog.models.find(item => item?.slug === slug)
+      if (!model) continue
+      const window = model.context_window
+      const percent = model.effective_context_window_percent
+      if (Number.isSafeInteger(window) && window > 0) {
+        const usable = Number.isFinite(percent) && percent > 0 ? Math.min(90, percent) : 90
+        ceiling = Math.min(ceiling, Math.floor(window * usable / 100))
+      }
+      const limit = model.auto_compact_token_limit
+      if (Number.isSafeInteger(limit) && limit > 0) ceiling = Math.min(ceiling, limit)
+    } catch { /* Magpie may be rewriting a catalog. Keep the other known limits. */ }
+  }
+  return ceiling - Math.min(defaults.reminder_threshold_tokens, Math.floor(ceiling * 0.05))
+}
+
+// PreCompact alone stops the turn if Codex reaches an early catalog limit.
+// Defer that trigger to the model window. Codex still enforces its own
+// ceiling. Keep the original value with this entry across catalog rebuilds.
+function planCompaction(model, operation, block, plan) {
+  const saved = model.magpie_pirten_compaction
+  const current = model.auto_compact_token_limit
+  const window = model.context_window
+  if (saved !== undefined) {
+    if (!Number.isSafeInteger(saved?.applied)) return false
+    if (saved.original !== "absent" && saved.original !== null && !Number.isSafeInteger(saved.original)) return false
+    plan.hasCompactionSetting = true
+    if (!block || operation === "remove") {
+      plan.compactionPending = true
+      if (operation === "check") return false
+      if (current === saved.applied) {
+        if (saved.original === "absent") delete model.auto_compact_token_limit
+        else model.auto_compact_token_limit = saved.original
+      }
+      delete model.magpie_pirten_compaction
+      return true
+    }
+    // A user edit wins over both background refresh and removal.
+    if (current !== saved.applied) return false
+  }
+  if (!block || operation === "remove" || !Number.isSafeInteger(window) || window <= 0) return false
+  if (current != null && (!Number.isSafeInteger(current) || current >= window)) return false
+  plan.compactionPending = true
+  if (operation === "check") return false
+  // Some Magpie catalog revisions omit the field, others use null.
+  const original = saved ? saved.original : current === undefined ? "absent" : current
+  model.magpie_pirten_compaction = { original, applied: window }
+  model.auto_compact_token_limit = window
+  return true
+}
+
+export async function catalogPlan(home, operation = "check", blockCompaction = true) {
+  const plan = { total: 0, enabled: 0, owned: 0, missing: 0, changes: [], blockCompaction }
   for (const name of catalogNames) {
     try {
       const current = await readConfigObject(join(home, name))
@@ -89,6 +150,7 @@ export async function catalogPlan(home, operation = "check") {
       for (const model of current.config.models) {
         if (!isPirtenModel(model?.slug)) continue
         if (planModel(model, operation, plan)) changed = true
+        if (planCompaction(model, operation, blockCompaction, plan)) changed = true
       }
       if (!changed) continue
       if (!(current.info.mode & 0o200)) throw new Error("Read-only catalog")
@@ -110,6 +172,7 @@ export function catalogReport(plan, tokenBudget, enabled) {
   let text = "Pirten 模型目录交接提示已开启 " + plan.enabled + "/" + plan.total + " 项。"
   if (plan.missing && enabled) text += "缺失的交接提示会自动补齐。刷新用量后若仍有「修复 Codex 交接」，请点击修复。"
   if (plan.enabled + plan.missing < plan.total) text += "部分条目保留了已有的停用或自定义设置。"
+  if (plan.compactionPending) text += "请刷新用量后重启 Codex，应用压缩设置。"
   if (tokenBudget === true) text += "Codex 默认配置已开启 token_budget，其他供应商也可能启用换窗。"
   return text
 }

@@ -33,7 +33,7 @@ async function fixture(t) {
     }
     return { listing: { hooks: items }, ...status }
   }
-  const create = (enabled = () => true) => handoffManager(directory, enabled, { home, inspect })
+  const create = (enabled = () => true, blockCompaction) => handoffManager(directory, enabled, { home, inspect, blockCompaction })
   return { home, directory, file, read, write, status, inspect, create, ...create() }
 }
 
@@ -263,7 +263,7 @@ test("目录损坏或多重链接时中止安装，保留其他目录和钩子",
   assert.equal((await readdir(home)).includes("hooks.json"), false)
 })
 
-test("Magpie 仅在确认安装后注册五个钩子，检查真实加载与信任状态，重复安装不改文件", async t => {
+test("Magpie 仅在确认安装后注册六个钩子，检查真实加载与信任状态，重复安装不改文件", async t => {
   const manager = await fixture(t)
   const { home, directory, file, action, read, status, inspect } = manager
   assert.deepEqual(await ids(manager), ["handoff-check", "handoff-install"])
@@ -273,13 +273,14 @@ test("Magpie 仅在确认安装后注册五个钩子，检查真实加载与信�
   assert.deepEqual(await readdir(home), [])
 
   const first = await action("handoff-install")
-  assert.match(first.message, /已注册.*已信任 0\/5.*\/hooks/)
+  assert.match(first.message, /已注册.*已信任 0\/6.*\/hooks/)
   assert.deepEqual(await ids(manager), ["handoff-check", "handoff-remove"])
   assert.ok((await manager.actions())[1].confirm)
   const { hooks } = await read()
-  assert.deepEqual(Object.keys(hooks).sort(), ["PostModelRequest", "PostToolUse", "PreToolUse", "SessionStart", "Stop"])
+  assert.deepEqual(Object.keys(hooks).sort(), ["PostModelRequest", "PostToolUse", "PreCompact", "PreToolUse", "SessionStart", "Stop"])
   assert.equal(hooks.PreToolUse[0].matcher, "^new_context$")
   assert.equal(hooks.SessionStart[0].matcher, "^compact$")
+  assert.equal(hooks.PreCompact[0].matcher, "^(auto|manual)$")
   const command = hooks.Stop[0].hooks[0].command
   assert.ok(command.includes("--magpie-pirten-handoff") && command.includes(directory))
   for (const groups of Object.values(hooks)) {
@@ -287,7 +288,7 @@ test("Magpie 仅在确认安装后注册五个钩子，检查真实加载与信�
     assert.deepEqual(groups[0].hooks, [{ type: "command", command, timeout: 10 }])
   }
   const installed = await readFile(file, "utf8")
-  assert.match((await action("handoff-install")).message, /已信任 0\/5/)
+  assert.match((await action("handoff-install")).message, /已信任 0\/6/)
   assert.equal(await readFile(file, "utf8"), installed)
   assert.deepEqual(await readdir(home), ["hooks.json"])
 
@@ -298,13 +299,64 @@ test("Magpie 仅在确认安装后注册五个钩子，检查真实加载与信�
   const disabled = manager.create(() => false)
   assert.match((await disabled.action("handoff-check")).message, /均已信任.*插件选项中开启.*token_budget/)
   listing.hooks[0].trustStatus = "modified"
-  assert.match((await action("handoff-check")).message, /已信任 4\/5/)
+  assert.match((await action("handoff-check")).message, /已信任 5\/6/)
   listing.hooks[0].enabled = false
   assert.match((await action("handoff-check")).message, /已禁用/)
   listing.hooks.shift()
-  assert.match((await action("handoff-check")).message, /识别到 4\/5/)
+  assert.match((await action("handoff-check")).message, /识别到 5\/6/)
   status.hooksEnabled = false
   assert.match((await action("handoff-check")).message, /Hooks 功能已关闭/)
+})
+
+test("旧版五项注册明确提示修复，新钩子保留原命令和用户已有的压缩处理", async t => {
+  const { action, actions, read, write } = await fixture(t)
+  await action("handoff-install")
+  const config = await read()
+  const previous = config.hooks.Stop[0]
+  const user = { matcher: "manual", hooks: [{ type: "command", command: "my-hook" }] }
+  config.hooks.PreCompact = [user]
+  await write(config)
+  assert.match((await actions())[0].label, /修复/)
+  await action("handoff-install")
+  const { hooks } = await read()
+  assert.deepEqual(hooks.Stop, [previous])
+  assert.deepEqual(hooks.PreCompact, [user, { ...previous, matcher: "^(auto|manual)$" }])
+  await action("handoff-remove")
+  assert.deepEqual(await read(), { hooks: { PreCompact: [user] } })
+})
+
+test("压缩开关单独管理 Pirten 目录阈值，关闭及移除可恢复，保留手动修改", async t => {
+  const { action, home, create } = await fixture(t)
+  const path = join(home, "magpie-models.json")
+  const load = async () => JSON.parse(await readFile(path, "utf8")).models
+  const model = { slug: "pirten/gpt", context_window: 400000, auto_compact_token_limit: 272000 }
+  const original = [
+    model, { ...model, slug: "other/gpt" }, { ...model, slug: "pirten/large", auto_compact_token_limit: 450000 },
+    { slug: "pirten/fresh", context_window: 250000 }, { ...model, slug: "pirten/null", auto_compact_token_limit: null },
+  ]
+  await writeFile(path, JSON.stringify({ models: original }))
+  await action("handoff-install")
+  const installed = await load()
+  assert.deepEqual(installed.map(m => m.auto_compact_token_limit), [400000, 272000, 450000, 250000, 400000])
+  assert.deepEqual(installed[1], original[1])
+  let block = false
+  const cards = create(() => false, () => block)
+  await cards.actions()
+  const off = await load()
+  assert.equal(off[0].auto_compact_token_limit, 272000)
+  assert.equal(off[0].magpie_pirten_compaction, undefined)
+  assert.equal(Object.hasOwn(off[3], "auto_compact_token_limit"), false)
+  assert.equal(off[4].auto_compact_token_limit, null)
+  block = true
+  await cards.actions()
+  assert.deepEqual(await load(), installed)
+  const changed = await load()
+  changed[0].auto_compact_token_limit = 350000
+  await writeFile(path, JSON.stringify({ models: changed }))
+  await cards.actions()
+  assert.deepEqual(await load(), changed)
+  await action("handoff-remove")
+  assert.deepEqual(await load(), [{ ...model, auto_compact_token_limit: 350000 }, ...original.slice(1)])
 })
 
 test("修复旧路径、重复和缺失的注册，保留同组用户命令和其他事件，移除无需启动 Codex", async t => {
@@ -350,7 +402,7 @@ test("多账号同时安装或移除只处理一套钩子；取消的操作不�
   assert.deepEqual(await readdir(home), [])
   const result = await Promise.all(cards.map(card => card.action("handoff-install")))
   assert.equal(result.filter(item => item.message.includes("已注册")).length, 1)
-  assert.ok(result.every(item => item.message.includes("已信任 0/5")))
+  assert.ok(result.every(item => item.message.includes("已信任 0/6")))
   for (const groups of Object.values((await read()).hooks)) assert.equal(groups.length, 1)
   await Promise.all(cards.map(card => card.action("handoff-remove")))
   assert.deepEqual(await read(), { hooks: {} })

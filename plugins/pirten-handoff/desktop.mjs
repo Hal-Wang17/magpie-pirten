@@ -1,13 +1,14 @@
 import { randomUUID } from "node:crypto"
 import { lstat, mkdir, open, readFile, unlink } from "node:fs/promises"
-import { isAbsolute, join } from "node:path"
+import { dirname, isAbsolute, join } from "node:path"
 import { setTimeout as delay } from "node:timers/promises"
+import { desktopInputCeiling } from "./catalog.mjs"
 import { handoffMessage, reviewMessage } from "./messages.mjs"
 import { desktopReportProblem } from "./report-quality.mjs"
 import { armRelay, hash, readReport, relayNotice, stateFile } from "./handoff-state.mjs"
 import { readRegularFile, saveState } from "./state-file.mjs"
 import { readLimitCache } from "./limits-sync.mjs"
-import { claimDesktopHandoff, isPirtenRoot, recordDesktopUsage } from "./usage.mjs"
+import { claimDesktopHandoff, isPirtenModel, isPirtenRoot, recordDesktopUsage } from "./usage.mjs"
 
 const stop = reason => ({ continue: false, stopReason: reason })
 const context = (hookEventName, additionalContext) => ({ hookSpecificOutput: { hookEventName, additionalContext } })
@@ -50,7 +51,7 @@ async function finalReview(state, event, cwd) {
   }
 }
 
-async function advance(state, event, cwd, options, limits) {
+async function advance(state, event, cwd, options, limits, directory) {
   const name = event.hook_event_name
   if (name === "PreToolUse") {
     return { output: { hookSpecificOutput: {
@@ -79,7 +80,9 @@ async function advance(state, event, cwd, options, limits) {
     }
     if (report.transfer) return { transfer: report.digest }
   }
-  const claim = claimDesktopHandoff(state, event, limits)
+  const ceiling = options.block_codex_compaction !== false && !state.reached && !state.notified && state.inputTokens
+    ? await desktopInputCeiling(dirname(directory), event.model) : Infinity
+  const claim = claimDesktopHandoff(state, event, limits, ceiling)
   if (!claim.notify) return name === "Stop" ? finalReview(state, event, cwd) : {}
   const next = {
     ...claim.state, notice: randomUUID().slice(0, 12), notifiedAt: state.count,
@@ -138,8 +141,18 @@ async function handoff(state, digest, cwd, directory, model, options) {
 }
 
 export async function handleHook(event, directory, settingsPath, loadRules = readLimitCache) {
+  const name = event?.hook_event_name
+  // PreCompact runs before Codex changes the transcript, including local
+  // compaction that never sends a request through the gateway.
+  if (name === "PreCompact") {
+    if (!isPirtenModel(event.model) || !["manual", "auto"].includes(event.trigger)) return
+    const options = await providerOptions(settingsPath)
+    if (options.block_codex_compaction === false) return
+    return stop(event.trigger === "manual"
+      ? "已阻止 Pirten 手动压缩。请在原聊天继续，或使用 HANDOFF.md 交接。"
+      : "已阻止 Pirten 自动压缩。请检查交接设置、模型窗口与 HANDOFF.md。")
+  }
   if (!isPirtenRoot(event) || event.tool_target_is_remote) return
-  const name = event.hook_event_name
   if (name === "PreToolUse" && event.tool_name !== "new_context") return
   if (name === "PostToolUse" && event.tool_name === "new_context") return
   if (name === "SessionStart" && event.source !== "compact") return
@@ -180,7 +193,7 @@ export async function handleHook(event, directory, settingsPath, loadRules = rea
       hasAnswer: Boolean(answer) && !/[?？]$/.test(answer),
     }
     const rules = ["PostModelRequest", "PostToolUse", "Stop"].includes(name) ? await loadRules(directory, name) : undefined
-    const { next, output, transfer } = await advance(previous, sanitized, cwd, options, rules?.limits)
+    const { next, output, transfer } = await advance(previous, sanitized, cwd, options, rules?.limits, directory)
     if (transfer) return await handoff(previous, transfer, cwd, directory, event.model, options)
     if (next && next !== previous) await saveState(file, next)
     return output

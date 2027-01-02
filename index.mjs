@@ -44,7 +44,7 @@ function unsupportedCompaction() {
   return Response.json({
     error: {
       type: "invalid_request_error", code: "pirten_compaction_unsupported",
-      message: "Pirten 不支持上下文压缩，插件已在本地拦截此请求。请新开会话继续。",
+      message: "Pirten 不支持上下文压缩，插件已在本地拦截此请求。请使用 HANDOFF.md 在原聊天交接。",
     },
   }, { status: 400 })
 }
@@ -224,7 +224,7 @@ export const PirtenPlugin = async (input = {}, options = {}) => {
 
   // Magpie routes all account cards to the same user-level Codex hooks.
   const handoff = input.project?.id === "magpie" && input.magpie?.cardActions && input.directory
-    ? handoffManager(input.directory, handoffEnabled)
+    ? handoffManager(input.directory, handoffEnabled, { blockCompaction: () => option("block_codex_compaction") !== false })
     : undefined
   handoff?.watchCatalogs()
   const ruleSync = handoff && official ? watchLimits(handoffEnabled) : undefined
@@ -396,6 +396,10 @@ export const PirtenPlugin = async (input = {}, options = {}) => {
         {
           key: "auto_continue", label: "交接后自动继续", default: false, placement: "top",
           description: "配合「Codex 自动交接」使用。开启后，临时任务读取 HANDOFF.md 接手，进度、答复和追问留在原聊天。关闭时到达交接点即暂停。自动继续可能产生单独判卷的短会话。",
+        },
+        {
+          key: "block_codex_compaction", label: "禁止 Codex 压缩", default: true, placement: "top",
+          description: "仅对 Pirten 模型生效。安装交接并信任 PreCompact 后，阻止自动和手动压缩，优先在原聊天交接。切换后刷新用量并重启 Codex。发往 Pirten 的压缩请求始终在本地拦截。",
         },
         {
           key: "codex_window_strict", label: "Codex 窗内严格绑定", default: false, placement: "top",
