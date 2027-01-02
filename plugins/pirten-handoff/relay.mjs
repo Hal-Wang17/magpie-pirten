@@ -3,6 +3,8 @@ import { withAccountLock } from "../../account-lock.mjs"
 import { AppServer } from "../../app-server.mjs"
 import { desktopCall, desktopResult, supportsDesktopTools } from "./desktop-tools.mjs"
 import { hash, readReport, relayFile, relayNotice, stateFile } from "./handoff-state.mjs"
+import { conversationContext, readHistory, rememberUpdates } from "./history.mjs"
+import { desktopReportProblem } from "./report-quality.mjs"
 import { rulesDirectory } from "./limits-sync.mjs"
 import { HandoffError, relayResponse } from "./relay-stream.mjs"
 import { readRegularFile, saveState } from "./state-file.mjs"
@@ -24,24 +26,33 @@ async function checkCapacity(configRoot) {
   }
 }
 
+// A second app-server may read an active turn as interrupted on disk.
+// A real interruption also records the end time, including during approval.
+function stopped(turn) {
+  return turn.status === "failed" || (turn.status === "interrupted" && turn.completedAt != null)
+}
+
 // Use the gateway request to identify a turn, never as the source of a
 // working directory or a user prompt. Desktop remains the sole source writer.
-async function sourceInput(server, directory, receipt, meta) {
+async function sourceInput(server, directory, receipt, meta, continuing = false) {
   const threadId = meta.thread_id
   const { thread } = await server.request("thread/read", { threadId, includeTurns: false })
   if (thread.id !== threadId || threadId !== thread.sessionId || thread.ephemeral || thread.parentThreadId ||
       thread.modelProvider !== "magpie" || hash(resolve(thread.cwd)) !== receipt.project) {
     throw new HandoffError(invalid)
   }
-  const { data: [turn, previous] } = await server.request("thread/turns/list", {
+  const page = await server.request("thread/turns/list", {
     threadId, itemsView: "full", limit: 2, sortDirection: "desc",
   })
+  const turn = page.data[0]
   if (turn?.id !== meta.turn_id) throw new HandoffError(invalid)
+  if (stopped(turn)) throw new HandoffError("原聊天本轮已停止，自动续接已暂停。")
   const prompts = turn.items.filter(item => item.type === "userMessage")
   const turnHash = hash(turn.id)
   const handled = { turn: turnHash, messages: prompts.length }
   const seen = receipt.handled?.turn === turnHash ? receipt.handled.messages : 0
-  if (receipt.handled?.turn === turnHash && seen >= prompts.length) return { duplicate: true }
+  if (seen > prompts.length) throw new HandoffError(invalid)
+  if (receipt.handled?.turn === turnHash && seen === prompts.length) return { duplicate: true, page }
   const first = !receipt.handled && receipt.workTurn === turnHash
   if (first) {
     const raw = await readRegularFile(stateFile(directory, receipt.sessionId, thread.cwd), 1024 * 1024)
@@ -51,13 +62,12 @@ async function sourceInput(server, directory, receipt, meta) {
     if (!state?.transferred || state.worker || state.notice !== receipt.notice || state.sessionId !== receipt.sessionId ||
         state.digest !== receipt.digest || state.workTurn !== receipt.workTurn || hook < 0) throw new HandoffError(invalid)
     const updates = turn.items.slice(hook + 1).filter(item => item.type === "userMessage")
-    return { thread, turn, handled, input: updates.flatMap(item => item.content) }
+    return { thread, page, handled, updates }
   }
   const last = prompts.at(-1)
-  if (!last?.content?.length || turn.items.at(-1) !== last) throw new HandoffError(invalid)
-  const lastAnswer = previous?.items.findLast(item => item.type === "agentMessage")?.text
+  if (!last?.content?.length || (!continuing && turn.items.at(-1) !== last)) throw new HandoffError(invalid)
   // A steer may deliver several additional user messages in one sample.
-  return { thread, turn, handled, input: prompts.slice(seen).flatMap(item => item.content), lastAnswer }
+  return { thread, page, handled, updates: prompts.slice(seen) }
 }
 
 async function runChain(owner, receipt, file, meta, enabled, signal, progress) {
@@ -69,24 +79,52 @@ async function runChain(owner, receipt, file, meta, enabled, signal, progress) {
   }
   const current = await sourceInput(server, directory, receipt, meta)
   if (current.duplicate) return "该轮已交由 Pirten 处理，已停止重复执行。"
-  const { thread, turn, handled, input, lastAnswer } = current
-  receipt.handled = handled
-  await saveState(file, receipt)
-  let prompt = input
+  const { thread } = current
+  let { page, handled, updates } = current
+  const turn = page.data[0]
+  let prompt = updates.flatMap(item => item.content)
   let parent = turn
+  let history, lastProgress
+  if (owner.id) receipt.anchors = rememberUpdates(receipt.anchors, handled, updates)
   for (;;) {
     signal.throwIfAborted()
     if (!enabled()) throw new HandoffError(disabled)
+    let additionalContext
     if (!owner.id || !prompt.length) {
       if (owner.id) await server.request("thread/unsubscribe", { threadId: owner.id })
-      await startWorker(owner, thread, receipt, signal)
+      // A user can steer while Desktop is executing a delegated tool. Check
+      // the source again before handing the work to another temporary thread.
+      if (parent !== turn) {
+        const latest = await sourceInput(server, directory, receipt, meta, true)
+        // Completed file edits and tests can change even without a new prompt.
+        page = latest.page
+        if (!latest.duplicate) {
+          updates = latest.updates
+          handled = latest.handled
+          prompt = updates.flatMap(item => item.content)
+          history = undefined
+        }
+      }
+      history ??= await readHistory(server, thread.id, page, updates.length, receipt.anchors)
+      const workspace = await startWorker(owner, thread, receipt, signal, page.data)
+      const conversation = conversationContext(history, !prompt.length, lastProgress)
+      additionalContext = { conversation, workspace }
       progress("已核对 HANDOFF.md，正在接续任务。")
-      prompt = continuedInput(receipt, prompt, lastAnswer, owner.tools)
+      prompt = continuedInput(receipt, prompt, owner.tools)
     }
-    const { answer, state, turnId } = await workerTurn(owner, thread, parent, prompt, progress, signal)
+    if (receipt.handled !== handled || (history && receipt.anchors !== history.anchors)) {
+      receipt.handled = handled
+      if (history) receipt.anchors = history.anchors
+      await saveState(file, receipt)
+    }
+    const { answer, state, turnId } = await workerTurn(owner, thread, parent, prompt, progress, signal, additionalContext)
     if (!state.notice) return answer
     const report = await readReport(thread.cwd, state.notice)
     if (!state.transferred) {
+      // The worker's Stop hook is private. Surface a failed correction in
+      // the original chat instead of forwarding a premature success message.
+      const problem = desktopReportProblem(report, state.resume?.requirements)
+      if (problem && (report || state.invalidReport)) return "交接记录未通过核对，自动续接已暂停。" + problem
       // Keep the most recent verified report for a restart after final review.
       if (report && !report.transfer) {
         await saveState(file, { ...receipt, notice: state.notice, digest: report.digest, progress: report.progress })
@@ -96,6 +134,7 @@ async function runChain(owner, receipt, file, meta, enabled, signal, progress) {
     if (!report?.transfer || report.digest !== state.digest || receipt.notice === state.notice) throw new HandoffError(invalid)
     if (report.progress === receipt.progress) throw new HandoffError("两次交接记录的正文完全相同，已暂停自动续接。")
     progress(answer)
+    lastProgress = answer
     Object.assign(receipt, { notice: state.notice, digest: report.digest, progress: report.progress })
     await saveState(file, receipt)
     parent = { id: turnId, rootTurnId: turn.rootTurnId ?? turn.id }
@@ -154,7 +193,7 @@ export function desktopRelay(enabled, { directory = rulesDirectory(), configRoot
       }).catch(() => undefined)
       if (owners.get(key) !== owner || owner.waiting !== waiting) return
       const turn = result?.data?.[0]
-      if (owner.server.signal.aborted || (turn && (turn.id !== owner.turn || ["interrupted", "failed"].includes(turn.status)))) {
+      if (owner.server.signal.aborted || (turn && (turn.id !== owner.turn || stopped(turn)))) {
         await release(key, owner).catch(() => {})
       } else {
         watchTool(key, owner, threadId, waiting)

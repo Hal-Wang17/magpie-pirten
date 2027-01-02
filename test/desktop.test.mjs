@@ -3,7 +3,8 @@ import { mkdtemp, mkdir, readdir, readFile, rm, writeFile } from "node:fs/promis
 import { join } from "node:path"
 import test from "node:test"
 import { handleHook } from "../plugins/pirten-handoff/desktop.mjs"
-import { hash, prepareWorker, relayFile, stateFile } from "../plugins/pirten-handoff/handoff-state.mjs"
+import { requirementIds } from "../plugins/pirten-handoff/report-quality.mjs"
+import { hash, prepareWorker, readReport, relayFile, stateFile } from "../plugins/pirten-handoff/handoff-state.mjs"
 import { completedMarker, handoffMessage, isDesktopMessage, transferMarker } from "../plugins/pirten-handoff/messages.mjs"
 import { fields } from "../plugins/pirten-handoff/rules.mjs"
 
@@ -26,7 +27,8 @@ async function fixture(t, options = { auto_continue: true }) {
   const enterWorker = async id => {
     const current = await state()
     assert.equal(current.transferred, true)
-    await prepareWorker(store, id, cwd, current.notice, current.digest)
+    const verified = await readReport(cwd, current.notice)
+    await prepareWorker(store, id, cwd, current.notice, current.digest, requirementIds(verified.sections.goal))
     base.session_id = id
   }
   return { cwd, report, store, hook, generate, state, settings, saveOptions, receipt, enterWorker }
@@ -275,6 +277,65 @@ test("交接点恰好完成时，校验五节文件后验收并结束", async t 
   assert.equal(denied.hookSpecificOutput.permissionDecision, "deny")
   assert.match((await hook("Stop", turn)).reason, /最终验收/)
   assert.equal(await hook("Stop", turn), undefined)
+})
+
+test("空泛交接和等待决定时的继续标记只提示补写一次，修正后才能接手", async t => {
+  for (const [invalid, reason] of [
+    [record => record.replaceAll(/已核对 .+/g, "稍后处理"), /占位/],
+    [record => record.replace("已核对 " + fields.changes, "### 累计成果"), /标题/],
+    [record => record.replace("已核对 " + fields.nextSteps, "### 第一步\n1. 继续。"), /第一步/],
+    [record => record.replace("已核对 " + fields.nextSteps, "等待用户决定发布方式。"), /用户决定/],
+  ]) {
+    const { generate, hook, report, receipt } = await fixture(t)
+    const answer = { last_assistant_message: "已写入记录。" }
+    await generate("start", 210000)
+    const record = document((await hook("Stop", answer)).reason) + "\n" + transferMarker
+    await writeFile(report, invalid(record))
+    await generate("saved", 211000)
+    const retry = await hook("Stop", answer)
+    assert.equal(retry.decision, "block")
+    assert.match(retry.reason, reason)
+    assert.equal(await hook("Stop", answer), undefined)
+    await generate("retry", 212000)
+    assert.equal((await hook("Stop", answer)).continue, false)
+    await assert.rejects(readFile(receipt), { code: "ENOENT" })
+    await writeFile(report, record)
+    assert.match((await hook("Stop", answer)).reason, /原聊天续接/)
+  }
+})
+
+test("五次交接继承十项编号，漏项要求补写，更正与取消也保留编号", async t => {
+  const { generate, hook, report, enterWorker, state } = await fixture(t)
+  const ids = Array.from({ length: 10 }, (_, i) => i + 1)
+  const requirements = ids.map(i => "[R" + i + "] 需求 " + i)
+  const answer = { last_assistant_message: "阶段进展已保存。" }
+  for (let i = 0; i < 5; i++) {
+    await generate("request-" + i, 210000)
+    const save = await hook("Stop", answer)
+    assert.match(save.reason, /固定编号.*取消/)
+    assert.match(save.reason, /累计成果.*本轮新增.*分支/)
+    assert.match(save.reason, /真实验证.*模拟验证.*尚未验证/)
+    if (i === 1) {
+      requirements[1] = "[R2] 改为动态比例"
+      requirements[3] = "[R4] 改由用户安装"
+      requirements[5] = "[R6] 已取消，本轮起停止发布"
+    }
+    const markdown = document(save.reason).replace("已核对 " + fields.goal, requirements.join("\n")) +
+      "\n阶段 " + i + "\n" + transferMarker
+    if (i > 0) {
+      await generate("lost-" + i, 211000)
+      await writeFile(report, markdown.replace(requirements[5], ""))
+      const fix = await hook("Stop", answer)
+      assert.match(fix.reason, /缺少 \[R6\]/)
+      assert.notEqual((await state()).transferred, true)
+    }
+    await generate("saved-" + i, 212000)
+    await writeFile(report, markdown)
+    await hook("Stop", answer)
+    await enterWorker("worker-" + i)
+    assert.deepEqual((await state()).resume.requirements, ids)
+    assert.doesNotMatch(JSON.stringify(await state()), /动态比例|用户安装|停止发布/)
+  }
 })
 
 test("排查交接保留完整清单，最终验收要求逐项交付并先给出决策依据", async t => {

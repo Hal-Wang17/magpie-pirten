@@ -4,7 +4,7 @@ import { homedir } from "node:os"
 import { isAbsolute, join, relative } from "node:path"
 import { fileURLToPath } from "node:url"
 import { isDeepStrictEqual, promisify } from "node:util"
-import { withAccountLock } from "../../account-lock.mjs"
+import { retryBusyFile, withAccountLock } from "../../account-lock.mjs"
 import { AppServer } from "../../app-server.mjs"
 import { readConfigObject, saveConfig } from "../../config-file.mjs"
 import { WebError } from "../../routes.mjs"
@@ -174,8 +174,8 @@ export function handoffManager(directory, enabled, {
     return status
   }
 
-  async function registration() {
-    const { config } = await readConfig(file)
+  async function registration(signal) {
+    const { config } = await retryBusyFile(() => readConfig(file), signal)
     return plan(config, command(), false)
   }
 
@@ -276,7 +276,7 @@ export function handoffManager(directory, enabled, {
         return { message: hooksChanged || catalogChanged ? "已移除 Pirten 交接钩子和插件管理的交接提示，请重启 Codex。" : "交接钩子已移除。" }
       }
       await checkNode(directory)
-      const state = await registration()
+      const state = await registration(signal)
       const status = await inspectCodex(signal)
       if (id === check.id) {
         const rules = limitsReport(await readLimitCache(rulesDirectory(home)))

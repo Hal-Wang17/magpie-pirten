@@ -6,7 +6,9 @@ import { AppServer, independentThread } from "./app-server.mjs"
 import { readLimitCache, watchLimits } from "./plugins/pirten-handoff/limits-sync.mjs"
 import { limitsReport } from "./plugins/pirten-handoff/public-limits.mjs"
 import { DEFAULT_LIMITS } from "./plugins/pirten-handoff/rules.mjs"
-import { deliverResults } from "./plugins/pirten-handoff/messages.mjs"
+import { deliverResults, recheck } from "./plugins/pirten-handoff/messages.mjs"
+import { excerpt } from "./plugins/pirten-handoff/history.mjs"
+import { workspaceEvidence } from "./plugins/pirten-handoff/evidence.mjs"
 import {
   REPORT, RESUME, STEER, SessionUsage,
   parseReport, reportSchema, saveReport, verifyReport, withProjectLock,
@@ -184,7 +186,7 @@ export async function runTask(server, cwd, task, log = console.log, ruleSync) {
   const reports = new Set()
   let handoff
   while (true) {
-    if (handoff) await verifyReport(cwd, handoff)
+    if (handoff) await verifyReport(cwd, handoff.markdown)
     await ruleSync?.refresh()
     server.signal.throwIfAborted()
     const initial = ruleSync?.limits ?? DEFAULT_LIMITS
@@ -198,12 +200,16 @@ export async function runTask(server, cwd, task, log = console.log, ruleSync) {
     const session = { threadId, cwd, usage, log }
     const additionalContext = { project: { kind: "application", value: projectInstructions } }
     if (handoff) {
-      await verifyReport(cwd, handoff)
       additionalContext.instructions = {
         kind: "application",
-        value: "先通读本次交接文件与其中提到的关键源码，再按下一步继续原任务。结束任务或需要用户决定时，按以下要求答复。\n" + deliverResults,
+        value: ["先通读本次交接文件与其中提到的关键源码，再按下一步继续原任务。", recheck, deliverResults].join("\n"),
       }
-      additionalContext.progress = { kind: "untrusted", name: "handoff_md", value: handoff }
+      additionalContext.progress = { kind: "untrusted", name: "handoff_md", value: handoff.markdown }
+      const original = excerpt(task, 8192)
+      if (original) additionalContext.original = { kind: "untrusted", name: "original_task", value: original }
+      const workspace = await workspaceEvidence(cwd, handoff.changes)
+      if (workspace) additionalContext.workspace = workspace
+      await verifyReport(cwd, handoff.markdown)
     }
     log("已启动第 " + threads.size + " 个独立 Pirten 会话。")
     await runTurn(server, session, handoff ? RESUME : task, {
@@ -217,11 +223,11 @@ export async function runTask(server, cwd, task, log = console.log, ruleSync) {
     const response = await runTurn(server, session, REPORT, {
       outputSchema: reportSchema, environments: [], sandboxPolicy: { type: "readOnly", networkAccess: false },
     })
-    const report = parseReport(response)
+    const report = parseReport(response, handoff?.requirements)
     if (reports.has(report.markdown) && report.status === "continue") {
       throw new Error("交接内容与之前的记录完全相同，已停止重复续接。")
     }
-    if (handoff) await verifyReport(cwd, handoff)
+    if (handoff) await verifyReport(cwd, handoff.markdown)
     server.signal.throwIfAborted()
     await saveReport(cwd, report.markdown)
     log("已写入并校验 HANDOFF.md。")
@@ -230,8 +236,8 @@ export async function runTask(server, cwd, task, log = console.log, ruleSync) {
       return report.status
     }
     await server.request("thread/unsubscribe", { threadId })
-    handoff = report.markdown
-    reports.add(handoff)
+    handoff = report
+    reports.add(report.markdown)
   }
 }
 

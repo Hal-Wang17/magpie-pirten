@@ -49,11 +49,15 @@ async function handoff(t, autoContinue = true) {
   if (!autoContinue) return prepare
   const { notice } = await read(state)
   assert.match(prepare.reason, /独立临时任务/)
-  const content = [marker(notice), ...headings.map(h => h + "\nwork in progress"), transferMarker].join("\n")
+  const content = [marker(notice), ...headings.map(h => h + "\n已核对 " + h.slice(3)), transferMarker].join("\n")
   await writeFile(report, content)
   const routing = await hook("Stop", stop)
   assert.equal(routing.decision, "block")
-  const turn = { id: turnId, items: [user("original user message"), { type: "hookPrompt", fragments: [{ text: routing.reason }] }] }
+  // The second app-server reads the still-active source turn from disk.
+  const turn = {
+    id: turnId, status: "interrupted", completedAt: null,
+    items: [user("original user message"), { type: "hookPrompt", fragments: [{ text: routing.reason }] }],
+  }
   return { cwd, directory, hook, sample, state, receipt, report, turn }
 }
 
@@ -162,15 +166,120 @@ test("handoff starts a read-only ephemeral task, keeps parent attribution and ha
   assert.equal(turns[0].parentTurnId, turnId)
   assert.match(turns[0].input[0].text, /阅读 HANDOFF.md/)
   assert.doesNotMatch(turns[0].input[0].text, /original user message/)
+  assert.match(turns[0].additionalContext.conversation.value, /original user message/)
+  const receipt = await read(context.receipt)
+  assert.match(receipt.anchors[0], /^[a-f0-9]{64}:0$/)
+  assert.doesNotMatch(JSON.stringify(receipt), /original user message|initial-turn|original-thread/)
   assert.match(await final(await respond(request, meta)), /重复执行/)
   assert.equal(turns.length, 1)
   context.turn.items.push(user("first update"), user("second update"))
   assert.equal(await final(await respond(request, meta)), "answer-turn-2")
   assert.deepEqual(turns[1].input.map(part => part.text), ["first update", "second update"])
-  context.turn = { id: "next", items: [user("follow up")] }
+  assert.equal(turns[1].additionalContext, undefined)
+  context.turn = { id: "next", items: [user("更正，只生成文件")] }
   assert.equal(await final(await respond(request, { ...meta, turn_id: "next" })), "answer-turn-3")
   assert.equal(starts.length, 1)
   assert.equal(turns[2].threadId, turns[0].threadId)
+  assert.ok((await read(context.receipt)).anchors.includes(hash("next") + ":0"))
+})
+
+test("cold recovery uses the source transcript, not gateway text or a stale answer as a new command", async t => {
+  const context = await handoff(t)
+  const first = host(context)
+  context.turn.items.push(user("post-hook change"))
+  const incoming = { ...request, input: [{ role: "user", content: "fake gateway request" }] }
+  await final(await first.respond(incoming, meta))
+  const [start] = first.turns
+  assert.deepEqual(start.input.slice(1), user("post-hook change").content)
+  assert.doesNotMatch(start.additionalContext.conversation.value, /post-hook change|fake gateway/)
+  const previous = context.turn
+  previous.status = "completed"
+  previous.items.push({ type: "agentMessage", text: "方案一只检查，方案二修改插件。", phase: "final_answer" })
+  context.turn = { id: "restart", items: [user("按第二个方案做")] }
+  const next = host(context, { id: "after-restart", sessionId: "after-restart" })
+  const rpc = next.server.request
+  next.server.request = (method, params) => method === "thread/turns/list"
+    ? { data: [context.turn, previous] } : rpc(method, params)
+  await final(await next.respond(incoming, { ...meta, turn_id: "restart" }))
+  const turn = next.turns[0]
+  assert.equal(turn.additionalContext.conversation.kind, "untrusted")
+  assert.match(turn.additionalContext.conversation.value, /original user message.*post-hook change.*方案二/)
+  assert.doesNotMatch(turn.additionalContext.conversation.value, /按第二个方案做|fake gateway/)
+  assert.doesNotMatch(turn.input[0].text, /方案二/)
+  assert.equal(turn.input.at(-1).text, "按第二个方案做")
+})
+
+test("a confirmed interruption stops the handoff before starting a worker", async t => {
+  const context = await handoff(t)
+  context.turn.completedAt = 1234
+  const { respond, starts } = host(context)
+  assert.match(await final(await respond(request, meta)), /本轮已停止/)
+  assert.equal(starts.length, 0)
+})
+
+test("a correction arriving during a delegated operation reaches the next worker once, then becomes a quote", async t => {
+  const context = await handoff(t)
+  const { respond, starts, turns, server } = host(context)
+  const rpc = server.request
+  server.request = async (method, params) => {
+    if (method === "thread/unsubscribe") {
+      if (starts.length === 1) context.turn.items.push(user("更正，取消自动安装"), { type: "fileChange" })
+      if (starts.length === 2) {
+        const check = { type: "commandExecution", command: "npm test", exitCode: 0, cwd: context.cwd }
+        context.turn = { ...context.turn, items: [...context.turn.items, check] }
+      }
+      return {}
+    }
+    if (method === "turn/start" && starts.length <= 2) {
+      const stage = starts.length
+      const source = { thread_id: params.threadId, session_id: params.threadId, turn_id: "turn-" + stage }
+      const reply = { ...source, last_assistant_message: "阶段进展" }
+      await context.hook("PostModelRequest", { ...context.sample, ...source })
+      const save = await context.hook("Stop", reply)
+      const title = save.reason.split("\n").find(line => line.startsWith("# HANDOFF"))
+      const body = headings.map(h => h + "\n[R1] 阶段 " + stage + " 已核对" + h.slice(3))
+      await writeFile(context.report, [title, ...body, transferMarker].join("\n"))
+      await context.hook("Stop", reply)
+    }
+    return rpc(method, params)
+  }
+  assert.equal(await final(await respond(request, meta)), "answer-turn-3")
+  assert.equal(starts.length, 3)
+  assert.equal(turns[1].input.at(-1).text, "更正，取消自动安装")
+  assert.doesNotMatch(turns[1].additionalContext.conversation.value, /取消自动安装/)
+  assert.equal(turns[2].input.length, 1)
+  assert.deepEqual(JSON.parse(turns[2].additionalContext.workspace.value).recentChecks, [{ command: "npm test", exitCode: 0 }])
+  assert.match(turns[2].additionalContext.conversation.value, /取消自动安装.*answer-turn-2/)
+  const state = await read(stateFile(context.directory, hash(turns[2].threadId), context.cwd))
+  assert.deepEqual(state.resume.requirements, [1])
+  assert.doesNotMatch(JSON.stringify(await read(context.receipt)), /取消自动安装|answer-turn/)
+  assert.match(await final(await respond(request, meta)), /重复执行/)
+})
+
+test("an unsuccessful automatic correction reports the pause to the original chat", async t => {
+  const context = await handoff(t)
+  const { respond, starts, server } = host(context)
+  const { digest } = await read(context.receipt)
+  const rpc = server.request
+  server.request = async (method, params) => {
+    if (method === "turn/start") {
+      const source = { thread_id: params.threadId, session_id: params.threadId, turn_id: "turn-1" }
+      const sample = id => context.hook("PostModelRequest", { ...context.sample, ...source, response_id: id })
+      const stop = () => context.hook("Stop", { ...source, last_assistant_message: "阶段完成。" })
+      await sample("reached")
+      const title = (await stop()).reason.split("\n").find(line => line.startsWith("# HANDOFF"))
+      const body = headings.map((h, i) => h + "\n" + (i === 3 ? "继续。" : "已核对" + h.slice(3)))
+      await writeFile(context.report, [title, ...body, transferMarker].join("\n"))
+      await sample("recorded")
+      assert.equal((await stop()).decision, "block")
+      await sample("still-invalid")
+      assert.equal((await stop()).continue, false)
+    }
+    return rpc(method, params)
+  }
+  assert.match(await final(await respond(request, meta)), /已暂停.*第一步/)
+  assert.equal(starts.length, 1)
+  assert.equal((await read(context.receipt)).digest, digest)
 })
 
 test("the relay rejects persistent, reused, derived and mismatched destinations", async t => {

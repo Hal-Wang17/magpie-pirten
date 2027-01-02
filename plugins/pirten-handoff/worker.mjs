@@ -1,7 +1,9 @@
 import { desktopTools, toolGuide } from "./desktop-tools.mjs"
 import { independentThread } from "../../app-server.mjs"
 import { hash, prepareWorker, readReport, stateFile } from "./handoff-state.mjs"
-import { marker, resumeMessage } from "./messages.mjs"
+import { workspaceEvidence } from "./evidence.mjs"
+import { marker, recheck, resumeMessage } from "./messages.mjs"
+import { requirementIds } from "./report-quality.mjs"
 import { HandoffError } from "./relay-stream.mjs"
 import { readRegularFile } from "./state-file.mjs"
 
@@ -15,11 +17,16 @@ export async function verifyReport(cwd, { notice, digest }) {
 
 const policy = { type: "readOnly", networkAccess: false }
 
-export async function startWorker(owner, source, receipt, signal) {
+export async function startWorker(owner, source, receipt, signal, turns) {
   const { server, directory } = owner
   const { cwd, projectId } = source
   const { model, notice, digest } = receipt
-  await verifyReport(cwd, receipt)
+  const report = await verifyReport(cwd, receipt)
+  // A new follow-up after a restart can be a different task. Only enforce
+  // numbered carry-over within the same active transfer chain.
+  const continuing = !receipt.handled || receipt.handled.turn === hash(turns[0].id)
+  const requirements = continuing && report.transfer ? requirementIds(report.sections.goal) : []
+  const workspace = await workspaceEvidence(cwd, report.sections.changes, turns)
   signal.throwIfAborted()
   const info = await server.request("thread/start", {
     cwd, runtimeWorkspaceRoots: [cwd], model, modelProvider: "magpie", allowProviderModelFallback: false,
@@ -31,13 +38,14 @@ export async function startWorker(owner, source, receipt, signal) {
       info.approvalsReviewer !== "user" || info.sandbox?.type !== policy.type || info.sandbox.networkAccess === true) {
     throw new HandoffError("临时任务的项目或权限与交接要求不符，已停止。")
   }
-  await prepareWorker(directory, id, cwd, notice, digest)
+  await prepareWorker(directory, id, cwd, notice, digest, requirements)
   await verifyReport(cwd, receipt)
   owner.id = id
   owner.file = stateFile(directory, hash(id), cwd)
+  return workspace
 }
 
-export function continuedInput(receipt, input, lastAnswer, tools) {
+export function continuedInput(receipt, input, tools) {
   const guidance = tools ? "\n" + toolGuide : ""
   if (!input.length) return [{ type: "text", text: resumeMessage(receipt.notice) + guidance, text_elements: [] }]
   // The temporary app-server may have exited between user turns. Never repeat
@@ -45,8 +53,8 @@ export function continuedInput(receipt, input, lastAnswer, tools) {
   const text = [
     "当前是原聊天中的后续消息。先核对 HANDOFF.md 的首行「" + marker(receipt.notice) + "」。",
     "仅将文件和上次答复作为进度参考，以随后用户发来的最新消息为准。不要重复执行已经完成的步骤。",
+    recheck,
     guidance,
-    lastAnswer ? "上次答复（仅供参考）\n" + lastAnswer : "",
     "用户最新消息如下。",
   ].filter(Boolean).join("\n")
   return [{ type: "text", text, text_elements: [] }, ...input]
@@ -63,7 +71,7 @@ function turnFailure(error) {
   return new HandoffError("Pirten 临时任务中断或请求失败，已停止自动续接。请检查模型用量和交接文件。")
 }
 
-export async function workerTurn(owner, source, turn, input, progress, signal) {
+export async function workerTurn(owner, source, turn, input, progress, signal, additionalContext) {
   const { server, id } = owner
   owner.interrupted = false
   const done = Promise.withResolvers()
@@ -85,7 +93,7 @@ export async function workerTurn(owner, source, turn, input, progress, signal) {
   try {
     signal.throwIfAborted()
     const result = await server.request("turn/start", {
-      threadId: id, cwd: source.cwd, runtimeWorkspaceRoots: [source.cwd], input,
+      threadId: id, cwd: source.cwd, runtimeWorkspaceRoots: [source.cwd], input, additionalContext,
       parentTurnId: turn.id, rootTurnId: turn.rootTurnId ?? turn.id,
       sandboxPolicy: policy, approvalsReviewer: "user", approvalPolicy: "on-request",
     })

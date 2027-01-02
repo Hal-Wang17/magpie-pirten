@@ -142,6 +142,9 @@ test("第 64 次响应触发交接，第 65 次收尾，第 66 次写报告，�
     assert.deepEqual(params.outputSchema, reportSchema)
     assert.deepEqual(params.environments, [])
     assert.deepEqual(params.sandboxPolicy, { type: "readOnly", networkAccess: false })
+    assert.deepEqual(server.turns[index + 1].additionalContext.original, {
+      kind: "untrusted", name: "original_task", value: "原始任务",
+    })
     const progress = server.turns[index + 1].additionalContext.progress
     assert.deepEqual(progress, { kind: "untrusted", name: "handoff_md", value: parseReport(JSON.stringify(data)).markdown })
     assert.match(server.turns[index + 1].additionalContext.instructions.value, /只读最后一条回复/)

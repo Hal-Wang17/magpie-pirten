@@ -2,6 +2,7 @@ import { randomUUID } from "node:crypto"
 import { lstat, open, readFile, rename, unlink } from "node:fs/promises"
 import { join } from "node:path"
 import { deliverResults, recordResults } from "./plugins/pirten-handoff/messages.mjs"
+import { reportProblem, requirementIds } from "./plugins/pirten-handoff/report-quality.mjs"
 import { fields, handoffDue, handoffThresholds } from "./plugins/pirten-handoff/rules.mjs"
 
 export {
@@ -17,9 +18,9 @@ export const REPORT = [
   "为刚才的任务生成交接记录。只输出指定 JSON，限 64 KiB，不调用工具、不修改文件。",
   "status 取 continue（还有能自主完成的工作）、completed（当前请求已完成）或 needs_input（必须等用户决定）。",
   recordResults,
-  "goal 记录需求和验收标准。changes 列出全部成果和发现，涉及代码时写明已改文件的相对路径、关键函数和改动。",
-  "checks 记录实际运行的命令、结果及尚存失败的报错摘要。nextSteps 按顺序列出下一会话先做的 1～3 步，完成时填一项‘无需继续’，待确认时写明问题。",
-  "constraints 记录关键约束和已排查结论。没有相应内容时如实说明。禁止包含密钥、凭据、私人信息、原始会话或整段日志。",
+  "goal 记录需求清单和验收标准。changes 列出全部成果和发现，涉及代码时用反引号标明文件相对路径，写明关键函数和改动。",
+  "checks 记录验证情况。nextSteps 按顺序列出下一会话先做的 1～3 步和完成判据，完成时填一项‘无需继续’，待确认时写明问题。",
+  "constraints 记录全部剩余工作、阻塞、关键约束和已排查结论。没有相应内容时如实说明。禁止包含密钥、凭据、私人信息、原始会话或整段日志。",
 ].join("\n")
 
 const statuses = ["continue", "completed", "needs_input"]
@@ -78,7 +79,7 @@ export class SessionUsage {
   }
 }
 
-export function parseReport(text) {
+export function parseReport(text, previous = []) {
   const invalid = new Error("交接记录格式错误或缺少必填内容，已停止交接。")
   if (typeof text !== "string" || Buffer.byteLength(text) > 65536) throw invalid
   let data
@@ -90,13 +91,19 @@ export function parseReport(text) {
   if (!statuses.includes(data?.status) || Object.keys(data).length !== reportSchema.required.length ||
       !Array.isArray(data.nextSteps) || data.nextSteps.length < 1 || data.nextSteps.length > 3) throw invalid
   const parts = ["# HANDOFF"]
+  const sections = {}
   for (const [key, title] of Object.entries(fields)) {
     const lines = key === "nextSteps" ? data[key] : [data[key]]
     if (lines.some(line => typeof line !== "string" || !line.trim() || /^ {0,3}#{1,2}(?:[ \t]|$)/m.test(line.trim()) || line.includes("\0"))) throw invalid
     const body = lines.map((line, i) => (key === "nextSteps" ? (i + 1) + ". " : "") + line.trim()).join("\n")
+    sections[key] = body
     parts.push("## " + title + "\n\n" + body)
   }
-  return { status: data.status, markdown: parts.join("\n\n") + "\n", next: data.nextSteps[0].trim() }
+  const problem = reportProblem(sections, data.status === "continue", previous)
+  if (problem) throw new Error("交接记录格式错误。" + problem)
+  const markdown = parts.join("\n\n") + "\n"
+  if (Buffer.byteLength(markdown) > 65536) throw invalid
+  return { status: data.status, markdown, next: data.nextSteps[0].trim(), requirements: requirementIds(data.goal), changes: data.changes }
 }
 
 export async function verifyReport(cwd, markdown) {

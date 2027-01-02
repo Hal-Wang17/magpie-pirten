@@ -66,9 +66,18 @@ test("交接报告按固定顺序输出五节，保留状态和首条指令", ()
   ].join("\n\n") + "\n")
 })
 
+test("交接区分空的等待事项和仍需用户决定的阻塞项", () => {
+  const steps = ["运行完整测试并核对退出码", "需要用户决定的问题：无"]
+  const valid = { ...report, nextSteps: steps, constraints: "等待用户确认：暂无。" }
+  assert.equal(parseReport(JSON.stringify(valid)).status, "continue")
+  assert.throws(() => parseReport(JSON.stringify({ ...valid, constraints: "**阻塞项**：等待用户确认发布范围" })), /用户决定/)
+  assert.throws(() => parseReport(JSON.stringify({ ...valid, constraints: "Awaiting user approval" })), /用户决定/)
+})
+
 test("拒绝格式错误、缺项、越界和夹带额外标题的报告", () => {
   assert.throws(() => parseReport("{"), /交接记录格式错误/)
   for (const patch of [
+    { nextSteps: ["继续。"] }, { nextSteps: ["等待用户确认发布"] },
     { status: "unknown" }, { goal: undefined }, { extra: true }, { checks: " " },
     { changes: "说明\n## 额外标题" }, { constraints: "\0" }, { goal: "字".repeat(22000) },
     { checks: "npm test\n  ## 失败详情\n一项失败" },

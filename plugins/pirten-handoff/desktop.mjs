@@ -3,6 +3,7 @@ import { lstat, mkdir, open, readFile, unlink } from "node:fs/promises"
 import { isAbsolute, join } from "node:path"
 import { setTimeout as delay } from "node:timers/promises"
 import { handoffMessage, reviewMessage } from "./messages.mjs"
+import { desktopReportProblem } from "./report-quality.mjs"
 import { armRelay, hash, readReport, relayNotice, stateFile } from "./handoff-state.mjs"
 import { readRegularFile, saveState } from "./state-file.mjs"
 import { readLimitCache } from "./limits-sync.mjs"
@@ -65,15 +66,18 @@ async function advance(state, event, cwd, options, limits) {
   if (!state) return {}
   if (name === "Stop" && state.notified && event.hasAnswer && state.workTurn === event.turnId) {
     const report = await readReport(cwd, state.notice)
-    if (report?.transfer) return { transfer: report.digest }
-    // A concurrent Stop can observe the notification before the model has
-    // received it. Only request a correction after another completed sample.
-    if (!report && !state.invalidReport && state.count > state.notifiedAt) {
+    const problem = desktopReportProblem(report, state.resume?.requirements)
+    if (problem) {
+      // Concurrent Stop events can arrive before the model receives the first
+      // prompt or correction. Require another completed sample in either case.
+      if (state.count <= state.notifiedAt) return {}
+      if (state.invalidReport) return { output: stop("交接记录未通过核对，自动续接已暂停。" + problem) }
       return {
-        next: { ...state, invalidReport: true },
-        output: { decision: "block", reason: "交接文件缺失或格式有误，请核对本次标记和五节正文后重试。无法完成时请告知用户。" },
+        next: { ...state, invalidReport: true, notifiedAt: state.count },
+        output: { decision: "block", reason: problem + "请补写并回读 HANDOFF.md，无法完成时请告知用户。" },
       }
     }
+    if (report.transfer) return { transfer: report.digest }
   }
   const claim = claimDesktopHandoff(state, event, limits)
   if (!claim.notify) return name === "Stop" ? finalReview(state, event, cwd) : {}
