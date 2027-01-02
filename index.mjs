@@ -218,7 +218,7 @@ export const PirtenPlugin = async (input = {}, options = {}) => {
   }
 
   const relay = input.project?.id === "magpie" && input.directory
-    ? desktopRelay(() => handoffEnabled() && option("auto_continue") !== false,
+    ? desktopRelay(() => handoffEnabled() && option("auto_continue"),
       { configRoot: input.directory })
     : undefined
 

@@ -5,8 +5,10 @@ import { setTimeout as delay } from "node:timers/promises"
 import { desktopInputCeiling } from "./catalog.mjs"
 import { handoffMessage, reviewMessage } from "./messages.mjs"
 import { desktopReportProblem } from "./report-quality.mjs"
-import { armRelay, hash, readReport, relayNotice, stateFile } from "./handoff-state.mjs"
-import { readRegularFile, saveState } from "./state-file.mjs"
+import {
+  armRelay, autoContinueEnabled, hash, paused, pauseFile, readReport, relayFile, relayNotice, stateFile,
+} from "./handoff-state.mjs"
+import { saveState } from "./state-file.mjs"
 import { readLimitCache } from "./limits-sync.mjs"
 import { claimDesktopHandoff, isPirtenModel, isPirtenRoot, recordDesktopUsage } from "./usage.mjs"
 
@@ -23,18 +25,6 @@ async function providerOptions(path) {
     return options ?? {}
   } catch (error) {
     return error.code === "ENOENT" ? {} : { auto_handoff: false }
-  }
-}
-
-async function autoContinueEnabled(cwd, options) {
-  if (options.auto_continue !== undefined) return options.auto_continue === true
-  try {
-    const directory = join(cwd, ".codex")
-    if (!(await lstat(directory)).isDirectory()) return false
-    const raw = await readRegularFile(join(directory, "pirten-handoff.json"), 4096)
-    return Boolean(raw) && JSON.parse(raw.replace(/^\uFEFF/, ""))?.auto_continue === true
-  } catch {
-    return false
   }
 }
 
@@ -62,7 +52,21 @@ async function advance(state, event, cwd, options, limits, directory) {
   if (name === "SessionStart" && state) {
     return { output: stop("检测到压缩操作，已暂停原聊天续接。请核对 HANDOFF.md 和任务进度。") }
   }
-  if (state?.transferred || (state?.failed && name !== "PostModelRequest")) return {}
+  if (state?.transferred) {
+    // Before v0.25 the source of a separate desktop chat was sealed forever.
+    // Only a fresh response on another turn can reopen that source. Preserve
+    // its real usage and retry history, and never reclaim a relay or a worker.
+    if (name !== "PostModelRequest" || state.worker || state.singleChat || state.digest || !state.notified ||
+        !event.turnId || event.turnId === state.workTurn || event.status !== "completed" || event.error) return {}
+    if (state.sessionId !== event.session_id) return {}
+    const receipt = await lstat(relayFile(directory, state.sessionId)).catch(error => {
+      if (error.code !== "ENOENT") throw error
+    })
+    if (receipt) return {}
+    const next = recordDesktopUsage(state, event, limits)
+    return next.count > state.count ? { next } : {}
+  }
+  if (state?.failed && name !== "PostModelRequest") return {}
   if (name === "PostModelRequest") return { next: recordDesktopUsage(state, event, limits) }
   if (!state) return {}
   if (name === "Stop" && state.notified && event.hasAnswer && state.workTurn === event.turnId) {
@@ -86,13 +90,13 @@ async function advance(state, event, cwd, options, limits, directory) {
   if (!claim.notify) return name === "Stop" ? finalReview(state, event, cwd) : {}
   const next = {
     ...claim.state, notice: randomUUID().slice(0, 12), notifiedAt: state.count,
-    autoContinue: await autoContinueEnabled(cwd, options),
+    autoContinue: await autoContinueEnabled(cwd, options.auto_continue),
     workTurn: event.turnId ?? state.workTurn,
   }
   if (!next.autoContinue) {
     return {
       next: { ...next, failed: true },
-      output: stop("已到交接点，原聊天续接已暂停。请开启「交接后自动继续」后在当前聊天发送消息。"),
+      output: stop(paused),
     }
   }
   const reason = handoffMessage(next)
@@ -125,7 +129,7 @@ function identifier(value) {
 
 async function handoff(state, digest, cwd, directory, model, options) {
   const file = stateFile(directory, state.sessionId, cwd)
-  const enabled = state.autoContinue && await autoContinueEnabled(cwd, options)
+  const enabled = state.autoContinue && await autoContinueEnabled(cwd, options.auto_continue)
   const report = await readReport(cwd, state.notice)
   if (!enabled || !state.workTurn || !report?.transfer || report.digest !== digest) {
     await saveState(file, { ...state, failed: true })
@@ -153,6 +157,8 @@ export async function handleHook(event, directory, settingsPath, loadRules = rea
       : "已阻止 Pirten 自动压缩。请检查交接设置、模型窗口与 HANDOFF.md。")
   }
   if (!isPirtenRoot(event) || event.tool_target_is_remote) return
+  // Local relay replies coordinate tools and never consume a Pirten sample.
+  if (name === "PostModelRequest" && /^pirten_local_[0-9a-f-]{36}$/.test(event.response_id)) return
   if (name === "PreToolUse" && event.tool_name !== "new_context") return
   if (name === "PostToolUse" && event.tool_name === "new_context") return
   if (name === "SessionStart" && event.source !== "compact") return
@@ -195,7 +201,15 @@ export async function handleHook(event, directory, settingsPath, loadRules = rea
     const rules = ["PostModelRequest", "PostToolUse", "Stop"].includes(name) ? await loadRules(directory, name) : undefined
     const { next, output, transfer } = await advance(previous, sanitized, cwd, options, rules?.limits, directory)
     if (transfer) return await handoff(previous, transfer, cwd, directory, event.model, options)
-    if (next && next !== previous) await saveState(file, next)
+    if (next && next !== previous) {
+      // PostToolUse can report "stopped" yet Codex still samples again. Mark
+      // the turn as soon as a threshold is known, even if hooks arrive late.
+      if (next.reached && next.workTurn && (!next.notified || next.autoContinue === false) &&
+          !(await autoContinueEnabled(cwd, options.auto_continue))) {
+        await saveState(pauseFile(directory, sessionId), next.workTurn)
+      }
+      await saveState(file, next)
+    }
     return output
   } finally {
     await handle.close()

@@ -1,8 +1,8 @@
 import { isAbsolute, join, relative, resolve } from "node:path"
 import { withAccountLock } from "../../account-lock.mjs"
 import { AppServer } from "../../app-server.mjs"
-import { desktopCall, desktopResult, supportsDesktopTools } from "./desktop-tools.mjs"
-import { hash, readReport, relayFile, relayNotice, stateFile } from "./handoff-state.mjs"
+import { desktopCall, desktopResult, supportsDesktopTools, workerWait } from "./desktop-tools.mjs"
+import { autoContinueEnabled, hash, paused, pauseFile, readReport, relayFile, relayNotice, stateFile } from "./handoff-state.mjs"
 import { conversationContext, readHistory, rememberUpdates } from "./history.mjs"
 import { desktopReportProblem } from "./report-quality.mjs"
 import { rulesDirectory } from "./limits-sync.mjs"
@@ -29,7 +29,7 @@ async function checkCapacity(configRoot) {
 // A second app-server may read an active turn as interrupted on disk.
 // A real interruption also records the end time, including during approval.
 function stopped(turn) {
-  return turn.status === "failed" || (turn.status === "interrupted" && turn.completedAt != null)
+  return turn.status === "completed" || turn.status === "failed" || (turn.status === "interrupted" && turn.completedAt != null)
 }
 
 // Use the gateway request to identify a turn, never as the source of a
@@ -80,6 +80,7 @@ async function runChain(owner, receipt, file, meta, enabled, signal, progress) {
   const current = await sourceInput(server, directory, receipt, meta)
   if (current.duplicate) return "该轮已交由 Pirten 处理，已停止重复执行。"
   const { thread } = current
+  owner.cwd = thread.cwd
   let { page, handled, updates } = current
   const turn = page.data[0]
   let prompt = updates.flatMap(item => item.content)
@@ -88,7 +89,7 @@ async function runChain(owner, receipt, file, meta, enabled, signal, progress) {
   if (owner.id) receipt.anchors = rememberUpdates(receipt.anchors, handled, updates)
   for (;;) {
     signal.throwIfAborted()
-    if (!enabled()) throw new HandoffError(disabled)
+    if (!(await autoContinueEnabled(thread.cwd, enabled()))) throw new HandoffError(disabled)
     let additionalContext
     if (!owner.id || !prompt.length) {
       if (owner.id) await server.request("thread/unsubscribe", { threadId: owner.id })
@@ -147,16 +148,20 @@ async function runChain(owner, receipt, file, meta, enabled, signal, progress) {
 // Desktop can send a steer together with an approved tool result. Queue it
 // on the active worker before releasing the tool, before its next sample.
 async function resumeTool(owner, file, meta, data) {
-  const { call, answer, receipt, turnId } = owner.waiting
+  const waiting = owner.waiting
+  const { call, answer, receipt, turnId } = waiting
   const result = desktopResult(call, data.input)
-  if (result.type === "function_call") {
-    if (!data.tools?.some(tool => tool.type === "function" && tool.name === "wait")) {
+  if (result.type === "function_call" || result.type === "custom_tool_call") {
+    const available = result.name === "exec" ? supportsDesktopTools(data) :
+      data.tools?.some(tool => tool.type === "function" && tool.name === "wait")
+    if (!available) {
       throw new HandoffError("原聊天工具仍在执行，无法确认结果，已暂停续接。")
     }
     owner.waiting.call = result
     owner.step.resolve(result)
     return
   }
+  if (waiting.error) throw waiting.error
   const current = await sourceInput(owner.server, owner.directory, receipt, meta, true)
   if (!current.duplicate) {
     const input = current.updates.flatMap(item => item.content)
@@ -169,6 +174,7 @@ async function resumeTool(owner, file, meta, data) {
     receipt.anchors = rememberUpdates(receipt.anchors, current.handled, current.updates)
     await saveState(file, receipt)
   }
+  if (waiting.error) throw waiting.error
   owner.waiting = undefined
   answer.resolve(result)
 }
@@ -184,15 +190,24 @@ function beginStep(owner, receipt, file, meta, enabled, data, progress) {
   } else {
     owner.turn = meta.turn_id
     owner.server.dynamicTool = params => {
-      if (!owner.tools || params.threadId !== owner.id || owner.waiting || !enabled()) throw new HandoffError(invalid)
+      if (enabled() === false) throw new HandoffError(disabled)
+      if (!owner.tools || params.threadId !== owner.id || owner.waiting) throw new HandoffError(invalid)
       const call = desktopCall(params)
       const answer = Promise.withResolvers()
+      // A steer can yield the worker cell immediately after the Desktop
+      // result was delivered. Keep tracking it until its own final output.
+      owner.workerCell = { turnId: params.turnId }
       owner.waiting = { call, answer, receipt, turnId: params.turnId }
       owner.step.resolve(call)
       return answer.promise
     }
     runChain(owner, receipt, file, meta, enabled, owner.server.signal, text => owner.progress?.(text))
-      .then(text => owner.step.resolve(text), error => owner.step.reject(error))
+      .then(text => owner.step.resolve(text), error => {
+        // The call already settled the previous HTTP step. Preserve an early
+        // failure for the response that carries the matching Desktop result.
+        if (owner.waiting) owner.waiting.error = error
+        else owner.step.reject(error)
+      })
   }
   return owner.step.promise
 }
@@ -214,17 +229,17 @@ export function desktopRelay(enabled, { directory = rulesDirectory(), configRoot
   }
   // The foreground stream has ended while Desktop is running a tool. A stop
   // during an approval prompt has no HTTP abort signal to forward to Codex.
-  function watchTool(key, owner, threadId, waiting) {
+  function watchTool(key, owner, threadId, call) {
     owner.check = setTimeout(async () => {
       const result = await owner.server.request("thread/turns/list", {
         threadId, limit: 1, itemsView: "notLoaded", sortDirection: "desc",
       }).catch(() => undefined)
-      if (owners.get(key) !== owner || owner.waiting !== waiting) return
+      if (owners.get(key) !== owner || owner.waiting?.call !== call || owner.progress) return
       const turn = result?.data?.[0]
-      if (owner.server.signal.aborted || (turn && (turn.id !== owner.turn || stopped(turn)))) {
+      if (owner.server.signal.aborted || enabled() === false || (turn && (turn.id !== owner.turn || stopped(turn)))) {
         await release(key, owner).catch(() => {})
       } else {
-        watchTool(key, owner, threadId, waiting)
+        watchTool(key, owner, threadId, call)
       }
     }, 5000).unref()
   }
@@ -235,11 +250,15 @@ export function desktopRelay(enabled, { directory = rulesDirectory(), configRoot
         meta.session_id !== meta.thread_id || !meta.turn_id || meta.request_kind !== "turn") {
       throw new HandoffError(invalid)
     }
-    if (!enabled()) throw new HandoffError(disabled)
-    await checkCapacity(configRoot)
-    signal.throwIfAborted()
     const key = receipt.sessionId
     let owner = owners.get(key)
+    const option = enabled()
+    if (option === false || (owner?.waiting && !(await autoContinueEnabled(owner.cwd, option)))) {
+      if (owner) await release(key, owner)
+      throw new HandoffError(disabled)
+    }
+    await checkCapacity(configRoot)
+    signal.throwIfAborted()
     if (owner?.server.signal.aborted || (owner?.waiting && owner.turn !== meta.turn_id)) {
       await release(key, owner)
       owner = undefined
@@ -260,8 +279,8 @@ export function desktopRelay(enabled, { directory = rulesDirectory(), configRoot
     try {
       const reply = await beginStep(owner, receipt, file, meta, enabled, data, progress)
       signal.throwIfAborted()
-      keep(key, owner)
-      if (owner.waiting) watchTool(key, owner, meta.thread_id, owner.waiting)
+      if (owner.waiting) watchTool(key, owner, meta.thread_id, owner.waiting.call)
+      else keep(key, owner)
       return reply
     } catch (error) {
       if (signal.aborted && owner.interrupted && !owner.waiting && !owner.server.signal.aborted) keep(key, owner)
@@ -282,7 +301,18 @@ export function desktopRelay(enabled, { directory = rulesDirectory(), configRoot
       if (local) return relayResponse(data.model, signal, async () => invalid)
       return
     }
-    const file = relayFile(directory, hash(metadata.thread_id))
+    const sessionId = hash(metadata.thread_id)
+    if (data.stream === true && metadata.session_id === metadata.thread_id && metadata.request_kind === "turn") {
+      const stoppedTurn = await readRegularFile(pauseFile(directory, sessionId), 128)
+      if (stoppedTurn === JSON.stringify(hash(metadata.turn_id))) return relayResponse(data.model, signal, () => paused)
+      for (const owner of owners.values()) {
+        if (owner.id !== metadata.thread_id) continue
+        if (!(await autoContinueEnabled(owner.cwd, enabled()))) return relayResponse(data.model, signal, () => disabled)
+        const wait = workerWait(owner, data, metadata.turn_id)
+        if (wait) return relayResponse(data.model, signal, () => wait)
+      }
+    }
+    const file = relayFile(directory, sessionId)
     if (!(await readRegularFile(file, 4096))) {
       if (local) return relayResponse(data.model, signal, async () => invalid)
       return

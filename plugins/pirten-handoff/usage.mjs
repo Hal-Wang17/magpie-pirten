@@ -74,7 +74,7 @@ function recordAttempt(previous, event, requestId, responseId, limits) {
   // Only a new success can retire an old notice or review. Keep the session
   // counters across tasks in the same chat, including after an upgrade.
   const priorTurn = previous?.reviewTurn ?? (previous?.notified && previous.workTurn)
-  const newTurn = priorTurn && validId(event.turnId) && event.turnId !== priorTurn
+  const newTurn = (priorTurn || previous?.transferred) && validId(event.turnId) && event.turnId !== priorTurn
   const next = {
     ...(newTurn ? undefined : previous),
     ...(previous?.worker && { worker: true }),

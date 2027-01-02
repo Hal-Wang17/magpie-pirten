@@ -1,5 +1,5 @@
 import { createHash } from "node:crypto"
-import { readdir, unlink, writeFile } from "node:fs/promises"
+import { lstat, readdir, unlink, writeFile } from "node:fs/promises"
 import { join, resolve } from "node:path"
 import { completedMarker, headings, marker, transferMarker } from "./messages.mjs"
 import { fields } from "./rules.mjs"
@@ -19,6 +19,26 @@ export async function prepareWorker(directory, id, cwd, notice, digest, requirem
   }
   // An existing destination cannot be claimed a second time.
   await writeFile(stateFile(directory, sessionId, cwd), JSON.stringify(initial), { flag: "wx", mode: 0o600 })
+}
+
+export async function autoContinueEnabled(cwd, selected) {
+  if (selected !== undefined) return selected === true
+  try {
+    const directory = join(cwd, ".codex")
+    if (!(await lstat(directory)).isDirectory()) return false
+    const raw = await readRegularFile(join(directory, "pirten-handoff.json"), 4096)
+    return Boolean(raw) && JSON.parse(raw.replace(/^\uFEFF/, ""))?.auto_continue === true
+  } catch {
+    return false
+  }
+}
+
+export const paused = "已到交接点，原聊天续接已暂停。请开启「交接后自动继续」后在当前聊天发送消息。"
+
+// The gateway has the session and turn IDs but no trusted workspace path.
+// Store only the hashed turn here, separately from any handoff receipt.
+export function pauseFile(directory, sessionId) {
+  return join(directory, "pause-" + sessionId + ".json")
 }
 
 export function relayFile(directory, sessionId) {

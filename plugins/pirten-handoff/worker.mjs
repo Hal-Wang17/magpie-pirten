@@ -79,7 +79,7 @@ export async function workerTurn(owner, source, turn, input, progress, signal, a
   const { server, id } = owner
   owner.interrupted = false
   const done = Promise.withResolvers()
-  let answer, error
+  let answer, error, pendingTool
   const notice = (method, params) => {
     if (params.threadId !== id || signal.aborted) return
     const item = params.item
@@ -89,7 +89,11 @@ export async function workerTurn(owner, source, turn, input, progress, signal, a
     }
     if (method === "error") error = params.error
     if (method === "model/rerouted" || method === "thread/compacted") done.resolve(null)
-    if (method === "turn/completed") done.resolve(params.turn)
+    if (method === "turn/completed") {
+      // Snapshot before the next HTTP step can hand back a late result.
+      pendingTool = owner.waiting
+      done.resolve(params.turn)
+    }
   }
   const abort = () => done.resolve(null)
   server.on("notice", notice)
@@ -104,6 +108,9 @@ export async function workerTurn(owner, source, turn, input, progress, signal, a
     owner.active = { threadId: id, turnId: result.turn?.id }
     const finished = result.turn?.status === "inProgress" ? await done.promise : result.turn
     signal.throwIfAborted()
+    if (pendingTool || owner.waiting) {
+      throw new HandoffError("临时任务在原聊天工具返回前已结束。请核对实际执行结果后在原聊天继续。")
+    }
     owner.interrupted = finished?.status === "interrupted"
     if (!finished || finished.id !== result.turn?.id || finished.status !== "completed" || !answer) {
       throw turnFailure(error ?? finished?.error ?? server.signal.reason)

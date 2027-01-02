@@ -2,7 +2,7 @@ import test from "node:test"
 import assert from "node:assert/strict"
 import { randomUUID } from "node:crypto"
 import { EventEmitter } from "node:events"
-import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises"
+import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
 import { AppServer } from "../app-server.mjs"
@@ -113,8 +113,12 @@ test("the Magpie gateway uses only the two current switches, even with a saved o
     if (previous === undefined) delete process.env.CODEX_HOME
     else process.env.CODEX_HOME = previous
   })
-  const { server, starts } = host(context)
-  t.mock.method(AppServer, "forHandoff", () => server)
+  const hosts = []
+  t.mock.method(AppServer, "forHandoff", () => {
+    const current = host(context)
+    hosts.push(current)
+    return current.server
+  })
   const options = { single_chat: false, auto_handoff: true, auto_continue: false }
   const plugin = await PirtenPlugin({
     project: { id: "magpie" }, directory: context.cwd, magpie: { options: () => options },
@@ -126,12 +130,20 @@ test("the Magpie gateway uses only the two current switches, even with a saved o
     method: "POST", body: JSON.stringify(request), headers: { "x-codex-turn-metadata": JSON.stringify(meta) },
   }))
   assert.match(await send(), /已暂停/)
+  delete options.auto_continue
+  assert.match(await send(), /已暂停/)
   options.auto_continue = true
   options.auto_handoff = false
   assert.match(await send(), /已暂停/)
-  assert.equal(starts.length, 0)
+  assert.equal(hosts.length, 1)
+  assert.equal(hosts[0].starts.length, 0)
+  assert.equal(hosts[0].server.signal.aborted, true)
   options.auto_handoff = true
+  delete options.auto_continue
+  await mkdir(join(context.cwd, ".codex"))
+  await writeFile(join(context.cwd, ".codex", "pirten-handoff.json"), JSON.stringify({ auto_continue: true }))
   assert.equal(await send(), "answer-turn-1")
+  const { starts } = hosts[1]
   assert.equal(starts.length, 1)
   assert.equal(starts[0].ephemeral, true)
 })
@@ -288,7 +300,8 @@ test("steers during desktop approvals reach the active worker before the tool re
     const lines = (await response.text()).split("\n").filter(line => line.startsWith("data: "))
     const call = JSON.parse(lines.at(-1).slice(6)).response.output.at(-1)
     assert.equal(call.type, type)
-    return [call, { type: type + "_output", call_id: call.call_id, output: "ok" }]
+    const output = JSON.stringify({ exit_code: 0, output: "ok" })
+    return [call, { type: type + "_output", call_id: call.call_id, output }]
   }
   const first = await tool(await respond(client, meta))
   context.turn.items.push(user("更正，不要修改"), user("只检查结果"), { type: "commandExecution" })
@@ -455,4 +468,144 @@ test("desktop actions require a known tool, valid arguments and the exact result
   assert.throws(() => desktopResult(wait, [{ ...wait, arguments: "{}" }, end]), /不匹配/)
   assert.throws(() => desktopResult(wait, [wait, { ...end, output: running("2") }]), /标识/)
   assert.equal(desktopResult(wait, [wait, { ...end, output: running("1") }]).name, "wait")
+  assert.throws(() => desktopResult(wait, [wait, { ...end, output: "Script running with cell ID" }]), /等待标识/)
+})
+
+const tools = [{ type: "custom", name: "exec" }, { type: "function", name: "wait" }]
+const running = cell => "Script running with cell ID " + cell + "\nWall time 1.0 seconds\nOutput:\n"
+const toolOutput = (call, output) => [call, { type: call.type + "_output", call_id: call.call_id, output }]
+const envelope = data => [
+  { type: "input_text", text: "Script completed\nWall time 10.0 seconds\nOutput:\n" },
+  { type: "input_text", text: JSON.stringify(data) },
+]
+
+async function step(respond, input, metadata = meta) {
+  const response = await respond({ ...request, tools, input }, metadata)
+  const frames = (await response.text()).split("\n").filter(line => line.startsWith("data: "))
+  return JSON.parse(frames.at(-1).slice(6)).response.output.at(-1)
+}
+
+async function delegated(t, { autoFinish = true } = {}) {
+  const context = await handoff(t)
+  const { server, respond } = host(context)
+  const rpc = server.request
+  const answer = Promise.withResolvers()
+  const threadId = "worker-1", turnId = "task-turn"
+  const worker = { ...meta, thread_id: threadId, session_id: threadId, turn_id: turnId }
+  const finish = () => {
+    server.emit("notice", "item/completed", { threadId, item: { type: "agentMessage", text: "worker finished" } })
+    server.emit("notice", "turn/completed", { threadId, turn: { id: turnId, status: "completed" } })
+  }
+  server.request = async (method, params) => {
+    if (method !== "turn/start") return rpc(method, params)
+    await context.hook("PostModelRequest", { ...context.sample, ...worker, token_usage: { input_tokens: 100 } })
+    server.dynamicTool({ threadId, turnId, tool: "desktop_exec_command", arguments: { cmd: "pwd" } })
+      .then(result => {
+        answer.resolve(result)
+        if (autoFinish) finish()
+      }, () => answer.resolve(null))
+    return { turn: { id: turnId, status: "inProgress" } }
+  }
+  const call = await step(respond, [])
+  return { context, server, respond, call, worker, finish, answer: answer.promise }
+}
+
+test("worker and Desktop wait for their own cells across a long approval, then return the real exit code", async t => {
+  t.mock.timers.enable({ apis: ["setTimeout"] })
+  const { server, respond, call, worker, answer } = await delegated(t)
+  const exec = { ...call, call_id: "worker-call", input: "text(await tools.desktop_exec_command({cmd:'pwd'}))" }
+  const input = toolOutput(exec, running("1"))
+  assert.equal(await respond({ ...request, tools, input }, { ...worker, turn_id: "other" }), undefined)
+  const workerWait = await step(respond, input, worker)
+  assert.equal(JSON.parse(workerWait.arguments).cell_id, "1")
+  const repeated = await step(respond, toolOutput(workerWait, running("1")), worker)
+  assert.equal(JSON.parse(repeated.arguments).cell_id, "1")
+  t.mock.timers.tick(31 * 60_000)
+  assert.equal(server.signal.aborted, false)
+  const desktopWait = await step(respond, toolOutput(call, running("2")))
+  assert.deepEqual(JSON.parse(desktopWait.arguments), { cell_id: "2" })
+  const poll = await step(respond, toolOutput(desktopWait, envelope({ session_id: 22, output: "part 1" })))
+  assert.match(poll.input, /tools\.write_stdin\(\{"session_id":22,"chars":""/)
+  const message = await step(respond, toolOutput(poll, envelope({ exit_code: 1, output: "part 2" })))
+  assert.equal(message.content[0].text, "worker finished")
+  const result = await answer
+  assert.equal(result.success, false)
+  assert.deepEqual(JSON.parse(result.contentItems[0].text), { exit_code: 1, output: "part 1part 2" })
+  t.mock.timers.tick(30 * 60_000)
+  assert.equal(server.signal.aborted, true)
+})
+
+test("a late worker yield after Desktop delivered the steered result is still waited locally", { timeout: 5000 }, async t => {
+  const { context, server, respond, call, worker, answer, finish } = await delegated(t, { autoFinish: false })
+  const rpc = server.request
+  let steered
+  server.request = async (method, params) => {
+    if (method !== "turn/steer") return rpc(method, params)
+    steered = params.input
+    return { turnId: params.expectedTurnId }
+  }
+  context.turn.items.push(user("只核对结果"))
+  const foreground = step(respond, toolOutput(call, envelope({ exit_code: 0, output: "ok" })))
+  assert.equal((await answer).success, true)
+  assert.deepEqual(steered, user("只核对结果").content)
+
+  // The tool already answered, but the worker's own exec is still yielding.
+  const exec = { ...call, call_id: "worker-call", input: "text(await tools.desktop_exec_command({cmd:'pwd'}))" }
+  const wait = await step(respond, toolOutput(exec, running("9")), worker)
+  assert.equal(JSON.parse(wait.arguments).cell_id, "9")
+  const input = toolOutput(wait, envelope({ success: true }))
+  assert.equal(await respond({ ...request, tools, input }, worker), undefined)
+  finish()
+  assert.equal((await foreground).content[0].text, "worker finished")
+})
+
+test("an early worker completion cannot settle a delegated tool or strand the next foreground response", { timeout: 5000 }, async t => {
+  const { server, respond, call, finish, answer } = await delegated(t)
+  finish()
+  const wait = await step(respond, toolOutput(call, running("2")))
+  const message = await step(respond, toolOutput(wait, envelope({ exit_code: 0, output: "done" })))
+  assert.match(message.content[0].text, /工具返回前已结束/)
+  assert.equal(await answer, null)
+  assert.equal(server.signal.aborted, true)
+})
+
+test("stopping the original turn during approval releases the pending task", async t => {
+  t.mock.timers.enable({ apis: ["setTimeout"] })
+  const { context, server, answer } = await delegated(t)
+  context.turn.completedAt = 123
+  t.mock.timers.tick(5000)
+  assert.equal(await answer, null)
+  assert.equal(server.signal.aborted, true)
+})
+
+test("command polls keep their process ID, stop on rejection, and accept only an explicit final status", () => {
+  const start = () => desktopCall({ tool: "desktop_exec_command", arguments: { cmd: "pwd", max_output_tokens: 800 } })
+  const deliver = (call, data) => desktopResult(call, toolOutput(call, envelope(data)))
+  const first = deliver(start(), { session_id: 10, output: "first\n" })
+  assert.match(first.input, /"max_output_tokens":800/)
+  const wait = desktopResult(first, toolOutput(first, running("17")))
+  assert.equal(JSON.parse(wait.arguments).cell_id, "17")
+  assert.throws(() => deliver(wait, { session_id: 11, output: "" }), /进程标识/)
+  assert.throws(() => desktopResult(wait, toolOutput(wait, "Script failed: rejected by user")), /未获批准/)
+  const poll = deliver(wait, { session_id: 10, output: "middle\n" })
+  const last = deliver(poll, { exit_code: 0, output: '{"session_id":15}' })
+  assert.equal(last.success, true)
+  assert.equal(JSON.parse(last.contentItems[0].text).output, 'first\nmiddle\n{"session_id":15}')
+  assert.equal(deliver(start(), { exit_code: 7, output: "" }).success, false)
+  assert.throws(() => deliver(start(), { output: "missing" }), /状态不完整/)
+  assert.throws(() => deliver(start(), { session_id: 7, exit_code: 0, output: "" }), /状态不完整/)
+  assert.throws(() => desktopResult(first, toolOutput(first, '{"exit_code":0,')), /状态不完整/)
+})
+
+test("interactive and long-lived processes expose an unfinished state and remain pollable", () => {
+  for (const tty of [true, false]) {
+    let call = desktopCall({ tool: "desktop_exec_command", arguments: { cmd: "pwd", tty } })
+    const pending = envelope({ session_id: 44, output: "" })
+    for (let n = 0; n < (tty ? 1 : 11); n++) call = desktopResult(call, toolOutput(call, pending))
+    assert.equal(call.success, false)
+    assert.match(call.contentItems[0].text, /尚未完成/)
+  }
+  const stdin = desktopCall({ tool: "desktop_write_stdin", arguments: { session_id: 44, chars: "" } })
+  const result = desktopResult(stdin, toolOutput(stdin, envelope({ exit_code: 0, output: "ok" })))
+  assert.equal(result.success, true)
 })

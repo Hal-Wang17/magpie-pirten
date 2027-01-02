@@ -3,6 +3,7 @@ import { mkdtemp, mkdir, readdir, readFile, rm, writeFile } from "node:fs/promis
 import { join } from "node:path"
 import test from "node:test"
 import { handleHook } from "../plugins/pirten-handoff/desktop.mjs"
+import { desktopRelay } from "../plugins/pirten-handoff/relay.mjs"
 import { requirementIds } from "../plugins/pirten-handoff/report-quality.mjs"
 import { hash, prepareWorker, readReport, relayFile, stateFile } from "../plugins/pirten-handoff/handoff-state.mjs"
 import { completedMarker, handoffMessage, isDesktopMessage, transferMarker } from "../plugins/pirten-handoff/messages.mjs"
@@ -595,4 +596,70 @@ test("桌面钩子 Gemini 在 799999 不交接，达到 800000 输入时交接",
   assert.equal(await hook("Stop", options), undefined)
   await generate("b", 800000, options)
   assert.equal((await hook("Stop", options)).decision, "block")
+})
+
+test("自动继续关闭时网关只暂停到达阈值的本轮，本地答复不计入请求次数", async t => {
+  const { generate, hook, store, state, saveOptions } = await fixture(t, { auto_continue: false })
+  const respond = desktopRelay(() => false, { directory: store, create: () => assert.fail() })
+  const model = "pirten/gpt-6.3-astra"
+  const meta = { model, thread_id: "fixture-thread", session_id: "fixture-thread", turn_id: "fixture-turn", request_kind: "turn" }
+  const data = { model, stream: true, input: [] }
+  assert.equal(await respond(data, meta), undefined)
+  await generate("threshold", 200000)
+  // A tool callback may race the next gateway request.
+  const response = await respond(data, meta)
+  const events = (await response.text()).split("\n").filter(line => line.startsWith("data: "))
+  const { id, output } = JSON.parse(events.at(-1).slice(6)).response
+  assert.match(output.at(-1).content[0].text, /已暂停/)
+  assert.equal((await hook("PostToolUse")).continue, false)
+  await generate(id, 0)
+  assert.equal((await state()).count, 1)
+  await saveOptions({ auto_continue: true })
+  assert.match(await (await respond(data, meta)).text(), /已暂停/)
+  assert.equal(await respond(data, { ...meta, turn_id: "next" }), undefined)
+  assert.equal(await respond(data, { ...meta, thread_id: "other", session_id: "other" }), undefined)
+  await generate("next", 200000, { turn_id: "next" })
+  assert.equal((await state()).count, 2)
+  assert.match((await hook("Stop", { turn_id: "next" })).reason, /准备交接/)
+})
+
+test("旧版独立聊天的原会话仅在新一轮首次成功生成时恢复计数", async t => {
+  const { cwd, store, generate, state, hook } = await fixture(t, { auto_continue: false, single_chat: false })
+  await generate("old", 200000, { request_id: "request" })
+  await hook("Stop")
+  const file = stateFile(store, hash("fixture-thread"), cwd)
+  const old = { ...await state(), count: 113, calls: 113, assistantTurns: 113, transferred: true }
+  delete old.failed
+  delete old.inputFamily
+  await writeFile(file, JSON.stringify(old))
+  await generate("late", 100)
+  await generate("failed", 100, { turn_id: "new", request_id: "retry", status: "failed" })
+  await generate("old", 100, { turn_id: "new", request_id: "request" })
+  assert.deepEqual(await state(), old)
+  await generate("first", 100, { turn_id: "new" })
+  const first = await state()
+  assert.equal(first.count, 114)
+  assert.equal(first.transferred, undefined)
+  assert.equal(first.notified, undefined)
+  assert.equal(first.workTurn, hash("new"))
+  assert.equal(first.reached, true)
+  assert.deepEqual(first.recent[0], old.recent[0])
+  assert.equal((await hook("Stop", { turn_id: "new" })).continue, false)
+  await generate("second", 200, { turn_id: "second" })
+  assert.equal((await state()).count, 115)
+  assert.equal((await state()).calls, 115)
+})
+
+test("临时任务、原聊天续接收据和已校验交接均不能被旧版迁移重新打开", async t => {
+  const { cwd, store, generate, state, receipt } = await fixture(t)
+  await generate("old", 500)
+  const file = stateFile(store, hash("fixture-thread"), cwd)
+  const old = { ...await state(), transferred: true, notified: true }
+  for (const extra of [{ worker: true }, { singleChat: true }, { digest: "verified" }, {}]) {
+    const original = { ...old, ...extra }
+    if (!Object.keys(extra).length) await writeFile(receipt, "{}")
+    await writeFile(file, JSON.stringify(original))
+    await generate("next", 700, { turn_id: "later" })
+    assert.deepEqual(await state(), original)
+  }
 })
