@@ -52,10 +52,42 @@ export function qualityTier(summary) {
   if (typeof tier === "string" && Object.hasOwn(tierLabels, tier)) return tier
 }
 
-// Also runs inside the Chrome reader. Only the hourly figures cross the
-// page boundary, never trend series or totals for the whole site.
-export function tierMetrics(model) {
+// This function is also serialized into Chrome. Keep its helpers local and
+// pass only per-tier figures and the last hour of three-minute samples.
+export function tierMetrics(model, updatedAt) {
   if (model?.service || !model?.tiers) return
+  const isRatio = n => Number.isFinite(n) && n >= 0 && n <= 1
+  const isCount = n => Number.isSafeInteger(n) && n >= 0
+  const stepMs = 3 * 60_000
+  const slots = 20
+  // Pirten timestamps a bucket at its start and publishes completed buckets.
+  const end = typeof updatedAt === "string" ? Math.floor(Date.parse(updatedAt) / stepMs) : NaN
+
+  function trendPoints(series) {
+    if (!Array.isArray(series)) return
+    const points = new Map()
+    let newest = -Infinity
+    for (const point of series) {
+      if (typeof point?.at !== "string") continue
+      const slot = Date.parse(point.at) / stepMs
+      if (!Number.isInteger(slot)) continue
+      if (Number.isFinite(end) && (slot < end - slots || slot >= end)) continue
+      const samples = isCount(point.samples) ? point.samples : null
+      const value = samples > 0 && isRatio(point.value) ? point.value : null
+      if (value !== null || !points.has(slot)) points.set(slot, { samples, value })
+      newest = Math.max(newest, slot)
+    }
+    if (!points.size) return
+    // Keep gaps in place. The second pass in the plugin receives the same
+    // time grid from Chrome, without the original response's updated_at.
+    const first = (Number.isFinite(end) ? end : newest + 1) - slots
+    return Array.from({ length: slots }, (_, i) => {
+      const slot = first + i
+      const point = points.get(slot)
+      return { at: new Date(slot * stepMs).toISOString(), samples: point?.samples ?? null, value: point?.value ?? null }
+    })
+  }
+
   const result = {}
   for (const name of ["S", "A", "B", "C", "new"]) {
     const source = model.tiers[name]
@@ -63,15 +95,17 @@ export function tierMetrics(model) {
     const metrics = {}
     for (const field of ["degraded_1h", "normal_1h"]) {
       const ratio = source[field]
-      if (Number.isFinite(ratio) && ratio >= 0 && ratio <= 1) metrics[field] = ratio
+      if (isRatio(ratio)) metrics[field] = ratio
     }
-    if (Number.isSafeInteger(source.samples) && source.samples >= 0) metrics.samples = source.samples
+    if (isCount(source.samples)) metrics.samples = source.samples
+    const trend = trendPoints(source.trend)
+    if (trend) metrics.trend = trend
     if (Object.keys(metrics).length) result[name] = metrics
   }
   if (Object.keys(result).length) return result
 }
 
-export function publicModels(items) {
+export function publicModels(items, updatedAt) {
   if (!Array.isArray(items)) return []
   const models = new Map()
   for (const item of items) {
@@ -82,7 +116,7 @@ export function publicModels(items) {
     for (const field of ["ttft_ms", "speed"]) {
       if (Number.isFinite(item[field]) && item[field] >= 0) model[field] = item[field]
     }
-    const tiers = tierMetrics(item)
+    const tiers = tierMetrics(item, updatedAt)
     if (tiers) model.tiers = tiers
     models.set(id, model)
   }

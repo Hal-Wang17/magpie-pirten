@@ -207,6 +207,7 @@ test("只显示官网确认的档位，忽略预览和未知字段，暂停续�
 
 test("独立密钥共享公开模型缓存，按各自用量返回的档位展示数据", async () => {
   const id = "gpt-6.3-astra"
+  const at = "2026-12-01T00:57:00Z"
   let current = "A"
   let reads = 0
   const web = webAccount({ fetchImpl: async url => {
@@ -214,20 +215,42 @@ test("独立密钥共享公开模型缓存，按各自用量返回的档位展�
       return Response.json({ usage: { quality_tier: { tier: current }, today: { requests: 1 } } })
     }
     reads++
-    return Response.json({ models: [{ name: id, tiers: {
-      A: { degraded_1h: 0.05, normal_1h: 0.95, samples: 20 },
-      B: { degraded_1h: 0.2, normal_1h: 0.8, samples: 5 },
+    return Response.json({ updated_at: "2026-12-01T01:00:45Z", models: [{ name: id, tiers: {
+      A: { degraded_1h: 0.05, normal_1h: 0.95, samples: 20, trend: [{ at, value: 0.1, samples: 10 }] },
+      B: { degraded_1h: 0.2, normal_1h: 0.8, samples: 5, trend: [{ at, value: 0, samples: 0 }] },
     } }] })
   } })
   const read = () => web.usage(() => ({ key: randomUUID(), pirten: { models: [{ id }] } }))
   const one = await read()
   assert.equal(fields(one).账号档位, "A 档")
+  assert.equal(fields(one)["最新 3 分钟"], "A 档 · 10.0%")
   assert.match(modelLines(one)[0], / · 近 1h 降智率 5\.0% .*样本 20$/)
   current = "B"
   const two = await read()
   assert.equal(fields(two).账号档位, "B 档")
+  assert.equal(fields(two)["近 1h 降智率趋势"], "暂无样本")
+  assert.equal(fields(two)["最新 3 分钟"], "B 档 · 暂无样本")
   assert.match(modelLines(two)[0], / · 近 1h 降智率 20\.0% .*样本 5$/)
   assert.equal(reads, 1)
+})
+
+test("多个模型分开绘制趋势，缺测处留空，最新一格既不补零也不沿用上一个点", () => {
+  const ids = ["gpt-6.3-astra", "gpt-6.2-sol"]
+  const routes = [{ id: "single", models: ids.map(id => ({ id })) }]
+  const at = minute => new Date(Date.UTC(2026, 11, 1, 0, minute)).toISOString()
+  const trend = [{ at: at(54), value: 1, samples: 6 }, { at: at(0), value: 0, samples: 2 }]
+  const metrics = publicModels([
+    { name: ids[0], tiers: { A: { trend } } },
+    { name: ids[1], tiers: { A: { trend: [{ at: at(57), value: 0.0002, samples: 5000 }] } } },
+  ], at(62))
+  const rows = modelRows(routes, metrics, "A").filter(w => w.name !== "可用模型")
+  assert.deepEqual(rows.map(w => w.name), [
+    "近 1h 降智率趋势 · gpt-6.3-astra", "最新 3 分钟", "近 1h 降智率趋势 · gpt-6.2-sol", "最新 3 分钟",
+  ])
+  assert.equal(rows[0].display, "⡀" + "\u2800".repeat(8) + "⡇")
+  assert.equal(rows[1].display, "A 档 · —")
+  assert.equal(rows[3].display, "A 档 · 0.020%")
+  assert.ok(modelRows(routes, metrics, "S").every(w => w.name === "可用模型"))
 })
 
 test("公开统计缺少一个模型时后续模型仍对齐，极小非零比率和零值可区分", () => {

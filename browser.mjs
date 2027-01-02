@@ -432,7 +432,7 @@ export function bundleExpression(origin, { keys = true, refresh = true } = {}) {
         if (!Array.isArray(body?.models)) return;
         return body.models.filter(Boolean).map(model => {
           const { name, status, ttft_ms, speed } = model;
-          return { name, status, ttft_ms, speed, tiers: hourlyMetrics(model) };
+          return { name, status, ttft_ms, speed, tiers: hourlyMetrics(model, body.updated_at) };
         });
       } catch {}
     }

@@ -56,11 +56,43 @@ function usageRows(stats) {
 const states = { healthy: "正常", unstable: "波动", degraded: "降级", unhealthy: "异常", offline: "离线", down: "离线" }
 const protocols = { openai: "Responses", gemini: "Gemini", anthropic: "Messages" }
 
-function hourRate(value, samples) {
+function qualityRate(value, samples) {
   if (!validCount(samples) || samples === 0 || !nonnegative(value) || value > 1) return "—"
   if (value > 0 && value < 0.00001) return "<0.001%"
   const precision = value > 0 && value < 0.001 ? 3 : 1
   return (value * 100).toFixed(precision) + "%"
+}
+
+// Magpie renders a text value in half a card. Each Braille cell fits two
+// four-dot columns, so all 20 readings stay on one line even at 260px.
+const leftDots = [0x40, 0x44, 0x46, 0x47]
+const rightDots = [0x80, 0xa0, 0xb0, 0xb8]
+
+function trendChart(points) {
+  const rates = points.map(point => point.value).filter(Number.isFinite)
+  if (!rates.length) return points.some(point => point.samples === 0) ? "暂无样本" : "暂无趋势数据"
+  const low = Math.min(...rates)
+  const high = Math.max(...rates)
+  function column(value, dots) {
+    if (value === null) return 0
+    const height = high === low ? value : (value - low) / (high - low)
+    return dots[Math.round(height * 3)]
+  }
+  let chart = ""
+  for (let i = 0; i < points.length; i += 2) {
+    const left = column(points[i].value, leftDots)
+    const right = column(points[i + 1].value, rightDots)
+    chart += String.fromCharCode(0x2800 | left | right)
+  }
+  return chart
+}
+
+// Older Chrome accounts and standalone keys store a single model catalog.
+function usageRoutes(auth) {
+  const routes = savedRoutes(auth)
+  if (routes.length || !auth.pirten?.models) return routes
+  const { models, modelSource } = auth.pirten
+  return [{ id: "single", key: auth.key || auth.access, models, modelSource }]
 }
 
 export function modelRows(routes, metrics = [], tier) {
@@ -71,6 +103,7 @@ export function modelRows(routes, metrics = [], tier) {
     models.set(id, entry)
   }
   const rows = []
+  const trends = []
   for (const [id, entry] of models) {
     const data = metrics.find(item => item.id === id)
     const status = states[data?.status] ?? (data ? "暂无状态" : protocols[entry.protocol])
@@ -78,15 +111,23 @@ export function modelRows(routes, metrics = [], tier) {
     const details = [id, status, "首字 " + duration(data?.ttft_ms), "速度 " + speed]
     const hourly = tier && data?.tiers?.[tier]
     if (hourly) {
-      const degraded = hourly.samples === 0 ? "暂无样本" : hourRate(hourly.degraded_1h, hourly.samples)
+      const degraded = hourly.samples === 0 ? "暂无样本" : qualityRate(hourly.degraded_1h, hourly.samples)
       details.push(
         "近 1h 降智率 " + degraded,
-        "正常率 " + hourRate(hourly.normal_1h, hourly.samples), "样本 " + count(hourly.samples),
+        "正常率 " + qualityRate(hourly.normal_1h, hourly.samples), "样本 " + count(hourly.samples),
       )
+      if (hourly.trend) trends.push({ id, points: hourly.trend })
     } else {
       details.push("近 1h 降智率 —（" + (tier ? "暂无分档数据" : "档位未知") + "）")
     }
     rows.push(row(MODEL_ROW, details.join(" · ")))
+  }
+  // These rows are visible on the overview, where Magpie hides MODEL_ROW.
+  for (const { id, points } of trends) {
+    const label = trends.length > 1 ? "近 1h 降智率趋势 · " + id : "近 1h 降智率趋势"
+    const latest = points.at(-1)
+    const rate = latest.samples === 0 ? "暂无样本" : qualityRate(latest.value, latest.samples)
+    rows.push(row(label, trendChart(points)), row("最新 3 分钟", tierLabels[tier] + " · " + rate))
   }
   return rows
 }
@@ -214,7 +255,8 @@ export function webAccount({
         await response.body?.cancel()
         return []
       }
-      const metrics = publicModels((await response.json())?.models)
+      const body = await response.json()
+      const metrics = publicModels(body?.models, body?.updated_at)
       publicReading = { metrics, time: Date.now() }
       return metrics
     } catch {
@@ -375,11 +417,7 @@ export function webAccount({
       const result = metadata.pirtenLogin === "chrome-temporary" ? snapshotCard(card, metadata) : card
       if (tier && showAccountRow(TIER_ROW, result.windows)) result.windows.unshift(row(TIER_ROW, tierLabels[tier]))
       if (apiOrigin !== site || needsChrome || !auth.pirten || !showAccountRow(MODEL_ROW, result.windows)) return result
-      const routes = savedRoutes(auth)
-      if (!routes.length) {
-        const { models, modelSource } = auth.pirten
-        routes.push({ id: "single", key: auth.key || auth.access, models, modelSource })
-      }
+      const routes = usageRoutes(auth)
       const metrics = routes.some(route => listedModels(route).length) ? await keyMetrics(signal, asked) : []
       return { ...result, windows: [...result.windows, ...modelRows(routes, metrics, tier)] }
     }
@@ -395,7 +433,7 @@ export function webAccount({
     }
     if (!showAccountRow(TIER_ROW, windows)) windows = windows.filter(w => w.name !== TIER_ROW)
     if (!showAccountRow(IN_PROGRESS_ROW, windows)) windows = windows.filter(w => w.name !== IN_PROGRESS_ROW)
-    const models = showAccountRow(MODEL_ROW, windows) ? modelRows(savedRoutes(auth), metrics, tier) : []
+    const models = showAccountRow(MODEL_ROW, windows) ? modelRows(usageRoutes(auth), metrics, tier) : []
     return { ...card, plan: "Pirten · 账号统计", windows: [...windows, ...models] }
   }
 

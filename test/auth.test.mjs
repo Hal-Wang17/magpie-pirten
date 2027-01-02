@@ -97,7 +97,7 @@ test("优先复用会话质量里的档位，缺少档位时再读官网精简�
   assert.equal(rejected.requests.some(r => r.path === "/api/v1/auth/refresh"), false)
 })
 
-test("官网模型状态通过独立公开请求读取，过滤全站数据和趋势，接口失效时仍显示账号统计", async () => {
+test("官网模型状态通过独立公开请求读取，过滤全站数据和无效趋势，接口失效时仍显示账号统计", async () => {
   let settings
   const { value } = await authenticate({ modelStatus(options) {
     settings = options
@@ -116,6 +116,35 @@ test("官网模型状态通过独立公开请求读取，过滤全站数据和�
     assert.equal(failed.value.stats.data.total_requests, 5)
     assert.equal(failed.value.quality.summary.passed, 1)
   }
+})
+
+test("Chrome 只传递各档最近一小时的三分钟数据，缺测和零样本保留时间位置", async () => {
+  const at = minute => new Date(Date.UTC(2026, 11, 1, 0, minute)).toISOString()
+  const point = (minute, value, samples = 10) => ({ at: at(minute), value, samples, extra: "discard" })
+  const trend = [
+    point(54, 0.4), point(3, 0), point(0, 0.3), point(-3, 1), point(60, 1),
+    point(6, 0.99, 0), point(9, 1.2), point(12, -1), point(15, "0.9"), point(18, 0.5, -1),
+    point(54, null), null, { at: "bad", value: 1, samples: 8 },
+  ]
+  const { value } = await authenticate({ modelStatus: () => Response.json({
+    updated_at: at(61), models: [
+      { name: "gpt-6.3-astra", trend: [point(57, 1)], tiers: { new: { trend }, other: { trend } } },
+      { name: "gemini-4-neon-high", service: { trend }, tiers: { new: { trend } } },
+    ],
+  }) })
+  const [gpt, service] = value.modelMetrics
+  assert.equal(gpt.trend, undefined)
+  assert.deepEqual(Object.keys(gpt.tiers), ["new"])
+  assert.equal(service.tiers, undefined)
+  const points = gpt.tiers.new.trend
+  assert.deepEqual(points.map(p => p.at), Array.from({ length: 20 }, (_, i) => at(i * 3)))
+  assert.deepEqual(points[0], { at: at(0), value: 0.3, samples: 10 })
+  assert.equal(points[1].value, 0)
+  assert.equal(points[2].samples, 0)
+  assert.ok(points.slice(2, 18).every(p => p.value === null))
+  assert.equal(points[18].value, 0.4)
+  assert.deepEqual(points[19], { at: at(57), value: null, samples: null })
+  assert.ok(!JSON.stringify(value.modelMetrics).includes("discard"))
 })
 
 test("两种令牌都缺失时保留未登录分类且不发出请求", async () => {

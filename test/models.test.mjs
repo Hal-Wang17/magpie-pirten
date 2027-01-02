@@ -7,7 +7,7 @@ import test from "node:test"
 import plugin from "../index.mjs"
 import { readLimitCache } from "../plugins/pirten-handoff/limits-sync.mjs"
 import { CONFIDENTIALITY_PROMPT } from "../prompts.mjs"
-import { checkClient, discoverModels, modelRoutes, nativeCatalog, protocolOf } from "../models.mjs"
+import { checkClient, discoverModels, modelRoutes, nativeCatalog, protocolOf, publicModels } from "../models.mjs"
 
 // Keep offline window assertions independent of the local Pirten rules cache.
 const offlineApi = "https://example.org/v1"
@@ -338,6 +338,55 @@ test("升级时只补一次隐藏项，供应商显示账号档位与进行中�
   }
   await plugin(host)
   assert.equal(await readFile(file, "utf8"), settings)
+})
+
+test("用量概览按账号显示 20 个三分钟点，切档、重读和旧版单线路各用自己的档位", async t => {
+  const host = await magpieHost(t)
+  const id = "gpt-6.3-astra"
+  const series = values => Array.from({ length: 20 }, (_, i) => ({
+    at: new Date(Date.UTC(2026, 11, 1, 0, i * 3)).toISOString(), value: values[i % values.length], samples: 20,
+  }))
+  const metrics = publicModels([
+    { name: id, trend: series([1]), tiers: {
+      S: { trend: series([0]) }, B: { trend: series([0, 0.25]) }, new: { trend: series([1]) },
+    } },
+    { name: "gemini-4-neon", service: { trend: series([1]) } },
+    { name: "gpt-other", tiers: { S: { trend: series([1]) } } },
+  ])
+  const first = { access: randomUUID(), metadata: { pirtenOwner: randomUUID(), pirtenProfile: randomUUID() },
+    pirten: { routes: [...routes(), { ...routes()[0], id: "second-path" }] } }
+  const second = { access: randomUUID(), metadata: { pirtenOwner: randomUUID(), pirtenProfile: randomUUID() },
+    pirten: { models: [{ id }] } }
+  let firstTier = "S"
+  let reads = 0
+  const hooks = await plugin(host, { dashboard: async ({ owner }) => {
+    reads++
+    const tier = owner === first.metadata.pirtenOwner ? firstTier : "B"
+    return { owner, quality: { tier, passed: 1, judged: 2, pass_rate_pct: 50, concurrency: 1, concurrency_max: 2 },
+      stats: { today_requests: 1, total_requests: 1, today_actual_cost: 0, total_actual_cost: 0,
+        today_tokens: 1, total_tokens: 1, average_duration_ms: 5 }, modelMetrics: metrics }
+  } })
+  const { usageWindowsHidden } = JSON.parse(await readFile(join(host.directory, "settings.json"), "utf8"))
+  async function overview(auth, asked = false) {
+    const card = await hooks.auth.usage(() => auth, null, { asked })
+    return card.windows.filter(w => !usageWindowsHidden.includes("pirten|" + w.name))
+  }
+  const [s, b] = await Promise.all([overview(first), overview(second)])
+  assert.equal(s.length, 12)
+  assert.deepEqual(s.slice(-2), [
+    { name: "近 1h 降智率趋势", display: "⣀".repeat(10), aside: true },
+    { name: "最新 3 分钟", display: "S 档 · 0.0%", aside: true },
+  ])
+  assert.equal(b.at(-2).display, "⣸".repeat(10))
+  assert.equal(b.at(-1).display, "B 档 · 25.0%")
+  firstTier = "new"
+  const changed = await overview(first, true)
+  assert.equal(changed.at(-2).display, "⣿".repeat(10))
+  assert.equal(changed.at(-1).display, "待定档 · 100.0%")
+  assert.deepEqual(await overview(second), b)
+  assert.equal(reads, 3)
+  firstTier = undefined
+  assert.deepEqual(await overview(first, true), s.slice(0, 10))
 })
 
 test("隐藏设置无法安全应用或会导致整张卡为空时，只返回统计，保留原文件", async t => {
