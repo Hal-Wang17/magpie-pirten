@@ -6,7 +6,8 @@ import { saveConfig } from "./config-file.mjs"
 
 export const MODEL_ROW = "可用模型"
 export const IN_PROGRESS_ROW = "进行中会话"
-const hiddenKeys = [MODEL_ROW, IN_PROGRESS_ROW].map(name => "pirten|" + name)
+export const TIER_ROW = "账号档位"
+const hiddenKeys = [MODEL_ROW, IN_PROGRESS_ROW, TIER_ROW].map(name => "pirten|" + name)
 
 // Account rows and Overview share a quota. Only Overview applies Magpie's
 // provider|window visibility list, which its settings CLI cannot set.

@@ -4,7 +4,7 @@ import { StringDecoder } from "node:string_decoder"
 import { setTimeout as delay } from "node:timers/promises"
 import { executable, existingIdentity, profileArgs, withIdentityRead } from "./chrome-identity.mjs"
 import { openChromeSession } from "./chrome-session.mjs"
-import { publicModels } from "./models.mjs"
+import { publicModels, qualityTier, tierMetrics } from "./models.mjs"
 import { WebError } from "./routes.mjs"
 
 const site = "https://free.pirten.com"
@@ -72,6 +72,10 @@ function authFailure(auth) {
   return "HTTP 401，账号核验未通过。" + detail + "。访问令牌" + access + "，刷新令牌" + refresh + "。"
 }
 
+function qualitySummary(body) {
+  return body?.summary ?? body?.data?.summary ?? body?.data
+}
+
 function selectedData(name, body) {
   if (name === "owner") {
     const source = body?.data?.user ?? body?.data ?? body?.user ?? body
@@ -86,8 +90,12 @@ function selectedData(name, body) {
       ({ id, name, status, rate_multiplier, ...(platform ? { platform } : {}), ...(Array.isArray(supported_clients) ? { supported_clients } : {}) }))
   }
   const fields = name === "quality" ? qualityFields : statsFields
-  const source = name === "quality" ? (body?.summary ?? body?.data?.summary ?? body?.data) : (body?.data?.stats ?? body?.data ?? body?.stats)
+  const source = name === "quality" ? qualitySummary(body) : (body?.data?.stats ?? body?.data ?? body?.stats)
   const result = {}
+  if (name === "quality") {
+    const tier = qualityTier(source)
+    if (tier) result.tier = tier
+  }
   for (const field of fields) {
     const value = source?.[field]
     if (Number.isFinite(value) && value >= 0) result[field] = value
@@ -350,15 +358,20 @@ export function bundleExpression(origin, { keys = true, refresh = true } = {}) {
       return refreshPromise;
     }
     let retryAfterMs = 0;
-    async function request(path, params) {
+    async function request(path, params, optional = false) {
       const url = new URL(path, config.origin);
       if (params) for (const [name, value] of Object.entries(params)) url.searchParams.set(name, String(value));
       let bearer = currentToken();
       const send = () => fetch(url.href, {
         credentials: "same-origin", redirect: "error",
+        signal: optional ? AbortSignal.timeout(3000) : undefined,
         headers: Object.assign({ accept: "application/json" }, bearer ? { authorization: "Bearer " + bearer } : {}),
       });
       let response = await send();
+      if (optional && !response.ok) {
+        await response.body?.cancel();
+        return { status: response.status };
+      }
       if (response.status === 401) {
         const failedToken = bearer;
         // Another website tab may be rotating the one-time refresh token.
@@ -393,8 +406,22 @@ export function bundleExpression(origin, { keys = true, refresh = true } = {}) {
     }
     const me = await request(config.paths.owner);
     if (me.status !== 200) return { ownerStatus: me.status, auth, retryAfterMs };
-    // This feed is site-wide. Keep account authorization out of the request
-    // and let the dashboard finish even if the optional metrics are offline.
+    const summaryOf = ${qualitySummary};
+    const hourlyMetrics = ${tierMetrics};
+    async function accountQuality() {
+      const result = await request(config.paths.quality);
+      const summary = summaryOf(result.body);
+      if (result.status !== 200 || !summary || summary.tier != null) return result;
+      const info = summary.quality_tier;
+      if (typeof info === "string" || info?.tier != null || info?.active === false) return result;
+      // Fall back to the compact view used by the website's model status page.
+      try {
+        const view = await request(config.paths.quality, { view: "tier" }, true);
+        if (view.status === 200) summary.tier = view.body?.tier;
+      } catch {}
+      return result;
+    }
+    // Public feed: keep account authorization out of this request.
     async function modelStatus() {
       try {
         const response = await fetch(new URL("/contribute/model-status", config.origin), {
@@ -403,12 +430,14 @@ export function bundleExpression(origin, { keys = true, refresh = true } = {}) {
         if (!response.ok) return;
         const body = await response.json();
         if (!Array.isArray(body?.models)) return;
-        return body.models.map(({ name, status, ttft_ms, speed, degraded_1h, normal_1h, samples }) =>
-          ({ name, status, ttft_ms, speed, degraded_1h, normal_1h, samples }));
+        return body.models.filter(Boolean).map(model => {
+          const { name, status, ttft_ms, speed } = model;
+          return { name, status, ttft_ms, speed, tiers: hourlyMetrics(model) };
+        });
       } catch {}
     }
     const [quality, stats, groups, modelMetrics] = await Promise.all([
-      request(config.paths.quality),
+      accountQuality(),
       request(config.paths.stats, { tz: -new Date().getTimezoneOffset() / 60 }),
       request(config.paths.groups),
       modelStatus(),

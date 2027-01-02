@@ -41,6 +41,36 @@ export function protocolOf(model, route = {}) {
   return modelProtocol(id) ?? groupProtocol(route) ?? "openai"
 }
 
+export const tierLabels = Object.freeze({
+  S: "S 档", A: "A 档", B: "B 档", C: "C 档", new: "待定档", paused: "暂停续额",
+})
+
+export function qualityTier(summary) {
+  const info = summary?.quality_tier
+  if (info?.active === false) return
+  const tier = typeof info === "string" ? info : info?.tier ?? summary?.tier
+  if (typeof tier === "string" && Object.hasOwn(tierLabels, tier)) return tier
+}
+
+// Also runs inside the Chrome reader. Only the hourly figures cross the
+// page boundary, never trend series or totals for the whole site.
+export function tierMetrics(model) {
+  if (model?.service || !model?.tiers) return
+  const result = {}
+  for (const name of ["S", "A", "B", "C", "new"]) {
+    const source = model.tiers[name]
+    if (!source || typeof source !== "object") continue
+    const metrics = {}
+    for (const field of ["degraded_1h", "normal_1h"]) {
+      const ratio = source[field]
+      if (Number.isFinite(ratio) && ratio >= 0 && ratio <= 1) metrics[field] = ratio
+    }
+    if (Number.isSafeInteger(source.samples) && source.samples >= 0) metrics.samples = source.samples
+    if (Object.keys(metrics).length) result[name] = metrics
+  }
+  if (Object.keys(result).length) return result
+}
+
 export function publicModels(items) {
   if (!Array.isArray(items)) return []
   const models = new Map()
@@ -52,11 +82,8 @@ export function publicModels(items) {
     for (const field of ["ttft_ms", "speed"]) {
       if (Number.isFinite(item[field]) && item[field] >= 0) model[field] = item[field]
     }
-    for (const field of ["degraded_1h", "normal_1h"]) {
-      const ratio = item[field]
-      if (Number.isFinite(ratio) && ratio >= 0 && ratio <= 1) model[field] = ratio
-    }
-    if (Number.isSafeInteger(item.samples) && item.samples >= 0) model.samples = item.samples
+    const tiers = tierMetrics(item)
+    if (tiers) model.tiers = tiers
     models.set(id, model)
   }
   return [...models.values()]

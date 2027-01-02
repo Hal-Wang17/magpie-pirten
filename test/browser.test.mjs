@@ -90,7 +90,7 @@ function reader(pages) {
 
 const dashboard = [
   [me, { data: { id: 8, other: 17 } }],
-  [quality, { summary: { passed: 1, judged: 4, in_progress: 3, pass_rate_pct: 25, concurrency: 2, concurrency_max: 32, extra: 99 } }],
+  [quality, { summary: { quality_tier: { tier: "B", active: true }, passed: 1, judged: 4, in_progress: 3, pass_rate_pct: 25, concurrency: 2, concurrency_max: 32, extra: 99 } }],
   [stats + "?tz=8", { data: { today_requests: 8, total_tokens: 0, average_duration_ms: 256, extra: 5 } }],
 ]
 
@@ -102,7 +102,7 @@ test("官网自行刷新后返回统计，只读取允许的 GET 响应并丢弃
   ] })
   const result = await fixture.run({ owner: ownerHash(8) })
   assert.deepEqual(result, {
-    owner: ownerHash(8), quality: { passed: 1, judged: 4, in_progress: 3, pass_rate_pct: 25, concurrency: 2, concurrency_max: 32 },
+    owner: ownerHash(8), quality: { tier: "B", passed: 1, judged: 4, in_progress: 3, pass_rate_pct: 25, concurrency: 2, concurrency_max: 32 },
     stats: { today_requests: 8, total_tokens: 0, average_duration_ms: 256 },
   })
   assert.equal(fixture.continued.length, 11)
@@ -202,7 +202,8 @@ test("后台统计只复用无界面进程的空白页，核实来源后沿用�
         }
         return { result: { value: {
           owner: { data: { id: 17 } },
-          quality: { summary: { passed: 1, judged: 2, in_progress: 0, pass_rate_pct: 50, concurrency: 2, concurrency_max: 32 } },
+          quality: { summary: { quality_tier: { tier: "A", active: true }, passed: 1, judged: 2, in_progress: 0, pass_rate_pct: 50, concurrency: 2, concurrency_max: 32 } },
+          modelMetrics: [{ name: "gpt-6.3-astra", samples: 12, tiers: { A: { samples: 8, degraded_1h: 0.25 } } }],
           stats: { data: { today_requests: 1, total_requests: 2, average_duration_ms: 100 } },
           groups: { data: [{ id: 1, name: "线路", status: "active", rate_multiplier: 1 }] },
           keysStatus: 200, keys: [],
@@ -216,6 +217,8 @@ test("后台统计只复用无界面进程的空白页，核实来源后沿用�
   assert.equal(result.owner, ownerHash(17))
   assert.equal(result.quality.passed, 1)
   assert.equal(result.quality.in_progress, 0)
+  assert.equal(result.quality.tier, "A")
+  assert.deepEqual(result.modelMetrics, [{ id: "gpt-6.3-astra", tiers: { A: { samples: 8, degraded_1h: 0.25 } } }])
   assert.deepEqual(navigations, [site + "/favicon.ico"])
   assert.deepEqual(commands, [
     "Target.getTargets", "Target.attachToTarget", "Page.navigate", "Runtime.evaluate",

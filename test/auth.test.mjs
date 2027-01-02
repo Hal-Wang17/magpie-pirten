@@ -6,7 +6,7 @@ import { bundleExpression, readAccountBundle } from "../browser.mjs"
 
 const origin = "https://free.pirten.com"
 
-async function authenticate({ access = true, refresh = true, renew, rejectNew = false, readerRefresh = true, websiteRotation = false, modelStatus } = {}) {
+async function authenticate({ access = true, refresh = true, renew, rejectNew = false, readerRefresh = true, websiteRotation = false, modelStatus, quality } = {}) {
   const previous = randomUUID()
   const renewed = randomUUID()
   const refreshValue = randomUUID()
@@ -40,7 +40,9 @@ async function authenticate({ access = true, refresh = true, renew, rejectNew = 
         if (!accepted && websiteRotation) storage.set("auth_token", renewed)
         return Response.json(accepted ? { data: { id: 17 } } : { error: randomUUID() }, { status: accepted ? 200 : 401 })
       }
-      if (url.pathname === "/contribute/quality") return Response.json({ summary: { passed: 1, judged: 2 } })
+      if (url.pathname === "/contribute/quality") {
+        return quality?.(url.searchParams.get("view")) ?? Response.json({ summary: { passed: 1, judged: 2 } })
+      }
       if (url.pathname === "/api/v1/usage/dashboard/stats") return Response.json({ data: { total_requests: 5 } })
       if (url.pathname === "/api/v1/groups/available") return Response.json({ data: [] })
       throw new Error("unexpected endpoint " + url.pathname)
@@ -78,18 +80,36 @@ test("有效登录读取统计时不会请求 API Key 列表", async () => {
   assert.equal(result.requests.some(request => request.path === "/api/v1/auth/refresh"), false)
 })
 
-test("官网模型状态通过独立公开请求读取，过滤趋势数据，接口失效时仍显示账号统计", async () => {
+test("优先复用会话质量里的档位，缺少档位时再读官网精简视图，分档请求失败仍可显示统计", async () => {
+  const full = await authenticate({ quality: () => Response.json({ summary: { quality_tier: { active: true, tier: "S" } } }) })
+  assert.equal(full.requests.filter(r => r.path === "/contribute/quality").length, 1)
+  assert.equal(full.value.quality.summary.quality_tier.tier, "S")
+  const fallback = await authenticate({ quality: view => view === "tier" ? Response.json({ tier: "B" }) : undefined })
+  assert.equal(fallback.value.quality.summary.tier, "B")
+  const offline = await authenticate({ quality(view) {
+    if (view === "tier") throw new Error("offline")
+  } })
+  assert.deepEqual(offline.value.quality.summary, { passed: 1, judged: 2 })
+  const limited = await authenticate({ quality: () => new Response("", { status: 429 }) })
+  assert.equal(limited.requests.filter(r => r.path === "/contribute/quality").length, 1)
+  const rejected = await authenticate({ quality: view => view === "tier" ? new Response("", { status: 401 }) : undefined })
+  assert.deepEqual(rejected.value.quality.summary, { passed: 1, judged: 2 })
+  assert.equal(rejected.requests.some(r => r.path === "/api/v1/auth/refresh"), false)
+})
+
+test("官网模型状态通过独立公开请求读取，过滤全站数据和趋势，接口失效时仍显示账号统计", async () => {
   let settings
   const { value } = await authenticate({ modelStatus(options) {
     settings = options
-    return Response.json({ models: [{ name: "gemini-4-neon-high", status: "healthy", speed: 81.6, ttft_ms: 6493,
-      degraded_1h: 0, normal_1h: 1, samples: 65, trend: [1, 2] }] })
+    return Response.json({ models: [null, { name: "gpt-6.3-astra", status: "healthy", speed: 81.6, ttft_ms: 6493,
+      degraded_1h: 0, normal_1h: 1, samples: 65, trend: [1, 2],
+      tiers: { A: { degraded_1h: 0.25, normal_1h: 0.75, samples: 12, trend: [3] }, other: { samples: 6 } } }] })
   } })
   assert.equal(settings.credentials, "omit")
   assert.equal(settings.headers, undefined)
   assert.equal(settings.redirect, "error")
-  assert.deepEqual(value.modelMetrics, [{ name: "gemini-4-neon-high", status: "healthy", speed: 81.6, ttft_ms: 6493,
-    degraded_1h: 0, normal_1h: 1, samples: 65 }])
+  assert.deepEqual(value.modelMetrics, [{ name: "gpt-6.3-astra", status: "healthy", speed: 81.6, ttft_ms: 6493,
+    tiers: { A: { degraded_1h: 0.25, normal_1h: 0.75, samples: 12 } } }])
   for (const modelStatus of [() => { throw new Error("offline") }, () => new Response("", { status: 503 })]) {
     const failed = await authenticate({ modelStatus })
     assert.equal(failed.value.modelMetrics, undefined)

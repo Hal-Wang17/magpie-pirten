@@ -280,7 +280,8 @@ test("独立密钥刷新目录后，模型仅显示在供应商账号中，首�
       if (String(url).endsWith("/contribute/model-status")) {
         publicRequests.push(options)
         return Response.json({ models: [
-          { name: "gpt-6.2-sol", status: "healthy", degraded_1h: 0.078, normal_1h: 0.922, samples: 7376 },
+          { name: "gpt-6.2-sol", status: "healthy", degraded_1h: 0.078, normal_1h: 0.922, samples: 7376,
+            tiers: { A: { degraded_1h: 0.1, normal_1h: 0.9, samples: 10 } } },
           { name: "gemini-4-neon-high", status: "unstable" },
         ] })
       }
@@ -295,7 +296,7 @@ test("独立密钥刷新目录后，模型仅显示在供应商账号中，首�
   assert.deepEqual(saved.pirten.models, [{ id: "gpt-6.2-sol" }])
   const card = await hooks.auth.usage(() => saved)
   const { usageWindowsHidden } = JSON.parse(await readFile(join(host.directory, "settings.json"), "utf8"))
-  assert.deepEqual(usageWindowsHidden, ["pirten|可用模型", "pirten|进行中会话"])
+  assert.deepEqual(usageWindowsHidden, ["pirten|可用模型", "pirten|进行中会话", "pirten|账号档位"])
   assert.ok(!card.windows.some(w => w.name === "进行中会话"))
   assert.equal(publicRequests.length, 1)
   assert.equal(publicRequests[0].credentials, "omit")
@@ -303,37 +304,37 @@ test("独立密钥刷新目录后，模型仅显示在供应商账号中，首�
   assert.match(card.plan, /^Pirten · 密钥 [a-f0-9]{6}$/)
   assert.deepEqual(card.windows.filter(item => item.name === "可用模型"), [{
     name: "可用模型", aside: true,
-    display: "gpt-6.2-sol · 正常 · 首字 — · 速度 — · 全站 1h 降智率 7.8% · 正常率 92.2% · 样本 7,376",
+    display: "gpt-6.2-sol · 正常 · 首字 — · 速度 — · 近 1 小时响应质量下降率 —（档位未知）",
   }])
   assert.equal(card.windows.find(item => item.name === "今日请求").display, "0")
   assert.doesNotMatch(JSON.stringify(card), /gemini|pirten#single/)
   assert.ok(!JSON.stringify(card).includes(auth.key))
 })
 
-test("升级时只补一次进行中会话隐藏项，供应商显示官网计数，概览保留用户选择", async t => {
+test("升级时只补一次隐藏项，供应商显示账号档位与进行中会话，概览保留用户选择", async t => {
   const host = await magpieHost(t)
   const file = join(host.directory, "settings.json")
   const other = '"custom": {"id": 9007199254740993, "label": "可用模型"}'
-  await writeFile(file, '\uFEFF{' + other + ', "usageWindowsHidden": ["pirten|可用模型","other|可用模型","pirten|今日消费"]}')
-  const quality = { passed: 8, judged: 11, in_progress: 3, pass_rate_pct: 72.7, concurrency: 2, concurrency_max: 2 }
+  await writeFile(file, '\uFEFF{' + other + ', "usageWindowsHidden": ["pirten|可用模型","pirten|进行中会话","other|可用模型","pirten|今日消费"]}')
+  const quality = { tier: "S", passed: 8, judged: 11, in_progress: 3, pass_rate_pct: 72.7, concurrency: 2, concurrency_max: 2 }
   const options = { dashboard: async ({ owner }) => ({ owner, quality, stats: { today_requests: 2 } }) }
   const instances = await Promise.all([plugin(host, options), plugin(host, options)])
   const settings = await readFile(file, "utf8")
   assert.ok(settings.startsWith("\uFEFF{" + other))
   const { usageWindowsHidden } = JSON.parse(settings.slice(1))
-  assert.deepEqual(usageWindowsHidden, ["pirten|进行中会话", "pirten|可用模型", "other|可用模型", "pirten|今日消费"])
+  assert.deepEqual(usageWindowsHidden, ["pirten|账号档位", "pirten|可用模型", "pirten|进行中会话", "other|可用模型", "pirten|今日消费"])
   const saved = { access: randomUUID(), metadata: { pirtenOwner: randomUUID(), pirtenProfile: randomUUID() },
     pirten: { routes: routes() } }
   for (const hooks of instances) {
     const card = await hooks.auth.usage(() => saved)
-    assert.deepEqual(card.windows.slice(0, 4).map(w => [w.name, w.display]), [
-      ["通过率", "72.7%"], ["合格 / 已判会话", "8 / 11"], ["进行中会话", "3"], ["并发上限", "2 / 2"],
+    assert.deepEqual(card.windows.slice(0, 5).map(w => [w.name, w.display]), [
+      ["账号档位", "S 档"], ["通过率", "72.7%"], ["合格 / 已判会话", "8 / 11"], ["进行中会话", "3"], ["并发上限", "2 / 2"],
     ])
     assert.equal(card.windows.filter(w => w.name === "可用模型").length, 3)
     const overview = card.windows.filter(w => !usageWindowsHidden.includes("pirten|" + w.name))
     assert.equal(overview.length, 9)
     assert.ok(overview.some(w => w.name === "今日请求" && w.display === "2"))
-    assert.doesNotMatch(JSON.stringify(overview), /进行中会话|可用模型|gpt-|gemini-|claude-|降智率/)
+    assert.doesNotMatch(JSON.stringify(overview), /账号档位|进行中会话|可用模型|gpt-|gemini-|claude-|下降率/)
   }
   await plugin(host)
   assert.equal(await readFile(file, "utf8"), settings)
@@ -344,11 +345,11 @@ test("隐藏设置无法安全应用或会导致整张卡为空时，只返回�
   const path = join(host.directory, "settings.json")
   const saved = { key: randomUUID(), pirten: { models: [{ id: "gpt-6.3-astra" }] } }
   for (const content of ['{"incomplete":', '{"usageWindowsHidden":123}',
-    '{"usageWindowsHidden":["pirten|可用模型","pirten|进行中会话","pirten|用量","pirten|通过率","pirten|合格 / 已判会话","pirten|并发上限"]}']) {
+    '{"usageWindowsHidden":["pirten|可用模型","pirten|进行中会话","pirten|账号档位","pirten|用量","pirten|通过率","pirten|合格 / 已判会话","pirten|并发上限"]}']) {
     await writeFile(path, content)
     const hooks = await plugin(host, {
       fetch: async () => new Response("", { status: 503 }),
-      dashboard: async ({ owner }) => ({ owner, quality: { judged: 11, in_progress: 2 } }),
+      dashboard: async ({ owner }) => ({ owner, quality: { tier: "B", judged: 11, in_progress: 2 } }),
     })
     const card = await hooks.auth.usage(() => saved)
     assert.deepEqual(card.windows.map(w => w.name), ["用量"])
@@ -369,7 +370,7 @@ test("普通工作目录不会写入偏好，已有 Magpie 设置只添加概览
   assert.equal(await readFile(path, "utf8"), source)
   await plugin(host)
   assert.deepEqual(JSON.parse(await readFile(path, "utf8")), {
-    ...JSON.parse(source), usageWindowsHidden: ["pirten|可用模型", "pirten|进行中会话"],
+    ...JSON.parse(source), usageWindowsHidden: ["pirten|可用模型", "pirten|进行中会话", "pirten|账号档位"],
   })
 })
 

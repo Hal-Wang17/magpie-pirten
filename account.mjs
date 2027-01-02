@@ -2,8 +2,8 @@ import { createHash } from "node:crypto"
 import { WebError } from "./routes.mjs"
 import { readDashboardPage } from "./browser.mjs"
 import { startChromeImport } from "./chrome-login.mjs"
-import { listedModels, modelRoutes, publicModels, savedRoutes } from "./models.mjs"
-import { IN_PROGRESS_ROW, MODEL_ROW } from "./overview.mjs"
+import { listedModels, modelRoutes, publicModels, qualityTier, savedRoutes, tierLabels } from "./models.mjs"
+import { IN_PROGRESS_ROW, MODEL_ROW, TIER_ROW } from "./overview.mjs"
 
 const site = "https://free.pirten.com"
 // Older Magpie cards can still send these page IDs until their next refresh.
@@ -15,8 +15,8 @@ const nonnegative = n => Number.isFinite(n) && n >= 0
 const cost = n => nonnegative(n) ? "$" + n.toFixed(4) : "—"
 const row = (name, display) => ({ name, display, aside: true })
 
-// in_progress is optional and only meaningful on a live read. Keep it out
-// of login snapshots and the fields required for the 60-second cache.
+// The tier and in_progress are live only. Keep both out of login snapshots
+// and the fields required for the 60-second cache.
 const qualityFields = {
   pass_rate_pct: n => nonnegative(n) && n <= 100,
   passed: validCount, judged: validCount, concurrency: validCount, concurrency_max: validCount,
@@ -57,12 +57,13 @@ const states = { healthy: "正常", unstable: "波动", degraded: "降级", unhe
 const protocols = { openai: "Responses", gemini: "Gemini", anthropic: "Messages" }
 
 function hourRate(value, samples) {
-  if (samples === 0 || !nonnegative(value) || value > 1) return "—"
-  if (value > 0 && value < 0.001) return "<0.1%"
-  return (value * 100).toFixed(1) + "%"
+  if (!validCount(samples) || samples === 0 || !nonnegative(value) || value > 1) return "—"
+  if (value > 0 && value < 0.00001) return "<0.001%"
+  const precision = value > 0 && value < 0.001 ? 3 : 1
+  return (value * 100).toFixed(precision) + "%"
 }
 
-export function modelRows(routes, metrics = []) {
+export function modelRows(routes, metrics = [], tier) {
   const models = new Map()
   for (const entry of modelRoutes(routes).values()) {
     const id = entry.model.id
@@ -74,12 +75,17 @@ export function modelRows(routes, metrics = []) {
     const data = metrics.find(item => item.id === id)
     const status = states[data?.status] ?? (data ? "暂无状态" : protocols[entry.protocol])
     const speed = nonnegative(data?.speed) ? data.speed.toFixed(1) + " t/s" : "—"
-    const degraded = data?.samples === 0 ? "暂无样本" : hourRate(data?.degraded_1h, data?.samples)
-    const details = [
-      id, status, "首字 " + duration(data?.ttft_ms), "速度 " + speed,
-      "全站 1h 降智率 " + degraded, "正常率 " + hourRate(data?.normal_1h, data?.samples),
-      "样本 " + count(data?.samples),
-    ]
+    const details = [id, status, "首字 " + duration(data?.ttft_ms), "速度 " + speed]
+    const hourly = tier && data?.tiers?.[tier]
+    if (hourly) {
+      const degraded = hourly.samples === 0 ? "暂无样本" : hourRate(hourly.degraded_1h, hourly.samples)
+      details.push(
+        tierLabels[tier] + " 近 1 小时响应质量下降率 " + degraded,
+        "正常率 " + hourRate(hourly.normal_1h, hourly.samples), "样本 " + count(hourly.samples),
+      )
+    } else {
+      details.push("近 1 小时响应质量下降率 —（" + (tier ? "暂无分档数据" : "档位未知") + "）")
+    }
     rows.push(row(MODEL_ROW, details.join(" · ")))
   }
   return rows
@@ -90,6 +96,8 @@ export function usageCard(source, missing = "暂时无法获取，请刷新") {
   const inProgress = source.quality?.in_progress
   const stats = numbers(source.stats, statsFields)
   const windows = []
+  const tier = qualityTier(source.quality)
+  if (tier) windows.push(row(TIER_ROW, tierLabels[tier]))
   if (Object.keys(quality).length || validCount(inProgress)) {
     const rate = quality.pass_rate_pct
     windows.push(
@@ -139,7 +147,8 @@ async function keyUsage(fetchImpl, key, signal) {
       average_duration_ms: usage?.average_duration_ms,
     }, statsFields)
     if (!Object.keys(stats).length) return unavailable
-    return { ...card, windows: [...usageRows(stats), row("平均响应", duration(stats.average_duration_ms))] }
+    const tier = qualityTier(usage) ?? qualityTier(body?.data ?? body)
+    return { ...card, tier, windows: [...usageRows(stats), row("平均响应", duration(stats.average_duration_ms))] }
   } catch {
     signal?.throwIfAborted()
     return unavailable
@@ -216,7 +225,10 @@ export function webAccount({
 
   // One website account owns all of its model routes and one statistics card.
   function remember(id, result) {
-    const reading = { card: usageCard(result), metrics: result.modelMetrics ?? [], time: Date.now() }
+    const reading = {
+      card: usageCard(result), tier: qualityTier(result.quality),
+      metrics: result.modelMetrics ?? [], time: Date.now(),
+    }
     if (complete(result.quality, qualityFields) && complete(result.stats, statsFields)) {
       readings.set(id, reading)
     } else {
@@ -349,7 +361,7 @@ export function webAccount({
     // previously saved model key can still supply current key usage.
     const needsChrome = metadata.pirtenBrowser && metadata.pirtenBrowser !== "chrome"
     if (metadata.pirtenLogin === "system-browser" || !profile || !owner || needsChrome) {
-      const card = apiOrigin === site
+      const { tier, ...card } = apiOrigin === site
         ? await keyUsage(fetchImpl, auth.key || auth.access, signal)
         : { plan: "Pirten API Key", windows: [row("用量", "请在自定义网关查看")] }
       if (needsChrome) {
@@ -361,6 +373,7 @@ export function webAccount({
         card.plan = "Pirten · 密钥 " + createHash("sha256").update(slot).digest("hex").slice(0, 6)
       }
       const result = metadata.pirtenLogin === "chrome-temporary" ? snapshotCard(card, metadata) : card
+      if (tier && showAccountRow(TIER_ROW, result.windows)) result.windows.unshift(row(TIER_ROW, tierLabels[tier]))
       if (apiOrigin !== site || needsChrome || !auth.pirten || !showAccountRow(MODEL_ROW, result.windows)) return result
       const routes = savedRoutes(auth)
       if (!routes.length) {
@@ -368,9 +381,9 @@ export function webAccount({
         routes.push({ id: "single", key: auth.key || auth.access, models, modelSource })
       }
       const metrics = routes.some(route => listedModels(route).length) ? await keyMetrics(signal, asked) : []
-      return { ...result, windows: [...result.windows, ...modelRows(routes, metrics)] }
+      return { ...result, windows: [...result.windows, ...modelRows(routes, metrics, tier)] }
     }
-    const { card, metrics } = await readAccount(auth, signal, asked)
+    const { card, metrics, tier } = await readAccount(auth, signal, asked)
     let windows = card.windows
     if (card.signIn === "kept" && metadata.pirtenSnapshot) {
       let saved
@@ -380,8 +393,9 @@ export function webAccount({
         windows = [...card.windows, row("登录时快照", new Date(saved.at).toLocaleString("zh-CN", { hour12: false })), ...snapshot.windows]
       }
     }
+    if (!showAccountRow(TIER_ROW, windows)) windows = windows.filter(w => w.name !== TIER_ROW)
     if (!showAccountRow(IN_PROGRESS_ROW, windows)) windows = windows.filter(w => w.name !== IN_PROGRESS_ROW)
-    const models = showAccountRow(MODEL_ROW, windows) ? modelRows(savedRoutes(auth), metrics) : []
+    const models = showAccountRow(MODEL_ROW, windows) ? modelRows(savedRoutes(auth), metrics, tier) : []
     return { ...card, plan: "Pirten · 账号统计", windows: [...windows, ...models] }
   }
 

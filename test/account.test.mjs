@@ -17,6 +17,7 @@ const account = () => ({ access: randomUUID(), metadata: { pirtenProfile: random
 
 test("合并账号只有一张汇总卡，统计失败时保留带时间的快照和全部模型凭据", async () => {
   const data = fixture()
+  data.quality = { ...quality, tier: "S" }
   data.routes[0].name = "Gemini 4 Neon"
   data.modelMetrics = publicModels([{ name: "gemini-4-neon-high", status: "healthy" }])
   let fail = false
@@ -47,7 +48,9 @@ test("合并账号只有一张汇总卡，统计失败时保留带时间的快�
   assert.ok(fields(expired)["登录时快照"])
   assert.doesNotMatch(JSON.stringify(expired), /线路|倍率|×/)
   assert.equal(fields(expired)["合格 / 已判会话"], "4 / 6")
-  assert.deepEqual(expired.windows.slice(2), card.windows)
+  assert.equal(fields(card).账号档位, "S 档")
+  assert.equal(fields(expired).账号档位, undefined)
+  assert.deepEqual(expired.windows.slice(2), card.windows.filter(item => item.name !== "账号档位"))
   assert.equal(JSON.stringify(saved), before)
 })
 
@@ -90,38 +93,43 @@ test("进行中会话随账号统计刷新，零值正常显示，历史快照�
   }
 })
 
-test("每个模型生成一个原生账号文本项，按名称隐藏后只剩五行用量，刷新不会叠加", async () => {
+test("账号与各模型使用同一档位，正常率和样本量来自该档，刷新不会叠加", async () => {
   const data = fixture()
   const ids = ["gpt-6.3-astra", "gpt-6.2-sol", "gemini-4-neon-high"]
   data.routes[0].models = ids.slice(0, 2).map(id => ({ id }))
   data.routes[1].models = [{ id: ids[2] }, { id: ids[0] }]
   data.stats = { ...stats, average_duration_ms: 11785 }
+  data.quality = { ...quality, tier: "A" }
   data.modelMetrics = publicModels([
-    { name: ids[2], status: "healthy", ttft_ms: 6493, speed: 81.6, degraded_1h: 0, normal_1h: 1, samples: 65 },
-    { name: ids[0], status: "unstable", ttft_ms: 6240, speed: 56.1, degraded_1h: 0.1, normal_1h: 0.9, samples: 419984 },
-    { name: ids[1], status: "unstable", degraded_1h: 0, normal_1h: 0, samples: 0 },
+    { name: ids[2], status: "healthy", ttft_ms: 6493, speed: 81.6, service: true,
+      degraded_1h: 0, normal_1h: 1, samples: 65, tiers: { A: { degraded_1h: 0, samples: 65 } } },
+    { name: ids[0], status: "unstable", ttft_ms: 6240, speed: 56.1, degraded_1h: 0.73, normal_1h: 0.27, samples: 800000,
+      tiers: { A: { degraded_1h: 0.1, normal_1h: 0.9, samples: 419984 }, B: { degraded_1h: 0.7, samples: 4 } } },
+    { name: ids[1], status: "unstable", tiers: { A: { degraded_1h: 0, normal_1h: 0, samples: 0 } } },
     { name: "claude-other", status: "healthy", samples: 30 },
   ])
   const web = webAccount({ chromeImport: loginWith(data, data.routes, true) })
   const saved = await (await web.chromeMethod.authorize()).callback()
   const card = await web.usage(() => saved)
+  assert.equal(fields(card).账号档位, "A 档")
+  assert.equal(JSON.parse(saved.metadata.pirtenSnapshot).quality.tier, undefined)
   const overview = card.windows.filter(item => item.name !== "可用模型")
   assert.deepEqual(overview, usageCard(data).windows)
   assert.equal(fields(card).平均响应, "11.79 s")
   assert.deepEqual(modelLines(card), [
-    "gpt-6.3-astra · 波动 · 首字 6.24 s · 速度 56.1 t/s · 全站 1h 降智率 10.0% · 正常率 90.0% · 样本 419,984",
-    "gpt-6.2-sol · 波动 · 首字 — · 速度 — · 全站 1h 降智率 暂无样本 · 正常率 — · 样本 0",
-    "gemini-4-neon-high · 正常 · 首字 6.49 s · 速度 81.6 t/s · 全站 1h 降智率 0.0% · 正常率 100.0% · 样本 65",
+    "gpt-6.3-astra · 波动 · 首字 6.24 s · 速度 56.1 t/s · A 档 近 1 小时响应质量下降率 10.0% · 正常率 90.0% · 样本 419,984",
+    "gpt-6.2-sol · 波动 · 首字 — · 速度 — · A 档 近 1 小时响应质量下降率 暂无样本 · 正常率 — · 样本 0",
+    "gemini-4-neon-high · 正常 · 首字 6.49 s · 速度 81.6 t/s · 近 1 小时响应质量下降率 —（暂无分档数据）",
   ])
-  assert.equal(card.windows.length, 13)
+  assert.equal(card.windows.length, 14)
   assert.deepEqual(await web.usage(() => saved), card)
-  assert.equal(card.windows.length, 13)
+  assert.equal(card.windows.length, 14)
   assert.doesNotMatch(JSON.stringify(card), /claude-other|线路|倍率/)
   for (const route of data.routes) assert.ok(!JSON.stringify(card).includes(route.key))
   assert.ok(card.windows.every(item => item.aside && item.used === undefined))
 })
 
-test("两个账号并行刷新时各自保留自己的模型，公开状态变化后仍可按同一名称隐藏", async () => {
+test("两个账号并行刷新时按各自档位取数，手动刷新切档不影响另一账号的缓存", async () => {
   const first = account()
   const second = account()
   const { routes } = fixture()
@@ -130,25 +138,39 @@ test("两个账号并行刷新时各自保留自己的模型，公开状态变�
   routes[1].models = [{ id: "gpt-6.2-sol" }]
   first.pirten = { routes }
   second.pirten = { routes: [{ ...routes[0], modelSource: "status" }, routes[1]] }
-  let samples = 23
+  let firstTier = "S"
+  const tiers = {
+    S: { degraded_1h: 0, normal_1h: 1, samples: 23 },
+    B: { degraded_1h: 0.125, normal_1h: 0.875, samples: 8 },
+    new: { degraded_1h: 0.5, normal_1h: 0.5, samples: 2 },
+  }
   const web = webAccount({ dashboard: async ({ owner }) => ({
-    owner, quality, stats,
+    owner, quality: { ...quality, tier: owner === first.metadata.pirtenOwner ? firstTier : "B" }, stats,
     modelMetrics: publicModels([
-      { name: "gemini-4-neon-high", status: "healthy", samples },
-      { name: "gpt-6.2-sol", status: "unstable", samples },
+      { name: "gemini-4-neon-high", status: "healthy" },
+      { name: "gpt-6.2-sol", status: "unstable", tiers },
     ]),
   }) })
   const [one, two] = await Promise.all([web.usage(() => first), web.usage(() => second)])
   assert.equal(modelLines(one).length, 2)
-  assert.match(modelLines(one)[0], /^gemini-4-neon-high .*样本 23$/)
-  assert.deepEqual(modelLines(two), modelLines(one).slice(1))
+  assert.equal(fields(one).账号档位, "S 档")
+  assert.equal(fields(two).账号档位, "B 档")
+  assert.match(modelLines(one)[1], /S 档 .*下降率 0.0% · 正常率 100.0% · 样本 23$/)
+  assert.equal(modelLines(two).length, 1)
+  assert.match(modelLines(two)[0], /B 档 .*下降率 12.5% · 正常率 87.5% · 样本 8$/)
   assert.doesNotMatch(modelLines(two)[0], /官网分组匹配/)
-  samples = 51
+  firstTier = "new"
   const refreshed = await web.usage(() => first, null, { asked: true })
-  assert.match(modelLines(refreshed)[0], /样本 51/)
+  assert.equal(fields(refreshed).账号档位, "待定档")
+  assert.match(modelLines(refreshed)[1], /待定档 .*下降率 50.0% .*样本 2$/)
+  firstTier = undefined
+  const missing = await web.usage(() => first, null, { asked: true })
+  assert.equal(fields(missing).账号档位, undefined)
+  assert.match(modelLines(missing)[1], /档位未知/)
+  assert.doesNotMatch(modelLines(missing)[1], /%/)
   assert.deepEqual(await web.usage(() => second), two)
-  for (const card of [one, two, refreshed]) {
-    assert.deepEqual(card.windows.filter(item => item.name !== "可用模型"), usageCard({ quality, stats }).windows)
+  for (const card of [one, two, refreshed, missing]) {
+    assert.deepEqual(card.windows.filter(item => !["可用模型", "账号档位"].includes(item.name)), usageCard({ quality, stats }).windows)
   }
 })
 
@@ -165,20 +187,64 @@ test("目录拒绝或模型名含有线路密钥时，账号行隐藏相关模�
   assert.ok(!JSON.stringify(rows).includes(routes[1].key))
 })
 
-test("官网模型数据缺失或越界时不显示虚假的零降智率", () => {
+test("官网模型分档数据缺失或越界时不显示虚假的零下降率", () => {
   assert.deepEqual(publicModels([
-    null, { name: "unknown" }, { name: "gpt-6.2-sol", status: "unknown", speed: -1, degraded_1h: -0.1, normal_1h: 101, samples: -2 },
+    null, { name: "unknown" }, { name: "gpt-6.2-sol", status: "unknown", speed: -1,
+      tiers: { C: { degraded_1h: -0.1, normal_1h: 101, samples: -2 }, fake: { samples: 1 }, S: null } },
   ]), [{ id: "gpt-6.2-sol" }])
+})
+
+test("只显示官网确认的档位，忽略预览和未知字段，暂停续额与待定档分开显示", () => {
+  const label = quality_tier => fields(usageCard({ quality: { ...quality, quality_tier }, stats })).账号档位
+  assert.equal(label({ tier: "C", active: true }), "C 档")
+  assert.equal(label({ tier: "new", active: true }), "待定档")
+  assert.equal(label({ tier: "paused", active: true }), "暂停续额")
+  assert.equal(label({ tier: "S", active: false }), undefined)
+  for (const tier of ["all", "unknown", "constructor", ["B"], null]) {
+    assert.equal(label({ tier, active: true }), undefined)
+  }
+})
+
+test("独立密钥共享公开模型缓存，按各自用量返回的档位展示数据", async () => {
+  const id = "gpt-6.3-astra"
+  let current = "A"
+  let reads = 0
+  const web = webAccount({ fetchImpl: async url => {
+    if (url.endsWith("/v1/usage")) {
+      return Response.json({ usage: { quality_tier: { tier: current }, today: { requests: 1 } } })
+    }
+    reads++
+    return Response.json({ models: [{ name: id, tiers: {
+      A: { degraded_1h: 0.05, normal_1h: 0.95, samples: 20 },
+      B: { degraded_1h: 0.2, normal_1h: 0.8, samples: 5 },
+    } }] })
+  } })
+  const read = () => web.usage(() => ({ key: randomUUID(), pirten: { models: [{ id }] } }))
+  const one = await read()
+  assert.equal(fields(one).账号档位, "A 档")
+  assert.match(modelLines(one)[0], /A 档 .*下降率 5.0% .*样本 20$/)
+  current = "B"
+  const two = await read()
+  assert.equal(fields(two).账号档位, "B 档")
+  assert.match(modelLines(two)[0], /B 档 .*下降率 20.0% .*样本 5$/)
+  assert.equal(reads, 1)
 })
 
 test("公开统计缺少一个模型时后续模型仍对齐，极小非零比率和零值可区分", () => {
   const data = fixture()
   data.routes[0].models = [{ id: "gpt-6.3-astra" }, { id: "gpt-6.2-sol" }]
-  data.modelMetrics = publicModels([{ name: "gpt-6.2-sol", status: "healthy", degraded_1h: 0.0002, samples: 5_000 }])
-  const rows = modelRows(data.routes, data.modelMetrics)
+  data.modelMetrics = publicModels([{ name: "gpt-6.2-sol", status: "healthy", tiers: {
+    C: { degraded_1h: 0.0002, samples: 5_000 },
+    B: { degraded_1h: 0.000001, samples: 1_000_000 },
+    S: { degraded_1h: 0, normal_1h: 1, samples: -1 },
+  } }])
+  const rows = modelRows(data.routes, data.modelMetrics, "C")
   assert.equal(rows.length, 2)
-  assert.match(rows[0].display, /gpt-6.3-astra · Responses .*降智率 — .*样本 —$/)
-  assert.match(rows[1].display, /gpt-6.2-sol · 正常 .*降智率 <0.1% .*样本 5,000$/)
+  assert.match(rows[0].display, /gpt-6.3-astra · Responses .*下降率 —（暂无分档数据）$/)
+  assert.match(rows[1].display, /gpt-6.2-sol · 正常 .*下降率 0.020% .*样本 5,000$/)
+  assert.match(modelRows(data.routes, data.modelMetrics, "B")[1].display, /下降率 <0.001%/)
+  assert.match(modelRows(data.routes, data.modelMetrics, "S")[1].display, /下降率 — · 正常率 — · 样本 —$/)
+  assert.doesNotMatch(modelRows(data.routes, data.modelMetrics, "A")[1].display, /%|5,000/)
 })
 
 test("未判卷、零值、缺字段和部分加载失败可以区分", () => {
